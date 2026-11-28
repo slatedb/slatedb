@@ -662,6 +662,7 @@ impl Db {
 
     /// Close the database with custom options.
     ///
+    /// Return the final flush error, or the writer shutdown error if the flush succeeded.
     pub async fn close_with_options(&self, options: CloseOptions) -> Result<(), crate::Error> {
         let flush_type = match self.status().close_reason {
             // If already closed, don't close again.
@@ -679,7 +680,7 @@ impl Db {
         // Mark the database as closed before flushing.
         self.inner.status_manager.write_result(Ok(()));
 
-        let result = if let Some(flush_type) = flush_type {
+        let mut result = if let Some(flush_type) = flush_type {
             self.inner
                 .flush(FlushOptions { flush_type }, false)
                 .await
@@ -713,6 +714,9 @@ impl Db {
             .await
         {
             warn!("failed to shutdown writer task [error={:?}]", e);
+            if result.is_ok() {
+                result = Err(e.into());
+            }
         }
 
         if let Err(e) = self.inner.table_store.close_cache().await {

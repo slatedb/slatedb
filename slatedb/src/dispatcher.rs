@@ -332,7 +332,7 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
     }
 
     /// Runs the full dispatcher lifecycle: [run] with panic catching, write to
-    /// `closed_result`, then [cleanup]. Returns the run result.
+    /// `closed_result`, then [cleanup]. Returns the first run or cleanup error.
     #[allow(clippy::panic)] // for failpoint
     async fn run_lifecycle(
         mut self,
@@ -366,7 +366,7 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
             .await;
         let (cleanup_result, cleanup_maybe_panic) =
             split_unwind_result(name.clone(), cleanup_unwind_result);
-        if let Err(err) = cleanup_result {
+        if let Err(ref err) = cleanup_result {
             error!(
                 "background task failed to clean up on shutdown [name={}, error={:?}, panic={:?}]",
                 name,
@@ -374,7 +374,7 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
                 cleanup_maybe_panic.map(|p| panic_string(&p))
             );
         }
-        run_result
+        run_result.and(cleanup_result)
     }
 
     /// Tells the handler to clean up any resources.
