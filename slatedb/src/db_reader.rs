@@ -417,7 +417,10 @@ impl DbReaderInner {
                         self.reader.db_stats.scan_requests.increment(1);
                         return Ok(DbIterator::from_row_cache(range, iter));
                     }
-                    ScanOutcome::Partial(segments) => {
+                    ScanOutcome::Partial {
+                        iter,
+                        resume_at_key,
+                    } => {
                         let db_state = Arc::clone(&self.state.read());
                         let state_seq = db_state
                             .last_remote_persisted_seq
@@ -426,7 +429,8 @@ impl DbReaderInner {
                             self.reader.db_stats.scan_requests.increment(1);
                             return Ok(DbIterator::from_row_cache_partial(
                                 range,
-                                segments,
+                                iter,
+                                resume_at_key,
                                 PartialGapContext {
                                     reader: self.reader.clone(),
                                     state: PartialDbState::Reader(db_state),

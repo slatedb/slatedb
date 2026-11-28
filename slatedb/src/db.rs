@@ -266,13 +266,17 @@ impl DbInner {
                         self.db_stats.scan_requests.increment(1);
                         return Ok(DbIterator::from_row_cache(range, iter));
                     }
-                    ScanOutcome::Partial(segments) => {
+                    ScanOutcome::Partial {
+                        iter,
+                        resume_at_key,
+                    } => {
                         let db_state = self.state.read().view();
                         if db_state.state.core().last_l0_seq <= seq {
                             self.db_stats.scan_requests.increment(1);
                             return Ok(DbIterator::from_row_cache_partial(
                                 range,
-                                segments,
+                                iter,
+                                resume_at_key,
                                 PartialGapContext {
                                     reader: self.reader.clone(),
                                     state: PartialDbState::Writer(db_state),

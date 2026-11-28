@@ -15,7 +15,7 @@ use crate::merge_operator::{
 };
 use crate::read_trace::{ReadTrace, SstTraceLevel};
 use crate::reader::{DbStateReader, Reader, ScanContext};
-use crate::row_cache::{self, ScanSegment};
+use crate::row_cache;
 use crate::segment_iterator::{build_l0_point_iters, build_sr_point_iters, SegmentScanContext};
 use crate::snapshot_manager::RetentionPin;
 use crate::sorted_run_iterator::SortedRunIterator;
@@ -302,107 +302,21 @@ impl PartialGapContext {
     }
 }
 
-enum ActiveSegment {
-    Cached {
-        iter: Box<dyn row_cache::ScanIterator>,
-        end: Bound<Bytes>,
-    },
-    Gap {
-        iter: Box<dyn RowEntryIterator + 'static>,
-        end: Bound<Bytes>,
-    },
-}
-
-struct PartialScan {
-    active: Option<ActiveSegment>,
-    remaining: VecDeque<ScanSegment>,
+struct PendingTail {
+    start: Bytes,
     ctx: PartialGapContext,
 }
 
-fn key_past_end(key: &[u8], end: &Bound<Bytes>) -> bool {
-    match end {
-        Bound::Included(e) => key > e.as_ref(),
-        Bound::Excluded(e) => key >= e.as_ref(),
-        Bound::Unbounded => false,
-    }
-}
-
-impl PartialScan {
-    /// Ensures `self.active` is populated from `self.remaining`, opening the next non-empty gap
-    /// lazily. Returns `Ok(false)` when all segments are exhausted.
-    async fn ensure_active(&mut self, range: &BytesRange) -> Result<bool, SlateDBError> {
-        while self.active.is_none() {
-            match self.remaining.pop_front() {
-                Some(ScanSegment::Cached { iter, end }) => {
-                    self.active = Some(ActiveSegment::Cached { iter, end });
-                }
-                Some(ScanSegment::Gap { start, end }) => {
-                    let Some(gap_range) =
-                        BytesRange::try_new(start, end.clone()).and_then(|r| r.intersect(range))
-                    else {
-                        continue;
-                    };
-                    let iter = self.ctx.open_gap(gap_range).await?;
-                    self.active = Some(ActiveSegment::Gap { iter, end });
-                }
-                None => return Ok(false),
-            }
-        }
-        Ok(true)
-    }
-
-    async fn seek(&mut self, next_key: &[u8]) -> Result<(), crate::Error> {
-        if let Some(active) = &mut self.active {
-            match active {
-                ActiveSegment::Cached { iter, end } if !key_past_end(next_key, end) => {
-                    return iter.seek(next_key);
-                }
-                ActiveSegment::Gap { iter, end } if !key_past_end(next_key, end) => {
-                    return iter.seek(next_key).await.map_err(Into::into);
-                }
-                _ => self.active = None,
-            }
-        }
-        while let Some(segment) = self.remaining.pop_front() {
-            match segment {
-                ScanSegment::Cached { mut iter, end } => {
-                    if key_past_end(next_key, &end) {
-                        continue;
-                    }
-                    iter.seek(next_key)?;
-                    self.active = Some(ActiveSegment::Cached { iter, end });
-                    return Ok(());
-                }
-                ScanSegment::Gap { start, end } => {
-                    if key_past_end(next_key, &end) {
-                        continue;
-                    }
-                    let clamped_start = match start {
-                        Bound::Unbounded => Bound::Included(Bytes::copy_from_slice(next_key)),
-                        Bound::Included(s) if next_key > s.as_ref() => {
-                            Bound::Included(Bytes::copy_from_slice(next_key))
-                        }
-                        Bound::Excluded(s) if next_key > s.as_ref() => {
-                            Bound::Included(Bytes::copy_from_slice(next_key))
-                        }
-                        other => other,
-                    };
-                    self.remaining.push_front(ScanSegment::Gap {
-                        start: clamped_start,
-                        end,
-                    });
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 enum IterSource {
+    /// Normal LSM iterator (and what a partial scan transitions into once the tail opens).
     Internal(Box<dyn RowEntryIterator + 'static>),
-    External(Box<dyn row_cache::ScanIterator>),
-    Partial(Box<PartialScan>),
+    /// Row-cache iterator, optionally followed by a lazy LSM tail once exhausted.
+    Cached {
+        iter: Box<dyn row_cache::ScanIterator>,
+        tail: Option<Box<PendingTail>>,
+    },
+    /// Unopened LSM tail after exhausting or seeking past a cached prefix.
+    PendingTail(Box<PendingTail>),
 }
 
 /// An external source checks the cooperative budget once in this many entries, not for each
@@ -432,7 +346,7 @@ async fn next_from_cached(
 ) -> Result<Option<KeyValue>, crate::Error> {
     let kv = iter.next()?;
     if let Some(ref kv) = kv {
-        *unbudgeted += 1;
+        *unbudgeted = unbudgeted.saturating_add(1);
         if *unbudgeted >= EXTERNAL_BUDGET_EVERY {
             *unbudgeted = 0;
             tokio::task::coop::consume_budget().await;
@@ -461,22 +375,19 @@ async fn next_batch_from_cached(
         n += count;
         let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
         match res {
-            Ok(true) if count > 0 => {
+            Ok(more) => {
                 *unbudgeted = unbudgeted.saturating_add(count_u32);
-                if *unbudgeted >= EXTERNAL_BUDGET_EVERY {
-                    *unbudgeted = 0;
+                let done = !more || count == 0;
+                if done || *unbudgeted >= EXTERNAL_BUDGET_EVERY {
                     update_last_key(last_key, out, n);
-                    tokio::task::coop::consume_budget().await;
                 }
-            }
-            Ok(_) => {
-                *unbudgeted = unbudgeted.saturating_add(count_u32);
-                update_last_key(last_key, out, n);
                 if *unbudgeted >= EXTERNAL_BUDGET_EVERY {
                     *unbudgeted = 0;
                     tokio::task::coop::consume_budget().await;
                 }
-                return CachedBatchOutcome::Done(n);
+                if done {
+                    return CachedBatchOutcome::Done(n);
+                }
             }
             Err(err) => {
                 update_last_key(last_key, out, n);
@@ -486,29 +397,6 @@ async fn next_batch_from_cached(
     }
     update_last_key(last_key, out, n);
     CachedBatchOutcome::More(n)
-}
-
-/// Pulls the next non-tombstone entry from an internal LSM iterator.
-async fn next_from_internal(
-    iter: &mut dyn RowEntryIterator,
-    last_key: &mut Option<Bytes>,
-) -> Result<Option<RowEntry>, SlateDBError> {
-    loop {
-        let next = iter.next().await;
-        // Keep cached iteration cooperative.
-        tokio::task::coop::consume_budget().await;
-        match next {
-            Ok(Some(entry)) => match entry.value {
-                ValueDeletable::Tombstone => continue,
-                _ => {
-                    *last_key = Some(entry.key.clone());
-                    return Ok(Some(entry));
-                }
-            },
-            Ok(None) => return Ok(None),
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 pub struct DbIterator {
@@ -607,9 +495,26 @@ impl DbIterator {
     pub(crate) fn into_internal(self) -> Box<dyn RowEntryIterator + 'static> {
         match self.iter {
             IterSource::Internal(iter) => iter,
-            IterSource::External(_) | IterSource::Partial(_) => {
+            IterSource::Cached { .. } | IterSource::PendingTail(_) => {
                 unreachable!("into_internal called on non-internal DbIterator")
             }
+        }
+    }
+
+    fn from_cached(
+        range: BytesRange,
+        iter: Box<dyn row_cache::ScanIterator>,
+        tail: Option<Box<PendingTail>>,
+    ) -> Self {
+        DbIterator {
+            range,
+            iter: IterSource::Cached { iter, tail },
+            invalidated_error: None,
+            last_key: None,
+            order: IterationOrder::Ascending,
+            read_span: tracing::Span::none(),
+            unbudgeted: 0,
+            retention: None,
         }
     }
 
@@ -618,38 +523,24 @@ impl DbIterator {
         range: BytesRange,
         iter: Box<dyn row_cache::ScanIterator>,
     ) -> Self {
-        DbIterator {
-            range,
-            iter: IterSource::External(iter),
-            invalidated_error: None,
-            last_key: None,
-            order: IterationOrder::Ascending,
-            read_span: tracing::Span::none(),
-            unbudgeted: 0,
-            retention: None,
-        }
+        Self::from_cached(range, iter, None)
     }
 
-    /// Builds an iterator stitching cached segments and lazy LSM gaps.
+    /// Builds an iterator serving a cached prefix followed by a lazy LSM tail from `resume_at_key`.
     pub(crate) fn from_row_cache_partial(
         range: BytesRange,
-        segments: Vec<ScanSegment>,
+        iter: Box<dyn row_cache::ScanIterator>,
+        resume_at_key: Bytes,
         ctx: PartialGapContext,
     ) -> Self {
-        DbIterator {
+        Self::from_cached(
             range,
-            iter: IterSource::Partial(Box::new(PartialScan {
-                active: None,
-                remaining: VecDeque::from(segments),
+            iter,
+            Some(Box::new(PendingTail {
+                start: resume_at_key,
                 ctx,
             })),
-            invalidated_error: None,
-            last_key: None,
-            order: IterationOrder::Ascending,
-            read_span: tracing::Span::none(),
-            unbudgeted: 0,
-            retention: None,
-        }
+        )
     }
 
     /// Holds `pin`, the registration of the snapshot or the transaction that the scan reads in,
@@ -657,6 +548,33 @@ impl DbIterator {
     pub(crate) fn retaining(mut self, pin: Arc<RetentionPin>) -> Self {
         self.retention = Some(pin);
         self
+    }
+
+    fn advance_past_cached(&mut self) -> bool {
+        if let IterSource::Cached { tail, .. } = &mut self.iter {
+            if let Some(pending) = tail.take() {
+                self.iter = IterSource::PendingTail(pending);
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn open_pending_tail(&mut self) -> Result<(), SlateDBError> {
+        let IterSource::PendingTail(pending) = &self.iter else {
+            return Ok(());
+        };
+        let iter: Box<dyn RowEntryIterator + 'static> = match BytesRange::try_new(
+            Bound::Included(pending.start.clone()),
+            self.range.end_bound().cloned(),
+        )
+        .and_then(|r| r.intersect(&self.range))
+        {
+            Some(tail_range) => pending.ctx.open_gap(tail_range).await?,
+            None => Box::new(EmptyIterator::new()),
+        };
+        self.iter = IterSource::Internal(iter);
+        Ok(())
     }
 
     /// Get the next key-value pair.
@@ -671,20 +589,35 @@ impl DbIterator {
         if let Some(error) = self.invalidated_error.clone() {
             return Err(error.into());
         }
-        match self.iter {
-            IterSource::External(_) => return self.next_external().await,
-            IterSource::Partial(_) => return self.next_partial().await,
-            IterSource::Internal(_) => {}
-        }
-        let entry_opt = self.next_entry().await?;
-        match entry_opt {
-            Some(entry) => {
-                if entry.value.is_tombstone() {
-                    return Err(crate::Error::from(SlateDBError::UnexpectedTombstone));
+        loop {
+            match &mut self.iter {
+                IterSource::Cached { iter, .. } => {
+                    match next_from_cached(iter.as_mut(), &mut self.unbudgeted, &mut self.last_key)
+                        .await
+                    {
+                        Ok(Some(kv)) => return Ok(Some(kv)),
+                        Ok(None) => {
+                            if !self.advance_past_cached() {
+                                return Ok(None);
+                            }
+                        }
+                        Err(err) => return Err(self.invalidate_public(err)),
+                    }
                 }
-                Ok(Some(KeyValue::from(entry)))
+                IterSource::PendingTail(_) => {
+                    let res = self.open_pending_tail().await;
+                    self.maybe_invalidate(res)?;
+                }
+                IterSource::Internal(_) => {
+                    return match self.next_entry_internal().await? {
+                        Some(entry) if entry.value.is_tombstone() => {
+                            Err(crate::Error::from(SlateDBError::UnexpectedTombstone))
+                        }
+                        Some(entry) => Ok(Some(KeyValue::from(entry))),
+                        None => Ok(None),
+                    };
+                }
             }
-            None => Ok(None),
         }
     }
 
@@ -702,14 +635,29 @@ impl DbIterator {
         out: &mut Vec<KeyValue>,
         max: usize,
     ) -> Result<usize, crate::Error> {
+        let mut n = 0;
         if self.invalidated_error.is_none() {
-            match self.iter {
-                IterSource::External(_) => return self.next_batch_external(out, max).await,
-                IterSource::Partial(_) => return self.next_batch_partial(out, max).await,
-                IterSource::Internal(_) => {}
+            if let IterSource::Cached { iter, .. } = &mut self.iter {
+                match next_batch_from_cached(
+                    iter.as_mut(),
+                    &mut self.unbudgeted,
+                    &mut self.last_key,
+                    out,
+                    max,
+                )
+                .await
+                {
+                    CachedBatchOutcome::More(count) => return Ok(count),
+                    CachedBatchOutcome::Done(count) => {
+                        n = count;
+                        if !self.advance_past_cached() {
+                            return Ok(n);
+                        }
+                    }
+                    CachedBatchOutcome::Error(err) => return Err(self.invalidate_public(err)),
+                }
             }
         }
-        let mut n = 0;
         while n < max {
             match self.next().await? {
                 Some(kv) => {
@@ -722,175 +670,62 @@ impl DbIterator {
         Ok(n)
     }
 
-    async fn next_batch_external(
-        &mut self,
-        out: &mut Vec<KeyValue>,
-        max: usize,
-    ) -> Result<usize, crate::Error> {
-        let IterSource::External(iter) = &mut self.iter else {
-            unreachable!("checked external source");
-        };
-        match next_batch_from_cached(
-            iter.as_mut(),
-            &mut self.unbudgeted,
-            &mut self.last_key,
-            out,
-            max,
-        )
-        .await
-        {
-            CachedBatchOutcome::More(n) | CachedBatchOutcome::Done(n) => Ok(n),
-            CachedBatchOutcome::Error(err) => Err(self.invalidate_public(err)),
-        }
-    }
-
-    async fn next_batch_partial(
-        &mut self,
-        out: &mut Vec<KeyValue>,
-        max: usize,
-    ) -> Result<usize, crate::Error> {
-        let mut n = 0;
-        while n < max {
-            let IterSource::Partial(partial) = &mut self.iter else {
-                unreachable!("checked partial source");
-            };
-            match partial.ensure_active(&self.range).await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(err) => {
-                    self.invalidated_error = Some(err.clone());
-                    return Err(err.into());
-                }
-            }
-            match partial.active.as_mut() {
-                Some(ActiveSegment::Cached { iter, .. }) => {
-                    match next_batch_from_cached(
-                        iter.as_mut(),
-                        &mut self.unbudgeted,
-                        &mut self.last_key,
-                        out,
-                        max - n,
-                    )
-                    .await
-                    {
-                        CachedBatchOutcome::More(count) => n += count,
-                        CachedBatchOutcome::Done(count) => {
-                            n += count;
-                            partial.active = None;
-                        }
-                        CachedBatchOutcome::Error(err) => {
-                            return Err(self.invalidate_public(err));
-                        }
-                    }
-                }
-                Some(ActiveSegment::Gap { iter, .. }) => {
-                    match next_from_internal(iter.as_mut(), &mut self.last_key).await {
-                        Ok(Some(entry)) => {
-                            out.push(KeyValue::from(entry));
-                            n += 1;
-                        }
-                        Ok(None) => partial.active = None,
-                        Err(err) => {
-                            self.invalidated_error = Some(err.clone());
-                            return Err(err.into());
-                        }
-                    }
-                }
-                None => unreachable!("ensure_active returned true"),
-            }
-        }
-        Ok(n)
-    }
-
-    async fn next_partial(&mut self) -> Result<Option<KeyValue>, crate::Error> {
-        loop {
-            let IterSource::Partial(partial) = &mut self.iter else {
-                unreachable!("checked partial source");
-            };
-            match partial.ensure_active(&self.range).await {
-                Ok(true) => {}
-                Ok(false) => return Ok(None),
-                Err(err) => {
-                    self.invalidated_error = Some(err.clone());
-                    return Err(err.into());
-                }
-            }
-            match partial.active.as_mut() {
-                Some(ActiveSegment::Cached { iter, .. }) => {
-                    match next_from_cached(iter.as_mut(), &mut self.unbudgeted, &mut self.last_key)
-                        .await
-                    {
-                        Ok(Some(kv)) => return Ok(Some(kv)),
-                        Ok(None) => partial.active = None,
-                        Err(err) => return Err(self.invalidate_public(err)),
-                    }
-                }
-                Some(ActiveSegment::Gap { iter, .. }) => {
-                    match next_from_internal(iter.as_mut(), &mut self.last_key).await {
-                        Ok(Some(entry)) => return Ok(Some(KeyValue::from(entry))),
-                        Ok(None) => partial.active = None,
-                        Err(err) => {
-                            self.invalidated_error = Some(err.clone());
-                            return Err(err.into());
-                        }
-                    }
-                }
-                None => unreachable!("ensure_active returned true"),
-            }
-        }
-    }
-
-    async fn next_external(&mut self) -> Result<Option<KeyValue>, crate::Error> {
-        let IterSource::External(iter) = &mut self.iter else {
-            unreachable!("checked external source");
-        };
-        next_from_cached(iter.as_mut(), &mut self.unbudgeted, &mut self.last_key)
-            .await
-            .map_err(|err| self.invalidate_public(err))
-    }
-
     fn invalidate_public(&mut self, err: crate::Error) -> crate::Error {
         self.invalidated_error = Some(SlateDBError::RowCache(Arc::new(err.clone_without_source())));
         err
     }
 
     pub(crate) async fn next_entry(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
-        if matches!(self.iter, IterSource::External(_) | IterSource::Partial(_)) {
-            if let Some(error) = self.invalidated_error.clone() {
-                return Err(error);
-            }
-            let next = match self.iter {
-                IterSource::External(_) => self.next_external().await,
-                IterSource::Partial(_) => self.next_partial().await,
-                IterSource::Internal(_) => unreachable!("checked non-internal source"),
-            };
-            return next
-                .map(|kv_opt| {
-                    kv_opt.map(|kv| {
-                        RowEntry::new(
-                            kv.key,
-                            ValueDeletable::Value(kv.value),
-                            kv.seq,
-                            Some(kv.create_ts),
-                            kv.expire_ts,
-                        )
-                    })
-                })
-                .map_err(|err| SlateDBError::RowCache(Arc::new(err)));
-        }
-        let read_span = self.read_span.clone();
-        self.next_entry_inner().instrument(read_span).await
-    }
-
-    async fn next_entry_inner(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
         if let Some(error) = self.invalidated_error.clone() {
             return Err(error);
         }
-        let IterSource::Internal(iter) = &mut self.iter else {
-            unreachable!("handled in next_entry");
-        };
-        let result = next_from_internal(iter.as_mut(), &mut self.last_key).await;
-        self.maybe_invalidate(result)
+        if matches!(self.iter, IterSource::Internal(_)) {
+            return self.next_entry_internal().await;
+        }
+        self.next()
+            .await
+            .map(|kv_opt| {
+                kv_opt.map(|kv| {
+                    RowEntry::new(
+                        kv.key,
+                        ValueDeletable::Value(kv.value),
+                        kv.seq,
+                        Some(kv.create_ts),
+                        kv.expire_ts,
+                    )
+                })
+            })
+            .map_err(|err| {
+                self.invalidated_error
+                    .clone()
+                    .unwrap_or_else(|| SlateDBError::RowCache(Arc::new(err)))
+            })
+    }
+
+    async fn next_entry_internal(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
+        let read_span = self.read_span.clone();
+        async {
+            let IterSource::Internal(iter) = &mut self.iter else {
+                unreachable!("checked internal source");
+            };
+            let result = loop {
+                let next = iter.next().await;
+                // Keep cached iteration cooperative.
+                tokio::task::coop::consume_budget().await;
+                match next {
+                    Ok(Some(entry)) if entry.value.is_tombstone() => continue,
+                    Ok(Some(entry)) => {
+                        self.last_key = Some(entry.key.clone());
+                        break Ok(Some(entry));
+                    }
+                    Ok(None) => break Ok(None),
+                    Err(e) => break Err(e),
+                }
+            };
+            self.maybe_invalidate(result)
+        }
+        .instrument(read_span)
+        .await
     }
 
     fn maybe_invalidate<T: Clone>(
@@ -947,13 +782,25 @@ impl DbIterator {
                     let result = iter.seek(next_key).await;
                     self.maybe_invalidate(result).map_err(Into::into)
                 }
-                IterSource::External(iter) => iter
-                    .seek(next_key)
-                    .map_err(|err| self.invalidate_public(err)),
-                IterSource::Partial(partial) => partial
-                    .seek(next_key)
-                    .await
-                    .map_err(|err| self.invalidate_public(err)),
+                IterSource::Cached { iter, tail } => {
+                    if tail.as_ref().is_some_and(|t| next_key >= t.start.as_ref()) {
+                        let mut pending = tail.take().expect("checked some");
+                        if next_key > pending.start.as_ref() {
+                            pending.start = Bytes::copy_from_slice(next_key);
+                        }
+                        self.iter = IterSource::PendingTail(pending);
+                        Ok(())
+                    } else {
+                        iter.seek(next_key)
+                            .map_err(|err| self.invalidate_public(err))
+                    }
+                }
+                IterSource::PendingTail(pending) => {
+                    if next_key > pending.start.as_ref() {
+                        pending.start = Bytes::copy_from_slice(next_key);
+                    }
+                    Ok(())
+                }
             }
         }
     }

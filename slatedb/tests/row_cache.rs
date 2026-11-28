@@ -16,7 +16,7 @@ use slatedb::config::{
 use slatedb::db_stats::REQUEST_COUNT;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
-use slatedb::row_cache::{GetOutcome, KeyRange, RowCache, ScanIterator, ScanOutcome, ScanSegment};
+use slatedb::row_cache::{GetOutcome, KeyRange, RowCache, ScanIterator, ScanOutcome};
 use slatedb::{
     Db, DbIterator, DbReader, DbReaderMode, DbStatus, Error, ErrorKind, IsolationLevel,
     IterationOrder, KeyValue, MergeOperator, MergeOperatorError, RowEntry, ValueDeletable,
@@ -630,11 +630,11 @@ async fn test_row_cache_scan_next_batch_seek_and_invalidation() {
 
 #[tokio::test]
 async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
-    /// Caches only `a/` and `c/` prefixes; leaves `b/` and `d/` as uncached LSM gaps.
+    /// Caches only the `a/` prefix; returns a partial scan resuming at `b/` for wider ranges.
     struct PartialRowCache {
         versions: Mutex<BTreeMap<Bytes, Vec<RowEntry>>>,
         fail_cached_at: Mutex<Option<usize>>,
-        return_empty: AtomicBool,
+        resume_past_end: AtomicBool,
     }
 
     impl PartialRowCache {
@@ -642,7 +642,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
             Arc::new(Self {
                 versions: Mutex::new(BTreeMap::new()),
                 fail_cached_at: Mutex::new(None),
-                return_empty: AtomicBool::new(false),
+                resume_past_end: AtomicBool::new(false),
             })
         }
 
@@ -678,7 +678,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
         fn write(&self, _seq: u64, entries: &[RowEntry]) {
             let mut versions = self.versions.lock().unwrap();
             for e in entries {
-                if e.key.starts_with(b"a/") || e.key.starts_with(b"c/") {
+                if e.key.starts_with(b"a/") {
                     versions.entry(e.key.clone()).or_default().push(e.clone());
                 }
             }
@@ -695,43 +695,26 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
             now_ms: i64,
             _prefix: Option<&[u8]>,
         ) -> ScanOutcome {
-            if self.return_empty.load(Ordering::Relaxed) {
-                return ScanOutcome::Partial(Vec::new());
+            if self.resume_past_end.load(Ordering::Relaxed) {
+                return ScanOutcome::partial(
+                    VecScanIterator::from_rows(Vec::new()),
+                    Bytes::from_static(b"z/"),
+                );
             }
             let fail_at = *self.fail_cached_at.lock().unwrap();
-            let a_rows = self.cached_rows(b"a/", b"b/", seq, now_ms);
-            let c_rows = self.cached_rows(b"c/", b"d/", seq, now_ms);
-            // Clip cached rows to the requested range.
-            let filter = |rows: Vec<KeyValue>| -> Vec<KeyValue> {
-                rows.into_iter()
-                    .filter(|kv| range.contains(&kv.key))
-                    .collect()
-            };
-            let segments = vec![
-                ScanSegment::cached(
-                    VecScanIterator {
-                        rows: filter(a_rows),
-                        pos: 0,
-                        fail_at,
-                    },
-                    Bound::Excluded(Bytes::from_static(b"b/")),
-                ),
-                // Empty gap between segments must be skipped without opening an LSM scan.
-                ScanSegment::gap(
-                    Bound::Excluded(Bytes::from_static(b"b/")),
-                    Bound::Excluded(Bytes::from_static(b"b/")),
-                ),
-                ScanSegment::gap(
-                    Bound::Included(Bytes::from_static(b"b/")),
-                    Bound::Excluded(Bytes::from_static(b"c/")),
-                ),
-                ScanSegment::cached(
-                    VecScanIterator::from_rows(filter(c_rows)),
-                    Bound::Excluded(Bytes::from_static(b"d/")),
-                ),
-                ScanSegment::gap(Bound::Included(Bytes::from_static(b"d/")), Bound::Unbounded),
-            ];
-            let outcome = ScanOutcome::Partial(segments);
+            let a_rows: Vec<KeyValue> = self
+                .cached_rows(b"a/", b"b/", seq, now_ms)
+                .into_iter()
+                .filter(|kv| range.contains(&kv.key))
+                .collect();
+            let outcome = ScanOutcome::partial(
+                VecScanIterator {
+                    rows: a_rows,
+                    pos: 0,
+                    fail_at,
+                },
+                Bytes::from_static(b"b/"),
+            );
             assert!(format!("{outcome:?}").contains("Partial"));
             outcome
         }
@@ -747,7 +730,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
         .await
         .unwrap();
 
-    // Put rows across cached (a/, c/) and uncached (b/, d/) prefixes, flushing b/ and d/ to L0.
+    // Put rows across cached (a/) and uncached (b/, c/, d/) prefixes, flushing them to L0.
     for (k, v) in [
         ("a/1", "av1"),
         ("a/2", "av2"),
@@ -761,7 +744,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
         db.put(k.as_bytes(), v.as_bytes()).await.unwrap();
     }
     flush_memtable(&db).await;
-    // Add one more write in memtable to test both L0 and memtable gaps.
+    // Add writes in memtable to test both L0 and memtable in the LSM tail.
     db.put(b"b/3", b"bv3").await.unwrap();
     db.put(b"c/3", b"cv3").await.unwrap();
 
@@ -781,7 +764,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
     .map(|(k, v)| (Bytes::from(k), Bytes::from(v)))
     .collect();
 
-    // 1. Full next() walk across Cached -> Gap -> Cached -> Gap counts scan_requests once.
+    // 1. Full next() walk across Cached -> Tail counts scan_requests once.
     assert_eq!(
         collect(db.scan(b"a/"..b"e/").await.unwrap()).await,
         expected
@@ -791,7 +774,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
         Some(1)
     );
 
-    // 2. next_batch() across all segment boundaries matches next() identically.
+    // 2. next_batch() across the Cached -> Tail seam matches next() identically.
     let mut iter = db.scan(b"a/"..b"e/").await.unwrap();
     let mut batched = Vec::new();
     loop {
@@ -808,20 +791,16 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
         Some(2)
     );
 
-    // 3. seek() across Cached -> skip unopened Gap -> Cached -> clamp into unopened Gap -> end.
+    // 3. seek() within Cached, across Cached into PendingTail, double-clamping PendingTail,
+    // inside an open Tail, and past all keys.
     let mut iter = db.scan(b"a/"..b"e/").await.unwrap();
+    iter.seek(b"a/2").await.unwrap();
     assert_eq!(
         iter.next().await.unwrap().unwrap().key,
-        Bytes::from_static(b"a/1")
+        Bytes::from_static(b"a/2")
     );
-    // Jump over b/ gap straight into c/2 (never opens b/ gap).
+    // Jump past resume_at_key into unopened tail and clamp forward twice before next().
     iter.seek(b"c/2").await.unwrap();
-    assert_eq!(
-        iter.next().await.unwrap().unwrap().key,
-        Bytes::from_static(b"c/2")
-    );
-    // Seek into unopened d/ gap twice before calling next(), clamping start forward.
-    iter.seek(b"d/1").await.unwrap();
     iter.seek(b"d/2").await.unwrap();
     assert_eq!(
         iter.next().await.unwrap().unwrap().key,
@@ -829,7 +808,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
     );
     assert!(iter.next().await.unwrap().is_none());
 
-    // Seek inside an already-open Gap segment.
+    // Seek inside an already-open Tail.
     let mut iter = db.scan(b"a/"..b"e/").await.unwrap();
     iter.seek(b"b/1").await.unwrap();
     assert_eq!(
@@ -845,7 +824,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
     iter.seek(b"d/9").await.unwrap();
     assert!(iter.next().await.unwrap().is_none());
 
-    // 4. Snapshot and Transaction partial scans read both cached and gap segments at started_seq.
+    // 4. Snapshot and Transaction partial scans read both cached prefix and tail at started_seq.
     let snap = db.snapshot().unwrap();
     let txn = db.begin(IsolationLevel::Snapshot).unwrap();
     db.put(b"a/1", b"av1_new").await.unwrap();
@@ -865,7 +844,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
     txn.rollback();
     drop(snap);
 
-    // 5. DbReader partial scan stitches cached and uncached segments from object storage.
+    // 5. DbReader partial scan stitches cached prefix and LSM tail from object storage.
     let reader_cache = PartialRowCache::new();
     let reader = DbReader::builder("partial_scan_db", Arc::clone(&store))
         .with_options(reader_options(20, Duration::from_secs(60)))
@@ -878,7 +857,7 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
     db.put(b"b/9", b"bv9").await.unwrap();
     db.flush().await.unwrap();
     caught_up(&mut r_status, &db).await;
-    // Reader's cache has a/9 (replayed from WAL) and misses b/9 (read from WAL/LSM gap).
+    // Reader's cache has a/9 (replayed from WAL) and resumes at b/ from WAL/LSM.
     let reader_rows = collect(reader.scan(&b"a/9"[..]..&b"c/"[..]).await.unwrap()).await;
     assert_eq!(
         reader_rows,
@@ -892,14 +871,14 @@ async fn test_row_cache_partial_scan_stitching_seek_and_metrics() {
     );
     reader.close().await.unwrap();
 
-    // 6. Empty Partial segment list returns no rows cleanly.
-    cache.return_empty.store(true, Ordering::Relaxed);
+    // 6. resume_at_key past range.end finishes cleanly without opening an LSM tail.
+    cache.resume_past_end.store(true, Ordering::Relaxed);
     assert!(collect(db.scan(b"a/"..b"e/").await.unwrap())
         .await
         .is_empty());
-    cache.return_empty.store(false, Ordering::Relaxed);
+    cache.resume_past_end.store(false, Ordering::Relaxed);
 
-    // 7. Error inside a Cached segment invalidates the partial iterator and preserves ErrorKind.
+    // 7. Error inside the Cached prefix invalidates the partial iterator and preserves ErrorKind.
     *cache.fail_cached_at.lock().unwrap() = Some(1);
     let mut iter = db.scan(b"a/"..b"e/").await.unwrap();
     let mut out = Vec::new();
@@ -2259,12 +2238,42 @@ async fn test_row_cache_persistent_open_reconciliation() {
 }
 
 #[tokio::test]
-async fn test_row_cache_partial_next_batch_across_many_cached_segments() {
-    struct MultiSegmentCache;
+async fn test_row_cache_partial_next_batch_across_budget_and_tail() {
+    struct OverBudgetBatchIter {
+        rows: Vec<KeyValue>,
+        pos: usize,
+    }
+
+    impl ScanIterator for OverBudgetBatchIter {
+        fn next(&mut self) -> Result<Option<KeyValue>, Error> {
+            if self.pos >= self.rows.len() {
+                return Ok(None);
+            }
+            let kv = self.rows[self.pos].clone();
+            self.pos += 1;
+            Ok(Some(kv))
+        }
+
+        fn seek(&mut self, next_key: &[u8]) -> Result<(), Error> {
+            while self.pos < self.rows.len() && self.rows[self.pos].key.as_ref() < next_key {
+                self.pos += 1;
+            }
+            Ok(())
+        }
+
+        fn next_batch(&mut self, out: &mut Vec<KeyValue>, _max: usize) -> Result<bool, Error> {
+            // Appends all remaining rows (> EXTERNAL_BUDGET_EVERY) in one call.
+            out.extend_from_slice(&self.rows[self.pos..]);
+            self.pos = self.rows.len();
+            Ok(false)
+        }
+    }
+
+    struct LargePrefixCache;
 
     fn make_row(i: usize) -> KeyValue {
         KeyValue::new(
-            Bytes::from(format!("k{i:03}")),
+            Bytes::from(format!("a/{i:03}")),
             Bytes::from(format!("v{i:03}")),
             (i + 1) as u64,
             0,
@@ -2272,7 +2281,7 @@ async fn test_row_cache_partial_next_batch_across_many_cached_segments() {
         )
     }
 
-    impl RowCache for MultiSegmentCache {
+    impl RowCache for LargePrefixCache {
         fn write(&self, _seq: u64, _entries: &[RowEntry]) {}
 
         fn get(&self, _key: &[u8], _seq: u64, _now_ms: i64) -> GetOutcome {
@@ -2286,46 +2295,35 @@ async fn test_row_cache_partial_next_batch_across_many_cached_segments() {
             _now_ms: i64,
             _prefix: Option<&[u8]>,
         ) -> ScanOutcome {
-            // Segment sizes 31 + 1 + 1 + 2 = 35 cross EXTERNAL_BUDGET_EVERY (32) across
-            // consecutive Cached segment completions within a single next_batch() call.
-            let segments = vec![
-                ScanSegment::cached(
-                    VecScanIterator::from_rows((0..31).map(make_row).collect()),
-                    Bound::Excluded(Bytes::from_static(b"k031")),
-                ),
-                ScanSegment::cached(
-                    VecScanIterator::from_rows((31..32).map(make_row).collect()),
-                    Bound::Excluded(Bytes::from_static(b"k032")),
-                ),
-                ScanSegment::cached(
-                    VecScanIterator::from_rows((32..33).map(make_row).collect()),
-                    Bound::Excluded(Bytes::from_static(b"k033")),
-                ),
-                ScanSegment::cached(
-                    VecScanIterator::from_rows((33..35).map(make_row).collect()),
-                    Bound::Unbounded,
-                ),
-            ];
-            ScanOutcome::Partial(segments)
+            ScanOutcome::partial(
+                OverBudgetBatchIter {
+                    rows: (0..35).map(make_row).collect(),
+                    pos: 0,
+                },
+                Bytes::from_static(b"b/"),
+            )
         }
     }
 
     let db = Db::builder(
-        "row_cache_partial_many_cached_segments",
+        "row_cache_partial_budget_and_tail",
         Arc::new(InMemory::new()),
     )
-    .with_row_cache(Arc::new(MultiSegmentCache))
+    .with_row_cache(Arc::new(LargePrefixCache))
     .build()
     .await
     .unwrap();
+    db.put(b"b/001", b"tail1").await.unwrap();
+    db.put(b"b/002", b"tail2").await.unwrap();
 
     let mut iter = db.scan(..).await.unwrap();
     let mut out = Vec::new();
     let count = iter.next_batch(&mut out, 100).await.unwrap();
-    assert_eq!(count, 35);
-    assert_eq!(out.len(), 35);
-    assert_eq!(out[0].key, Bytes::from_static(b"k000"));
-    assert_eq!(out[34].key, Bytes::from_static(b"k034"));
+    assert_eq!(count, 37);
+    assert_eq!(out[0].key, Bytes::from_static(b"a/000"));
+    assert_eq!(out[34].key, Bytes::from_static(b"a/034"));
+    assert_eq!(out[35].key, Bytes::from_static(b"b/001"));
+    assert_eq!(out[36].key, Bytes::from_static(b"b/002"));
     assert_eq!(iter.next_batch(&mut out, 10).await.unwrap(), 0);
     db.close().await.unwrap();
 }

@@ -221,12 +221,16 @@ impl DbSnapshot {
                         return Ok(DbIterator::from_row_cache(range, iter)
                             .retaining(self.retention.clone()));
                     }
-                    ScanOutcome::Partial(segments) => {
+                    ScanOutcome::Partial {
+                        iter,
+                        resume_at_key,
+                    } => {
                         let db_state = self.db_inner.state.read().view();
                         self.db_inner.db_stats.scan_requests.increment(1);
                         return Ok(DbIterator::from_row_cache_partial(
                             range,
-                            segments,
+                            iter,
+                            resume_at_key,
                             PartialGapContext {
                                 reader: self.db_inner.reader.clone(),
                                 state: PartialDbState::Writer(db_state),

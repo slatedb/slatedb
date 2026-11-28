@@ -88,9 +88,9 @@
 //!   expired value as absent. Resolve merges with the database's merge operator or return a
 //!   miss. For expiring merge operands, drop expired operands before merging (matching
 //!   compaction) or return a miss so unexpired earlier values still surface.
-//! - **Partial scans:** [`ScanOutcome::Partial`] returns ordered [`ScanSegment`] values that
-//!   partition the requested range. SlateDB stitches cached segments and reads each uncached gap
-//!   lazily from the LSM tree at the same `seq`.
+//! - **Partial scans:** [`ScanOutcome::Partial`] serves a cached prefix strictly before
+//!   `resume_at_key`. SlateDB reads the remaining `[resume_at_key, end)` tail lazily from the
+//!   LSM tree at the same `seq` if iteration reaches it.
 //! - **Cold loading:** Populate cold ranges outside SlateDB by reading with
 //!   `ReadOptions::with_row_cache(false)` or `ScanOptions::with_row_cache(false)` (for example
 //!   through a [`DbSnapshot`](crate::DbSnapshot)).
@@ -193,66 +193,18 @@ pub enum GetOutcome {
     Error(crate::Error),
 }
 
-/// One ordered slice of a [`ScanOutcome::Partial`] scan.
-///
-/// Segments must partition the requested range in ascending key order with no overlaps or gaps.
-/// Each [`Self::Cached`] iterator must yield only keys up to its `end` bound.
-pub enum ScanSegment {
-    /// A cached subrange served by `iter`, ending at `end`.
-    Cached {
-        /// Pre-resolved ascending iterator over this cached subrange.
-        iter: Box<dyn ScanIterator>,
-        /// Upper key bound of this cached subrange.
-        end: Bound<Bytes>,
-    },
-    /// An uncached subrange that SlateDB reads lazily from the LSM tree.
-    Gap {
-        /// Lower key bound of the uncached subrange.
-        start: Bound<Bytes>,
-        /// Upper key bound of the uncached subrange.
-        end: Bound<Bytes>,
-    },
-}
-
-impl ScanSegment {
-    /// Creates a [`Self::Cached`] segment from a concrete [`ScanIterator`] and upper bound.
-    #[inline]
-    pub fn cached<I: ScanIterator>(iter: I, end: Bound<Bytes>) -> Self {
-        Self::Cached {
-            iter: Box::new(iter),
-            end,
-        }
-    }
-
-    /// Creates a [`Self::Gap`] segment for an uncached key range.
-    #[inline]
-    pub fn gap(start: Bound<Bytes>, end: Bound<Bytes>) -> Self {
-        Self::Gap { start, end }
-    }
-}
-
-impl fmt::Debug for ScanSegment {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cached { end, .. } => f
-                .debug_struct("Cached")
-                .field("end", end)
-                .finish_non_exhaustive(),
-            Self::Gap { start, end } => f
-                .debug_struct("Gap")
-                .field("start", start)
-                .field("end", end)
-                .finish(),
-        }
-    }
-}
-
 /// Result of [`RowCache::scan`].
 pub enum ScanOutcome {
     /// The cache answered the entire scan with an ascending iterator.
     Hit(Box<dyn ScanIterator>),
-    /// The cache split the scan into ordered cached slices and uncached LSM gaps.
-    Partial(Vec<ScanSegment>),
+    /// The cache answered keys strictly before `resume_at_key`. SlateDB reads
+    /// `[resume_at_key, end)` lazily from the LSM tree if iteration reaches it.
+    Partial {
+        /// Pre-resolved ascending iterator over cached keys strictly before `resume_at_key`.
+        iter: Box<dyn ScanIterator>,
+        /// First key for SlateDB to read from the LSM tree (`>= resume_at_key`).
+        resume_at_key: Bytes,
+    },
     /// The cache missed; SlateDB falls back to its normal LSM scan path.
     Miss,
     /// The cache failed; SlateDB returns this error directly to the caller.
@@ -265,13 +217,25 @@ impl ScanOutcome {
     pub fn hit<I: ScanIterator>(iter: I) -> Self {
         Self::Hit(Box::new(iter))
     }
+
+    /// Returns a [`Self::Partial`] wrapping a concrete [`ScanIterator`] and resume key.
+    #[inline]
+    pub fn partial<I: ScanIterator>(iter: I, resume_at_key: impl Into<Bytes>) -> Self {
+        Self::Partial {
+            iter: Box::new(iter),
+            resume_at_key: resume_at_key.into(),
+        }
+    }
 }
 
 impl fmt::Debug for ScanOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Hit(_) => f.debug_tuple("Hit").field(&"..").finish(),
-            Self::Partial(segments) => f.debug_tuple("Partial").field(segments).finish(),
+            Self::Partial { resume_at_key, .. } => f
+                .debug_struct("Partial")
+                .field("resume_at_key", resume_at_key)
+                .finish_non_exhaustive(),
             Self::Miss => f.write_str("Miss"),
             Self::Error(err) => f.debug_tuple("Error").field(err).finish(),
         }
