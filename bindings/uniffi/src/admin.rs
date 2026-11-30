@@ -81,11 +81,12 @@ impl Admin {
         Ok((&view).into())
     }
 
-    /// Generate a compaction from a spec and submit it.
+    /// Submits a compaction. The stored spec lists SST views before sorted runs
+    /// and keeps the order within each group.
     ///
     /// ## Returns
     /// - `Ok(Compaction)`: The submitted compaction.
-    /// - `Err`: If there was an error during submission or reading the submitted compaction.
+    /// - `Err`: If submission fails or garbage collection prevents confirmation of the write.
     pub async fn submit_compaction(&self, spec: CompactionSpec) -> Result<Compaction, Error> {
         let compaction = self.inner.submit_compaction((&spec).try_into()?).await?;
         Ok(Compaction::from(&compaction))

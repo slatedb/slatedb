@@ -221,24 +221,19 @@ impl Admin {
         reader.read_view().await.map_err(crate::Error::from)
     }
 
-    /// Generate a compaction from a spec and submit it.
+    /// Submits a compaction. The stored spec lists SST views before sorted runs
+    /// and keeps the order within each group.
     ///
     /// ## Returns
     /// - `Ok(Compaction)`: The submitted compaction.
-    /// - `Err`: If there was an error during submission or reading the submitted compaction.
+    /// - `Err`: If submission fails or garbage collection prevents confirmation of the write.
     pub async fn submit_compaction(
         &self,
         spec: CompactionSpec,
     ) -> Result<Compaction, crate::Error> {
         let compactions_store = Arc::new(self.compactions_store());
         let rand = Arc::new(DbRand::new(self.rand.rng().next_u64()));
-        let compaction_id =
-            Compactor::submit(spec, compactions_store, rand, self.system_clock.clone()).await?;
-        let Some(compaction) = self.read_compaction(compaction_id, None).await? else {
-            return Err(crate::Error::from(SlateDBError::InvalidDBState));
-        };
-
-        Ok(compaction)
+        Compactor::submit(spec, compactions_store, rand, self.system_clock.clone()).await
     }
 
     /// List compactions files within a range.
