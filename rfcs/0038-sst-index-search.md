@@ -118,7 +118,7 @@ A shared prefix belongs to a range of keys, and its boundary keys define it. Tak
 
 The size of the group sets how well heads work. With one group for the whole SST, a single key in a different part of the key space shortens the shared prefix for all keys. With small groups, such a key affects only its own group. The next section uses groups of 15 keys, one for each node of the B+ tree. "B-Trees Are Back" takes the prefix of each B-tree node from its boundary keys in the same way, and RocksDB `format_version` 8 stores the common key prefix of each index block one time ([RocksDB PR 15117](https://github.com/facebook/rocksdb/pull/15117)).
 
-Smaller groups keep more heads distinct, but they cost more. Each group stores the location of its shared prefix. The search also computes the head of the key again for each group that it visits. Larger groups, such as one for the whole SST, store fewer prefix locations and compute fewer heads, but one unusual key or one large parent then makes more values equal, and each tie costs an index key compare. The Open Questions ask whether the size should be tunable.
+Smaller groups keep more heads distinct, but they cost more. Each group stores the location of its shared prefix. The search also computes the head of the key again for each group that it visits. Larger groups, such as one for the whole SST, store fewer prefix locations and compute fewer heads, but one unusual key or one large parent then makes more values equal, and each tie costs an index key compare. This RFC fixes the size at one node. A later change can make it tunable if a workload needs it.
 
 In the isolated test, a binary search over heads is 2.0× to 2.3× faster than a binary search over the index keys in the flat arrays when the index is in the CPU cache (77 to 83 ns against 164 to 189 ns). It is 1.2× to 1.5× faster when the index is not in the CPU cache (413 to 532 ns against 598 to 747 ns). Both searches read the same arrays and use no tree.
 
@@ -397,14 +397,12 @@ The isolated test times each step of the design on its own, on Graviton. It find
 - Flat arrays only. This gives up the gains of the heads and the tree.
 - One shared prefix for each SST. It needs no slot in each node, and the search computes the head of the key one time. But one key from another part of the key space shortens the prefix of the whole SST, and more values then tie.
 - A binary search over the heads, with no tree. It misses the CPU cache more often (section Static B+ tree).
+- The prefix location in a separate array for each level, not in a slot. A node then holds 16 heads, so up to 65,536 blocks need 4 levels, not 5. But the level it removes is the root, which is almost always in the CPU cache, and the array adds one memory read for each level.
 - Nodes of one 64-byte cache line on x86 and Graviton. A node holds 7 values, so 65K blocks need 6 levels. In the benchmark, 128-byte nodes are 10% to 17% faster.
 - Delta-encoded keys with restart points, as RocksDB uses for data blocks. RocksDB stores index keys in full by default (`index_block_restart_interval` = 1). Delta encoding saves memory, but the search must decode keys one by one.
 
 ## Open Questions
 
-- Should the granularity of the shared prefix be tunable? This RFC takes one shared prefix for each node. A more general design takes one shared prefix for each group of nodes, from one node up to the whole SST. A larger group needs fewer prefix lengths and fewer heads of the search key, but keeps fewer values distinct.
-- The head has 8 bytes. Is this the right size? A wider value keeps more values distinct, but a node then holds fewer values.
-- Should the prefix location of a node be in a slot of the node, or in a separate array for each level? A slot needs no extra memory read, but it costs one value in each node.
 - Are evenly spaced keys, such as big-endian sequence numbers, common among SlateDB users? The answer decides whether the interpolation guess is worth its own phase.
 - How much faster is the node search with explicit SIMD, on x86 and on ARM?
 
