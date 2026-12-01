@@ -15,7 +15,7 @@ jeromegn
 jrandolf
 kkould
 kumarujjawal
-luca-filipponi thanks for the report
+luca-filipponi
 sgbalogh
 siddontang
 tsenart thanks!
