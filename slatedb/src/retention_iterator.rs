@@ -210,21 +210,29 @@ impl<T: RowEntryIterator> RowEntryIterator for RetentionIterator<T> {
                     let retention_min_seq = self.retention_min_seq;
                     let filter_tombstone = self.filter_tombstone;
                     let metrics = self.metrics.as_ref();
-                    self.buffer.process_retention(
-                        |entry| {
-                            Self::apply_expiry(entry, compaction_start_ts, metrics)
-                                .filter(|entry| !filter_tombstone || !entry.value.is_tombstone())
-                        },
-                        |versions| {
-                            Self::apply_retention_filter(
+                    self.buffer.process_retention(|versions| match versions {
+                        CurrentVersions::Empty => CurrentVersions::Empty,
+                        // Skip `apply_retention_filter` for one version. It always keeps the
+                        // newest version, so snapshot retention cannot drop this entry. Only
+                        // expiry and tombstone filtering apply, with the same result.
+                        CurrentVersions::Single(entry) => {
+                            match Self::apply_expiry(entry, compaction_start_ts, metrics) {
+                                Some(entry) if !filter_tombstone || !entry.value.is_tombstone() => {
+                                    CurrentVersions::Single(entry)
+                                }
+                                _ => CurrentVersions::Empty,
+                            }
+                        }
+                        CurrentVersions::Multiple(versions) => {
+                            CurrentVersions::from_versions(Self::apply_retention_filter(
                                 versions,
                                 compaction_start_ts,
                                 retention_min_seq,
                                 filter_tombstone,
                                 metrics,
-                            )
-                        },
-                    );
+                            ))
+                        }
+                    });
                 }
             }
         }
@@ -247,12 +255,30 @@ impl<T: TrackedRowEntryIterator> TrackedRowEntryIterator for RetentionIterator<T
     }
 }
 
+/// The buffered versions of the current key.
 #[derive(Default)]
 enum CurrentVersions {
+    /// No versions are buffered.
     #[default]
     Empty,
+    /// One version is buffered. This is an optimization of `Multiple`. It avoids a map
+    /// allocation for the common case of a key with one version.
     Single(RowEntry),
+    /// One or more versions, ordered by sequence number, newest first. The map is never empty.
+    /// The buffer uses it when a key has more than one version, and keeps it while it pops
+    /// the remaining versions.
     Multiple(BTreeMap<Reverse<u64>, RowEntry>),
+}
+
+impl CurrentVersions {
+    /// Returns `Empty` for an empty map. Otherwise returns `Multiple`.
+    fn from_versions(versions: BTreeMap<Reverse<u64>, RowEntry>) -> Self {
+        if versions.is_empty() {
+            CurrentVersions::Empty
+        } else {
+            CurrentVersions::Multiple(versions)
+        }
+    }
 }
 
 /// A buffer that collects and manages multiple versions of the same key from an iterator.
@@ -345,18 +371,13 @@ impl RetentionBuffer {
     /// It maintains the invariant that all versions of the current key are collected
     /// before moving to the next key.
     fn push(&mut self, entry: RowEntry) {
-        let current = match &self.current_versions {
-            CurrentVersions::Empty => None,
-            CurrentVersions::Single(entry) => Some(entry),
-            CurrentVersions::Multiple(versions) => versions.values().next(),
-        };
-        if current.is_some_and(|current| entry.key != current.key) {
-            self.next = Some(entry);
-            return;
-        }
-
+        debug_assert!(!self.processed && self.next.is_none());
         self.current_versions = match std::mem::take(&mut self.current_versions) {
             CurrentVersions::Empty => CurrentVersions::Single(entry),
+            CurrentVersions::Single(first) if entry.key != first.key => {
+                self.next = Some(entry);
+                CurrentVersions::Single(first)
+            }
             CurrentVersions::Single(first) => {
                 // Keep the map's ordering and replacement behavior for multiple versions.
                 let mut versions = BTreeMap::new();
@@ -365,32 +386,26 @@ impl RetentionBuffer {
                 CurrentVersions::Multiple(versions)
             }
             CurrentVersions::Multiple(mut versions) => {
-                versions.insert(Reverse(entry.seq), entry);
+                if versions
+                    .values()
+                    .next()
+                    .is_some_and(|current| entry.key != current.key)
+                {
+                    self.next = Some(entry);
+                } else {
+                    versions.insert(Reverse(entry.seq), entry);
+                }
                 CurrentVersions::Multiple(versions)
             }
         };
     }
 
     /// Applies retention filtering to the collected versions
-    fn process_retention(
-        &mut self,
-        filter_single: impl FnOnce(RowEntry) -> Option<RowEntry>,
-        filter_multiple: impl FnOnce(
-            BTreeMap<Reverse<u64>, RowEntry>,
-        ) -> BTreeMap<Reverse<u64>, RowEntry>,
-    ) {
+    fn process_retention(&mut self, filter: impl FnOnce(CurrentVersions) -> CurrentVersions) {
         if self.processed {
             return;
         }
-        self.current_versions = match std::mem::take(&mut self.current_versions) {
-            CurrentVersions::Empty => CurrentVersions::Empty,
-            CurrentVersions::Single(entry) => filter_single(entry)
-                .map(CurrentVersions::Single)
-                .unwrap_or_default(),
-            CurrentVersions::Multiple(versions) => {
-                CurrentVersions::Multiple(filter_multiple(versions))
-            }
-        };
+        self.current_versions = filter(std::mem::take(&mut self.current_versions));
         self.processed = true;
     }
 
@@ -402,7 +417,7 @@ impl RetentionBuffer {
             CurrentVersions::Single(entry) => Some(entry),
             CurrentVersions::Multiple(mut versions) => {
                 let entry = versions.pop_first().map(|(_, entry)| entry);
-                self.current_versions = CurrentVersions::Multiple(versions);
+                self.current_versions = CurrentVersions::from_versions(versions);
                 entry
             }
         };
@@ -486,7 +501,7 @@ mod tests {
         build: || {
             let mut buffer = RetentionBuffer::new();
             buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
-            buffer.process_retention(Some, |versions| versions);
+            buffer.process_retention(|versions| versions);
             buffer
         },
         expected_current_versions_len: 1,
@@ -501,7 +516,7 @@ mod tests {
             let mut buffer = RetentionBuffer::new();
             buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer.mark_end_of_input();
-            buffer.process_retention(Some, |versions| versions);
+            buffer.process_retention(|versions| versions);
             buffer
         },
         expected_current_versions_len: 1,
@@ -531,11 +546,28 @@ mod tests {
             let mut buffer = RetentionBuffer::new();
             buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer.push(RowEntry::new_value(b"key1", b"value2", 2));
-            buffer.process_retention(Some, |versions| versions);
+            buffer.process_retention(|versions| versions);
             buffer.pop(); // Execute pop operation in the build function
             buffer
         },
         expected_current_versions_len: 1,
+        expected_has_next: false,
+        expected_processed: true,
+        expected_end_of_input: false,
+        expected_state: RetentionBufferState::NeedPopAndContinue,
+    })]
+    #[case(RetentionBufferTestCase {
+        name: "pop_last_of_multiple_versions",
+        build: || {
+            let mut buffer = RetentionBuffer::new();
+            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
+            buffer.push(RowEntry::new_value(b"key1", b"value2", 2));
+            buffer.process_retention(|versions| versions);
+            buffer.pop();
+            buffer.pop();
+            buffer
+        },
+        expected_current_versions_len: 0,
         expected_has_next: false,
         expected_processed: true,
         expected_end_of_input: false,
@@ -547,7 +579,7 @@ mod tests {
             let mut buffer = RetentionBuffer::new();
             buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer.push(RowEntry::new_value(b"key2", b"value2", 2));
-            buffer.process_retention(Some, |versions| versions);
+            buffer.process_retention(|versions| versions);
             buffer.mark_end_of_input();
             buffer.clear(); // Execute clear operation in the build function
             buffer
@@ -595,7 +627,14 @@ mod tests {
             match &buffer.current_versions {
                 CurrentVersions::Empty => 0,
                 CurrentVersions::Single(_) => 1,
-                CurrentVersions::Multiple(versions) => versions.len(),
+                CurrentVersions::Multiple(versions) => {
+                    assert!(
+                        !versions.is_empty(),
+                        "Test case '{}': Multiple must not be empty",
+                        test_case.name
+                    );
+                    versions.len()
+                }
             },
             test_case.expected_current_versions_len,
             "Test case '{}': current_versions_len mismatch",
