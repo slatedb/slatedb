@@ -1,6 +1,8 @@
 use crate::batch::WriteBatchIterator;
 use crate::bytes_range::BytesRange;
-use crate::db_state::{SortedRun, SsTableView};
+use crate::config::ScanOptions;
+use crate::db_reader::ReaderState;
+use crate::db_state::{DbStateView, SortedRun, SsTableView};
 use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
 use crate::filter_iterator::FilterIterator;
@@ -12,7 +14,10 @@ use crate::merge_operator::{
     MergeOperatorIterator, MergeOperatorRequiredIterator, MergeOperatorType,
 };
 use crate::read_trace::{ReadTrace, SstTraceLevel};
+use crate::reader::{DbStateReader, Reader, ScanContext};
+use crate::row_cache;
 use crate::segment_iterator::{build_l0_point_iters, build_sr_point_iters, SegmentScanContext};
+use crate::snapshot_manager::RetentionPin;
 use crate::sorted_run_iterator::SortedRunIterator;
 use crate::sst_iter::{SstIterator, SstIteratorOptions, SstTracingContext};
 use crate::tablestore::TableStore;
@@ -23,7 +28,7 @@ use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::ops::RangeBounds;
+use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -255,13 +260,156 @@ impl RowEntryIterator for ScanIterator {
     }
 }
 
+pub(crate) enum PartialDbState {
+    Writer(DbStateView),
+    Reader(Arc<ReaderState>),
+}
+
+impl PartialDbState {
+    fn as_state_reader(&self) -> &(dyn DbStateReader + Sync) {
+        match self {
+            Self::Writer(view) => view,
+            Self::Reader(state) => state.as_ref(),
+        }
+    }
+}
+
+pub(crate) struct PartialGapContext {
+    pub(crate) reader: Reader,
+    pub(crate) state: PartialDbState,
+    pub(crate) options: ScanOptions,
+    pub(crate) prefix: Option<Bytes>,
+    pub(crate) max_seq: u64,
+}
+
+impl PartialGapContext {
+    async fn open_gap(
+        &self,
+        range: BytesRange,
+    ) -> Result<Box<dyn RowEntryIterator + 'static>, SlateDBError> {
+        self.reader
+            .scan_gap(
+                range,
+                &self.options,
+                ScanContext {
+                    db_state: self.state.as_state_reader(),
+                    write_batch_iter: None,
+                    max_seq: Some(self.max_seq),
+                    prefix: self.prefix.clone(),
+                },
+            )
+            .await
+    }
+}
+
+struct PendingTail {
+    start: Bytes,
+    ctx: PartialGapContext,
+}
+
+enum IterSource {
+    /// Normal LSM iterator (and what a partial scan transitions into once the tail opens).
+    Internal(Box<dyn RowEntryIterator + 'static>),
+    /// Row-cache iterator, optionally followed by a lazy LSM tail once exhausted.
+    Cached {
+        iter: Box<dyn row_cache::ScanIterator>,
+        tail: Option<Box<PendingTail>>,
+    },
+    /// Unopened LSM tail after exhausting or seeking past a cached prefix.
+    PendingTail(Box<PendingTail>),
+}
+
+/// An external source checks the cooperative budget once in this many entries, not for each
+/// entry. Its entries come from memory or local pages, so a task still yields often.
+const EXTERNAL_BUDGET_EVERY: u32 = 32;
+
+enum CachedBatchOutcome {
+    More(usize),
+    Done(usize),
+    Error(crate::Error),
+}
+
+fn update_last_key(last_key: &mut Option<Bytes>, out: &[KeyValue], appended: usize) {
+    if appended > 0 {
+        if let Some(kv) = out.last() {
+            *last_key = Some(kv.key.clone());
+        }
+    }
+}
+
+/// Pulls one row from a row-cache scan iterator, checking Tokio's cooperative budget every
+/// `EXTERNAL_BUDGET_EVERY` rows.
+async fn next_from_cached(
+    iter: &mut dyn row_cache::ScanIterator,
+    unbudgeted: &mut u32,
+    last_key: &mut Option<Bytes>,
+) -> Result<Option<KeyValue>, crate::Error> {
+    let kv = iter.next()?;
+    if let Some(ref kv) = kv {
+        *unbudgeted = unbudgeted.saturating_add(1);
+        if *unbudgeted >= EXTERNAL_BUDGET_EVERY {
+            *unbudgeted = 0;
+            tokio::task::coop::consume_budget().await;
+        }
+        *last_key = Some(kv.key.clone());
+    }
+    Ok(kv)
+}
+
+/// Appends up to `max` rows from a row-cache scan iterator into `out`, checking Tokio's
+/// cooperative budget every `EXTERNAL_BUDGET_EVERY` rows.
+async fn next_batch_from_cached(
+    iter: &mut dyn row_cache::ScanIterator,
+    unbudgeted: &mut u32,
+    last_key: &mut Option<Bytes>,
+    out: &mut Vec<KeyValue>,
+    max: usize,
+) -> CachedBatchOutcome {
+    let mut n = 0;
+    while n < max {
+        let budget_left = EXTERNAL_BUDGET_EVERY.saturating_sub(*unbudgeted).max(1) as usize;
+        let want = (max - n).min(budget_left);
+        let before = out.len();
+        let res = iter.next_batch(out, want);
+        let count = out.len() - before;
+        n += count;
+        let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+        match res {
+            Ok(more) => {
+                *unbudgeted = unbudgeted.saturating_add(count_u32);
+                let done = !more || count == 0;
+                if done || *unbudgeted >= EXTERNAL_BUDGET_EVERY {
+                    update_last_key(last_key, out, n);
+                }
+                if *unbudgeted >= EXTERNAL_BUDGET_EVERY {
+                    *unbudgeted = 0;
+                    tokio::task::coop::consume_budget().await;
+                }
+                if done {
+                    return CachedBatchOutcome::Done(n);
+                }
+            }
+            Err(err) => {
+                update_last_key(last_key, out, n);
+                return CachedBatchOutcome::Error(err);
+            }
+        }
+    }
+    update_last_key(last_key, out, n);
+    CachedBatchOutcome::More(n)
+}
+
 pub struct DbIterator {
     range: BytesRange,
-    iter: Box<dyn RowEntryIterator + 'static>,
+    iter: IterSource,
     invalidated_error: Option<SlateDBError>,
     last_key: Option<Bytes>,
     order: IterationOrder,
     read_span: tracing::Span,
+    /// Entries returned from an external source since the last cooperative budget check.
+    unbudgeted: u32,
+    /// Keeps the snapshot or transaction registered until this iterator drops.
+    retention: Option<Arc<RetentionPin>>,
 }
 
 impl DbIterator {
@@ -333,12 +481,100 @@ impl DbIterator {
 
         Ok(DbIterator {
             range,
-            iter,
+            iter: IterSource::Internal(iter),
             invalidated_error: None,
             last_key: None,
             order,
             read_span,
+            unbudgeted: 0,
+            retention: None,
         })
+    }
+
+    /// Unwraps an internal LSM [`DbIterator`] built by [`DbIterator::new`].
+    pub(crate) fn into_internal(self) -> Box<dyn RowEntryIterator + 'static> {
+        match self.iter {
+            IterSource::Internal(iter) => iter,
+            IterSource::Cached { .. } | IterSource::PendingTail(_) => {
+                unreachable!("into_internal called on non-internal DbIterator")
+            }
+        }
+    }
+
+    fn from_cached(
+        range: BytesRange,
+        iter: Box<dyn row_cache::ScanIterator>,
+        tail: Option<Box<PendingTail>>,
+    ) -> Self {
+        DbIterator {
+            range,
+            iter: IterSource::Cached { iter, tail },
+            invalidated_error: None,
+            last_key: None,
+            order: IterationOrder::Ascending,
+            read_span: tracing::Span::none(),
+            unbudgeted: 0,
+            retention: None,
+        }
+    }
+
+    /// Builds an iterator over a pre-resolved ascending row cache source.
+    pub(crate) fn from_row_cache(
+        range: BytesRange,
+        iter: Box<dyn row_cache::ScanIterator>,
+    ) -> Self {
+        Self::from_cached(range, iter, None)
+    }
+
+    /// Builds an iterator serving a cached prefix followed by a lazy LSM tail from `resume_at_key`.
+    pub(crate) fn from_row_cache_partial(
+        range: BytesRange,
+        iter: Box<dyn row_cache::ScanIterator>,
+        resume_at_key: Bytes,
+        ctx: PartialGapContext,
+    ) -> Self {
+        Self::from_cached(
+            range,
+            iter,
+            Some(Box::new(PendingTail {
+                start: resume_at_key,
+                ctx,
+            })),
+        )
+    }
+
+    /// Holds `pin`, the registration of the snapshot or the transaction that the scan reads in,
+    /// until the iterator drops.
+    pub(crate) fn retaining(mut self, pin: Arc<RetentionPin>) -> Self {
+        self.retention = Some(pin);
+        self
+    }
+
+    fn advance_past_cached(&mut self) -> bool {
+        if let IterSource::Cached { tail, .. } = &mut self.iter {
+            if let Some(pending) = tail.take() {
+                self.iter = IterSource::PendingTail(pending);
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn open_pending_tail(&mut self) -> Result<(), SlateDBError> {
+        let IterSource::PendingTail(pending) = &self.iter else {
+            return Ok(());
+        };
+        let iter: Box<dyn RowEntryIterator + 'static> = match BytesRange::try_new(
+            Bound::Included(pending.start.clone()),
+            self.range.end_bound().cloned(),
+        )
+        .and_then(|r| r.intersect(&self.range))
+        {
+            Some(tail_range) => pending.ctx.open_gap(tail_range).await?,
+            None => Box::new(EmptyIterator::new()),
+        };
+        self.iter = IterSource::Internal(iter);
+        Ok(())
     }
 
     /// Get the next key-value pair.
@@ -350,46 +586,146 @@ impl DbIterator {
     ///
     /// Returns [`Error`] if the iterator has been invalidated due to an underlying error.
     pub async fn next(&mut self) -> Result<Option<KeyValue>, crate::Error> {
-        let entry_opt = self.next_entry().await?;
-        match entry_opt {
-            Some(entry) => {
-                if entry.value.is_tombstone() {
-                    return Err(crate::Error::from(SlateDBError::UnexpectedTombstone));
+        if let Some(error) = self.invalidated_error.clone() {
+            return Err(error.into());
+        }
+        loop {
+            match &mut self.iter {
+                IterSource::Cached { iter, .. } => {
+                    match next_from_cached(iter.as_mut(), &mut self.unbudgeted, &mut self.last_key)
+                        .await
+                    {
+                        Ok(Some(kv)) => return Ok(Some(kv)),
+                        Ok(None) => {
+                            if !self.advance_past_cached() {
+                                return Ok(None);
+                            }
+                        }
+                        Err(err) => return Err(self.invalidate_public(err)),
+                    }
                 }
-                Ok(Some(KeyValue::from(entry)))
+                IterSource::PendingTail(_) => {
+                    let res = self.open_pending_tail().await;
+                    self.maybe_invalidate(res)?;
+                }
+                IterSource::Internal(_) => {
+                    return match self.next_entry_internal().await? {
+                        Some(entry) if entry.value.is_tombstone() => {
+                            Err(crate::Error::from(SlateDBError::UnexpectedTombstone))
+                        }
+                        Some(entry) => Ok(Some(KeyValue::from(entry))),
+                        None => Ok(None),
+                    };
+                }
             }
-            None => Ok(None),
         }
     }
 
-    pub(crate) async fn next_entry(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
-        let read_span = self.read_span.clone();
-        self.next_entry_inner().instrument(read_span).await
+    /// Appends up to `max` rows to `out` and returns the appended count.
+    ///
+    /// Returns `0` when the iterator reaches its end or `max` is `0`. Produces the same rows and
+    /// iterator state as calling [`DbIterator::next`] repeatedly. On row-cache scans, reads rows
+    /// synchronously without a per-row future.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`DbIterator::next`]. Rows appended before the error stay in `out`.
+    pub async fn next_batch(
+        &mut self,
+        out: &mut Vec<KeyValue>,
+        max: usize,
+    ) -> Result<usize, crate::Error> {
+        let mut n = 0;
+        if self.invalidated_error.is_none() {
+            if let IterSource::Cached { iter, .. } = &mut self.iter {
+                match next_batch_from_cached(
+                    iter.as_mut(),
+                    &mut self.unbudgeted,
+                    &mut self.last_key,
+                    out,
+                    max,
+                )
+                .await
+                {
+                    CachedBatchOutcome::More(count) => return Ok(count),
+                    CachedBatchOutcome::Done(count) => {
+                        n = count;
+                        if !self.advance_past_cached() {
+                            return Ok(n);
+                        }
+                    }
+                    CachedBatchOutcome::Error(err) => return Err(self.invalidate_public(err)),
+                }
+            }
+        }
+        while n < max {
+            match self.next().await? {
+                Some(kv) => {
+                    out.push(kv);
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        Ok(n)
     }
 
-    async fn next_entry_inner(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
+    fn invalidate_public(&mut self, err: crate::Error) -> crate::Error {
+        self.invalidated_error = Some(SlateDBError::RowCache(Arc::new(err.clone_without_source())));
+        err
+    }
+
+    pub(crate) async fn next_entry(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
         if let Some(error) = self.invalidated_error.clone() {
-            Err(error)
-        } else {
+            return Err(error);
+        }
+        if matches!(self.iter, IterSource::Internal(_)) {
+            return self.next_entry_internal().await;
+        }
+        self.next()
+            .await
+            .map(|kv_opt| {
+                kv_opt.map(|kv| {
+                    RowEntry::new(
+                        kv.key,
+                        ValueDeletable::Value(kv.value),
+                        kv.seq,
+                        Some(kv.create_ts),
+                        kv.expire_ts,
+                    )
+                })
+            })
+            .map_err(|err| {
+                self.invalidated_error
+                    .clone()
+                    .unwrap_or_else(|| SlateDBError::RowCache(Arc::new(err)))
+            })
+    }
+
+    async fn next_entry_internal(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
+        let read_span = self.read_span.clone();
+        async {
+            let IterSource::Internal(iter) = &mut self.iter else {
+                unreachable!("checked internal source");
+            };
             let result = loop {
-                let next = self.iter.next().await;
+                let next = iter.next().await;
                 // Keep cached iteration cooperative.
                 tokio::task::coop::consume_budget().await;
                 match next {
-                    Ok(Some(entry)) => match entry.value {
-                        ValueDeletable::Tombstone => continue,
-                        _ => break Ok(Some(entry)),
-                    },
+                    Ok(Some(entry)) if entry.value.is_tombstone() => continue,
+                    Ok(Some(entry)) => {
+                        self.last_key = Some(entry.key.clone());
+                        break Ok(Some(entry));
+                    }
                     Ok(None) => break Ok(None),
                     Err(e) => break Err(e),
                 }
             };
-            let result = self.maybe_invalidate(result);
-            if let Ok(Some(ref entry)) = result {
-                self.last_key = Some(entry.key.clone());
-            }
-            result
+            self.maybe_invalidate(result)
         }
+        .instrument(read_span)
+        .await
     }
 
     fn maybe_invalidate<T: Clone>(
@@ -441,8 +777,31 @@ impl DbIterator {
         {
             Err(SlateDBError::SeekKeyLessThanLastReturnedKey.into())
         } else {
-            let result = self.iter.seek(next_key).await;
-            self.maybe_invalidate(result).map_err(Into::into)
+            match &mut self.iter {
+                IterSource::Internal(iter) => {
+                    let result = iter.seek(next_key).await;
+                    self.maybe_invalidate(result).map_err(Into::into)
+                }
+                IterSource::Cached { iter, tail } => {
+                    if tail.as_ref().is_some_and(|t| next_key >= t.start.as_ref()) {
+                        let mut pending = tail.take().expect("checked some");
+                        if next_key > pending.start.as_ref() {
+                            pending.start = Bytes::copy_from_slice(next_key);
+                        }
+                        self.iter = IterSource::PendingTail(pending);
+                        Ok(())
+                    } else {
+                        iter.seek(next_key)
+                            .map_err(|err| self.invalidate_public(err))
+                    }
+                }
+                IterSource::PendingTail(pending) => {
+                    if next_key > pending.start.as_ref() {
+                        pending.start = Bytes::copy_from_slice(next_key);
+                    }
+                    Ok(())
+                }
+            }
         }
     }
 }
