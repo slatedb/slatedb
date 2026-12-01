@@ -55,14 +55,14 @@ Every read searches the SST index to find the data block that can hold a key. To
 Today the search works like this:
 
 1. The cache keeps the index as the FlatBuffer from the file (`SsTableIndexOwned`). The search reads it in place with `root_unchecked`.
-2. The search is a binary search over the `block_meta` vector. A compacted SST of the default size has about 65K blocks of 4 KiB, so a search takes about 16 steps.
-3. Each step reads the index key of one block and compares it with the search key. The index key is a lower bound for the keys in the block. It is the shortest prefix of the first key of the block that is above the last key of the block before it. In most SSTs, the first block has an empty index key. The FlatBuffer stores the index key in the field `first_key`.
+2. The search is a binary search over the `block_meta` vector. A compacted SST of 256 MiB (the default `max_sst_size`) has about 65K blocks of 4 KiB, so a search takes about 16 steps.
+3. Each step reads the index key of one block and compares it with the search key. The index key is a lower bound for the keys in the block. It is the shortest prefix of the first key of the block that is above the last key of the block before it. In SSTs written since [#516](https://github.com/slatedb/slatedb/pull/516), the first block has an empty index key. Older SSTs store the full first key of each block. The FlatBuffer stores the index key in the field `first_key`.
 4. After the search, `partitions_covering_key` compares at least one more index key, to find the blocks whose index key equals the search key. It compares one more index key for each such block. This one-search path for point keys came from [#2203](https://github.com/slatedb/slatedb/pull/2203).
 
 This approach has these costs:
 
 1. One search step makes up to 12 reads, in a chain up to 9 reads long. It reads the root table and its vtable, the vector, the `BlockMeta` table and its vtable, and the key vector. The vector slot and the `BlockMeta` table, with its key, can miss the CPU cache. The vtables are shared and stay in the cache.
-2. The steps of the binary search run one after the other, because each step needs the result of the step before. If the index is not in the CPU cache, each step waits for main memory before the next step can start.
+2. The steps of the binary search run one after the other, because each step needs the result of the step before. So the CPU cannot fetch the memory of two steps at the same time. If the index is not in the CPU cache, each step waits for main memory before the next step can start.
 3. Each step compares the search key with the index key of one block. The index key is the shortest prefix that separates the block from the block before it. Both keys have a variable length, so the compare loads the length, calls memcmp, and then compares the lengths. It is not one compare of two fixed-size values. After the search, one more equality check loads one index key length. It reads the key bytes only when the lengths are equal.
 
 Both point gets and scans pay for the index search. A point get searches the index of each SST that its filter does not rule out. Its random keys often land in indexes that are not in the CPU cache. A scan searches the index of each SST that it reads, one time for each bound.
@@ -73,7 +73,7 @@ A profile of point gets on AWS Graviton shows the size of this cost. In the test
 
 - Make the index search faster, both when the index is in the CPU cache and when it is not.
 - Keep the public API (`SstIndex`) unchanged.
-- Use no more memory than today for indexes of the default size.
+- Use no more memory than today for indexes of 256 MiB SSTs.
 - Make sure that the search cannot panic or read out of bounds for any index that passes the verifier. The verifier does not check that the keys are sorted, so this includes indexes with unsorted keys.
 
 ## Non-Goals
@@ -114,11 +114,11 @@ In an isolated test with 65K blocks (section Performance & Cost), a binary searc
 
 With flat arrays alone, the search still compares index keys in each step. To make these compares cheaper, the search compares heads. The head of a key is the 8 bytes of the key after a shared prefix. The bytes are padded with zeros and read as a big-endian `u64`. The rest of the key is its tail. The names come from "B-Trees Are Back". Take two keys that start with the shared prefix. If one key is smaller, its head is smaller or equal. So the search can compare two `u64` values, and only equal values need an index key compare.
 
-A shared prefix belongs to a range of keys, and its boundary keys define it. Take a group of consecutive index keys, and the index key after the group. These two boundary keys bound the group: every key of the group is at or above the first one and below the second one. The keys are sorted, so every key between the two boundary keys starts with their shared prefix. A search key between the boundary keys also starts with it, so the index needs to store only the length of the shared prefix, not its bytes.
+A shared prefix belongs to a range of keys, and its boundary keys define it. Take a group of consecutive index keys, and the index key after the group. These two boundary keys bound the group: every key of the group is at or above the first one and below the second one. The keys are sorted, so every key between the two boundary keys starts with their shared prefix. A search key between the boundary keys also starts with it, so the search can skip the shared prefix without a compare.
 
 The size of the group sets how well heads work. With one group for the whole SST, a single key in a different part of the key space shortens the shared prefix for all keys. With small groups, such a key affects only its own group. The next section uses groups of 15 keys, one for each node of the B+ tree. "B-Trees Are Back" takes the prefix of each B-tree node from its boundary keys in the same way, and RocksDB `format_version` 8 stores the common key prefix of each index block one time ([RocksDB PR 15117](https://github.com/facebook/rocksdb/pull/15117)).
 
-Smaller groups keep more heads distinct, but they cost more. Each group stores the length of its shared prefix. The search also computes the head of the key again for each group that it visits. Larger groups, such as one for the whole SST, store fewer lengths and compute fewer heads, but one unusual key or one large parent then makes more values equal, and each tie costs an index key compare. The Open Questions ask whether the size should be tunable.
+Smaller groups keep more heads distinct, but they cost more. Each group stores the location of its shared prefix. The search also computes the head of the key again for each group that it visits. Larger groups, such as one for the whole SST, store fewer prefix locations and compute fewer heads, but one unusual key or one large parent then makes more values equal, and each tie costs an index key compare. The Open Questions ask whether the size should be tunable.
 
 In the isolated test, a binary search over heads is 2.0× to 2.3× faster than a binary search over the index keys in the flat arrays when the index is in the CPU cache (77 to 83 ns against 164 to 189 ns). It is 1.2× to 1.5× faster when the index is not in the CPU cache (413 to 532 ns against 598 to 747 ns). Both searches read the same arrays and use no tree.
 
@@ -126,7 +126,18 @@ In the isolated test, a binary search over heads is 2.0× to 2.3× faster than a
 
 The tree holds the heads. A B+ tree keeps one value for each block in its leaf level, and its upper levels only guide the search.
 
-Each node has 128 bytes and is aligned to 128 bytes. This is one cache line on CPUs with 128-byte lines, such as Apple M-series CPUs. On x86 and AWS Graviton, which have 64-byte lines, a node is two adjacent lines, and these CPUs usually fetch the two lines together. A node of one 64-byte line holds only 7 values, so the tree needs one more level (section Alternatives). Each node holds one group of keys from the previous section. One slot of the node holds the length of the shared prefix of the group. The other 15 slots hold the heads of its keys. The boundary keys of a node are its first index key and the first index key of the next node on the same level.
+Each node has 128 bytes and is aligned to 128 bytes. This is one cache line on CPUs with 128-byte lines, such as Apple M-series CPUs. On x86 and AWS Graviton, which have 64-byte lines, a node is two adjacent lines, and these CPUs usually fetch the two lines together. A node of one 64-byte line holds only 7 values, so the tree needs one more level (section Alternatives). Each node holds one group of keys from the previous section. The boundary keys of a node are its first index key and the first index key of the next node on the same level.
+
+```rust
+#[repr(C, align(128))]
+struct Node {
+    prefix_start: u32,  // start of the shared prefix in `index_keys`
+    prefix_len: u32,    // length of the shared prefix
+    heads: [u64; 15],   // head of the index key of each child or block
+}
+```
+
+The prefix is the start of the lower boundary key, so the node stores only its location. A search key usually starts with the prefix, because the parent sent it to the node, so the search skips the prefix without reading it. Only in the first and last node of a level can the key be outside the boundary keys. These two nodes compare the key with the prefix bytes first.
 
 ```text
 StaticBTree   (5 levels for n = 65K)
@@ -393,7 +404,7 @@ The isolated test times each step of the design on its own, on Graviton. It find
 
 - Should the granularity of the shared prefix be tunable? This RFC takes one shared prefix for each node. A more general design takes one shared prefix for each group of nodes, from one node up to the whole SST. A larger group needs fewer prefix lengths and fewer heads of the search key, but keeps fewer values distinct.
 - The head has 8 bytes. Is this the right size? A wider value keeps more values distinct, but a node then holds fewer values.
-- Should the prefix length of a node be in a slot of the node, or in a separate array for each level? A slot needs no extra memory read, but it costs one value in each node.
+- Should the prefix location of a node be in a slot of the node, or in a separate array for each level? A slot needs no extra memory read, but it costs one value in each node.
 - Are evenly spaced keys, such as big-endian sequence numbers, common among SlateDB users? The answer decides whether the interpolation guess is worth its own phase.
 - How much faster is the node search with explicit SIMD, on x86 and on ARM?
 
