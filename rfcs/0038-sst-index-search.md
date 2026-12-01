@@ -10,7 +10,7 @@ Table of Contents:
 - [Non-Goals](#non-goals)
 - [Design](#design)
   - [Flat arrays](#flat-arrays)
-  - [Prefix values](#prefix-values)
+  - [Heads](#heads)
   - [Static B+ tree](#static-b-tree)
   - [Search](#search)
   - [API changes inside the crate](#api-changes-inside-the-crate)
@@ -48,7 +48,7 @@ Authors:
 
 ## Summary
 
-Every read searches the SST index to find the data block that can hold a key. Today the index stays in memory as the FlatBuffer from the file. The search is a binary search that follows FlatBuffer offsets and compares index keys. This RFC proposes a new in-memory form of the index, built each time the index is loaded into memory. The new form has two parts: flat arrays, and a static B+ tree over numeric prefix values. Each node of the tree has 128 bytes. Its prefix values are the 8 key bytes after the prefix that the keys of the node share. In a prototype on AWS Graviton, a point search over an index of 65K blocks with synthetic keys is about 4× faster, both when the index is in the CPU cache and when it is not. The file format, the verifier, and the public API do not change.
+Every read searches the SST index to find the data block that can hold a key. Today the index stays in memory as the FlatBuffer from the file. The search is a binary search that follows FlatBuffer offsets and compares index keys. This RFC proposes a new in-memory form of the index, built each time the index is loaded into memory. The new form has two parts: flat arrays, and a static B+ tree over the heads of the index keys. Each node of the tree has 128 bytes. Its values are the heads of the keys: the 8 key bytes after the prefix that the keys of the node share. In a prototype on AWS Graviton, a point search over an index of 65K blocks with synthetic keys is about 4× faster, both when the index is in the CPU cache and when it is not. The file format, the verifier, and the public API do not change.
 
 ## Motivation
 
@@ -94,10 +94,10 @@ SsTableIndexOwned
 
 ```text
 IndexArrays
-  offsets       [u64; n]          block offset
+  block_offsets [u64; n]          block offset
   encoded_lens  Option<[u32; n]>  block length (None when no block has padding)
   index_keys    [u8]              all index keys, one after the other
-  key_ends      [u32; n + 1]      start of each key in `index_keys`, then the end
+  key_offsets   [u32; n + 1]      start of each key in `index_keys`, then the end
   tree          Option<StaticBTree>
 ```
 
@@ -105,28 +105,28 @@ When `SsTableIndexOwned::new` accepts an index, it copies the index into one arr
 
 In memory, the flat arrays replace the FlatBuffer as the form of the index that the search reads. The file keeps the FlatBuffer. This form makes each search step cheaper:
 
-1. To find key `i`, the search reads `key_ends[i]` and `key_ends[i + 1]`, which are next to each other. It then reads the key bytes. There are no offsets or vtables to follow. In the FlatBuffer, the same step makes many reads through offsets and a vtable.
-2. The search reads only `index_keys` and `key_ends`. The block offsets and lengths are in other arrays, so they do not take space in the cache lines that the search loads.
+1. To find key `i`, the search reads `key_offsets[i]` and `key_offsets[i + 1]`, which are next to each other. It then reads the key bytes. There are no offsets or vtables to follow. In the FlatBuffer, the same step makes many reads through offsets and a vtable.
+2. The search reads only `index_keys` and `key_offsets`. The block offsets and lengths are in other arrays, so they do not take space in the cache lines that the search loads.
 
 In an isolated test with 65K blocks (section Performance & Cost), a binary search over the flat arrays is 2.6× to 2.7× faster than the same search over the FlatBuffer when the index is in the CPU cache (164 to 189 ns against 438 to 499 ns). It is 1.8× to 2.0× faster when the index is not in the CPU cache (598 to 747 ns against 1,164 to 1,393 ns).
 
-### Prefix values
+### Heads
 
-With flat arrays alone, the search still compares index keys in each step. To make these compares cheaper, the search compares prefix values. The prefix value of a key is the 8 bytes of the key after a shared prefix. The bytes are padded with zeros and read as a big-endian `u64`. Take two keys that start with the shared prefix. If one key is smaller, its prefix value is smaller or equal. So the search can compare two `u64` values, and only equal values need an index key compare.
+With flat arrays alone, the search still compares index keys in each step. To make these compares cheaper, the search compares heads. The head of a key is the 8 bytes of the key after a shared prefix. The bytes are padded with zeros and read as a big-endian `u64`. The rest of the key is its tail. The names come from "B-Trees Are Back". Take two keys that start with the shared prefix. If one key is smaller, its head is smaller or equal. So the search can compare two `u64` values, and only equal values need an index key compare.
 
 A shared prefix belongs to a range of keys, and its boundary keys define it. Take a group of consecutive index keys, and the index key after the group. These two boundary keys bound the group: every key of the group is at or above the first one and below the second one. The keys are sorted, so every key between the two boundary keys starts with their shared prefix. A search key between the boundary keys also starts with it, so the index needs to store only the length of the shared prefix, not its bytes.
 
-The size of the group sets how well prefix values work. With one group for the whole SST, a single key in a different part of the key space shortens the shared prefix for all keys. With small groups, such a key affects only its own group. The next section uses groups of 15 keys, one for each node of the B+ tree. "B-Trees Are Back" takes the prefix of each B-tree node from its boundary keys in the same way, and RocksDB `format_version` 8 stores the common key prefix of each index block one time ([RocksDB PR 15117](https://github.com/facebook/rocksdb/pull/15117)).
+The size of the group sets how well heads work. With one group for the whole SST, a single key in a different part of the key space shortens the shared prefix for all keys. With small groups, such a key affects only its own group. The next section uses groups of 15 keys, one for each node of the B+ tree. "B-Trees Are Back" takes the prefix of each B-tree node from its boundary keys in the same way, and RocksDB `format_version` 8 stores the common key prefix of each index block one time ([RocksDB PR 15117](https://github.com/facebook/rocksdb/pull/15117)).
 
-Smaller groups keep more prefix values distinct, but they cost more. Each group stores the length of its shared prefix. The search also computes the prefix value of the key again for each group that it visits. Larger groups, such as one for the whole SST, store fewer lengths and compute fewer prefix values, but one unusual key or one large parent then makes more values equal, and each tie costs an index key compare. The Open Questions ask whether the size should be tunable.
+Smaller groups keep more heads distinct, but they cost more. Each group stores the length of its shared prefix. The search also computes the head of the key again for each group that it visits. Larger groups, such as one for the whole SST, store fewer lengths and compute fewer heads, but one unusual key or one large parent then makes more values equal, and each tie costs an index key compare. The Open Questions ask whether the size should be tunable.
 
-In the isolated test, a binary search over prefix values is 2.0× to 2.3× faster than a binary search over the index keys in the flat arrays when the index is in the CPU cache (77 to 83 ns against 164 to 189 ns). It is 1.2× to 1.5× faster when the index is not in the CPU cache (413 to 532 ns against 598 to 747 ns). Both searches read the same arrays and use no tree.
+In the isolated test, a binary search over heads is 2.0× to 2.3× faster than a binary search over the index keys in the flat arrays when the index is in the CPU cache (77 to 83 ns against 164 to 189 ns). It is 1.2× to 1.5× faster when the index is not in the CPU cache (413 to 532 ns against 598 to 747 ns). Both searches read the same arrays and use no tree.
 
 ### Static B+ tree
 
-The tree holds the prefix values. A B+ tree keeps one value for each block in its leaf level, and its upper levels only guide the search.
+The tree holds the heads. A B+ tree keeps one value for each block in its leaf level, and its upper levels only guide the search.
 
-Each node has 128 bytes and is aligned to 128 bytes. This is one cache line on CPUs with 128-byte lines, such as Apple M-series CPUs. On x86 and AWS Graviton, which have 64-byte lines, a node is two adjacent lines, and these CPUs usually fetch the two lines together. A node of one 64-byte line holds only 7 values, so the tree needs one more level (section Alternatives). Each node holds one group of keys from the previous section. One slot of the node holds the length of the shared prefix of the group. The other 15 slots hold the prefix values of its keys. The boundary keys of a node are its first index key and the first index key of the next node on the same level.
+Each node has 128 bytes and is aligned to 128 bytes. This is one cache line on CPUs with 128-byte lines, such as Apple M-series CPUs. On x86 and AWS Graviton, which have 64-byte lines, a node is two adjacent lines, and these CPUs usually fetch the two lines together. A node of one 64-byte line holds only 7 values, so the tree needs one more level (section Alternatives). Each node holds one group of keys from the previous section. One slot of the node holds the length of the shared prefix of the group. The other 15 slots hold the heads of its keys. The boundary keys of a node are its first index key and the first index key of the next node on the same level.
 
 ```text
 StaticBTree   (5 levels for n = 65K)
@@ -137,22 +137,22 @@ StaticBTree   (5 levels for n = 65K)
   levels[0]     n / 15 nodes      (leaves)
 ```
 
-Each value of a leaf is the prefix value of the index key of one block. Each value of an upper node is the prefix value of the index key of one child. A search reads one node for each level. It computes the prefix value of the search key at the shared prefix of the node. Then it counts the values below it, and at or below it, with a plain loop.
+Each value of a leaf is the head of the index key of one block. Each value of an upper node is the head of the index key of one child. A search reads one node for each level. It computes the head of the search key at the shared prefix of the node. Then it counts the values below it, and at or below it, with a plain loop.
 
 The tree causes fewer cache misses than a binary search when the index is not fully in the CPU cache. A binary search over 65K values makes 16 steps that wait on each other, and each step can miss the cache. The tree makes 5 steps, one for each level, and its upper levels (about 40 KB for 65K blocks) often stay in the cache.
 
-In the isolated test, with 64 indexes of 65K blocks that are not in the CPU cache, the tree is 1.5× to 1.9× faster than a binary search over the same prefix values (233 to 346 ns against 413 to 532 ns). When the whole index is in the CPU cache, the binary search is a little faster. The tree uses about 9.2 bytes for each block, about 15% more than a plain array of prefix values (8 bytes for each block).
+In the isolated test, with 64 indexes of 65K blocks that are not in the CPU cache, the tree is 1.5× to 1.9× faster than a binary search over the same heads (233 to 346 ns against 413 to 532 ns). When the whole index is in the CPU cache, the binary search is a little faster. The tree uses about 9.2 bytes for each block, about 15% more than a plain array of heads (8 bytes for each block).
 
 ### Search
 
 Point gets and scans use the same search. The search goes down the tree from the root. In each node, it does these steps:
 
-1. Take the prefix value of the key at the shared prefix of the node.
+1. Take the head of the key at the shared prefix of the node.
 2. Find the values of the node that equal it. These are the tied children. They are next to each other.
-3. If there are no tied children, the values decide. The search goes to the last child whose value is below the prefix value of the key. If there is none, it goes to the first child.
+3. If there are no tied children, the values decide. The search goes to the last child whose value is below the head of the key. If there is none, it goes to the first child.
 4. If there are tied children, a binary search over their index keys finds the last tied child at or below the key. The search goes to that child. If there is none, it goes to the child before the tied children.
 
-In the leaf level, the tied children are the candidate blocks: the blocks whose prefix value equals the prefix value of the key. The search compares index keys only inside the candidates:
+In the leaf level, the tied children are the candidate blocks: the blocks whose head equals the head of the key. The search compares index keys only inside the candidates:
 
 - A point get calls `partitions_covering_key(key)`. It returns the block before the first block whose index key is at or above the key. It also returns the blocks whose index key equals the key. There can be several, because the versions of one key can fill more than one block.
 - A scan calls `partition_point_le` and `partition_point_lt` for its start and end bounds. Each returns the number of blocks whose index key is at or below the bound (`le`) or below the bound (`lt`).
@@ -164,7 +164,7 @@ candidates(key, cmp):    # cmp is <= for partition_point_le, < otherwise
     if the index is empty: return 0..0
     node = root
     for each level from the root down to the leaves:
-        v = prefix_value(key, node.prefix_len)
+        v = head(key, node.prefix_len)
         first = count of values < v in node
         last = count of values <= v in node                 # tied values: first..last
         if level is the leaves:
@@ -209,18 +209,18 @@ The Foyer hybrid cache keeps entries in memory and on local disk. Today a disk c
 The disk cache does not have to use the format of the SST. Its entries have versions (`SerializedCachedEntry::V1` and `V2`), so a new version stores the arrays as they are in memory:
 
 1. A write copies the arrays. It does not encode a FlatBuffer.
-2. A read copies the arrays back and makes sure that they are valid, in place of the verifier. The array lengths must match. `key_ends` must start at 0, never decrease, and end at the length of `index_keys`.
+2. A read copies the arrays back and makes sure that they are valid, in place of the verifier. The array lengths must match. `key_offsets` must start at 0, never decrease, and end at the length of `index_keys`.
 3. The read builds the tree. The entry does not store it.
 4. The cache still reads old entries that hold a FlatBuffer.
 
 ### Optional optimization: interpolation guess
 
-When the prefix values are evenly spaced, the index can guess the position of a key from its value. This is interpolation, as RocksDB uses for index blocks ([RocksDB blog](https://rocksdb.org/blog/2026/05/04/interpolation-search.html)). The load fits one line through the values and measures the exact maximum error of the guess. It then picks the lowest tree level whose nodes cover all positions that the error allows. The search starts there instead of at the root.
+When the heads are evenly spaced, the index can guess the position of a key from its value. This is interpolation, as RocksDB uses for index blocks ([RocksDB blog](https://rocksdb.org/blog/2026/05/04/interpolation-search.html)). The load fits one line through the values and measures the exact maximum error of the guess. It then picks the lowest tree level whose nodes cover all positions that the error allows. The search starts there instead of at the root.
 
 1. The guess gives an exact bound, so the search is always correct.
-2. The load cost is one more pass over the prefix values.
+2. The load cost is one more pass over the heads.
 3. We expect it to help evenly spaced keys, such as big-endian sequence numbers. For those keys, the error is small, so the search can skip the upper levels of the tree.
-4. We expect it to help little for hashed keys, and not at all for text keys, whose prefix values are not evenly spaced.
+4. We expect it to help little for hashed keys, and not at all for text keys, whose heads are not evenly spaced.
 
 This RFC proposes the guess as a later, optional phase.
 
@@ -251,11 +251,11 @@ A scan searches the index two times: one time for the start bound and one time f
 | 32 blocks | 310 / 777 ns | 348 / 1,257 ns | 428 / 1,551 ns | 248 / 893 ns | 328 / 944 ns | 334 / 799 ns |
 | 64 blocks | 309 / 812 ns | 355 / 1,282 ns | 435 / 1,566 ns | 267 / 973 ns | 349 / 997 ns | 330 / 809 ns |
 
-The second full search is cheap. It takes the same tree path as the first search until the two keys go to different children, so most of its nodes are already in the CPU cache. It compares only prefix values, so its time changes little with the range.
+The second full search is cheap. It takes the same tree path as the first search until the two keys go to different children, so most of its nodes are already in the CPU cache. It compares only heads, so its time changes little with the range.
 
 Bounded, Step, Gallop, and Peek compare index keys, which are stored apart from the nodes. Each compare can read a new cache line. In the CPU cache, Gallop is faster than Full for every range up to 64 blocks, but gets slower as the number blocks to scan increases. Out of the CPU cache, the forward searches are about 10% faster for 1 or 2 blocks, but they are slower from 4 blocks on.
 
-Leaf compares only the prefix values of a leaf that the first search just read. It is faster than Full for ranges of 1 to 8 blocks, by 8% to 27% in the CPU cache and by 1% to 9% out of it. For longer ranges, it falls back to a second search, and it is at most 8% slower than Full. Since the index search cost is relatively more significant for short scans, this optimization might be worth doing.
+Leaf compares only the heads of a leaf that the first search just read. It is faster than Full for ranges of 1 to 8 blocks, by 8% to 27% in the CPU cache and by 1% to 9% out of it. For longer ranges, it falls back to a second search, and it is at most 8% slower than Full. Since the index search cost is relatively more significant for short scans, this optimization might be worth doing.
 
 ## Impact Analysis
 
@@ -342,7 +342,7 @@ On x86:
 | 64 × 65K blocks, not in the CPU cache | hashed | 957 to 1,395 ns | 245 to 455 ns | 3.5× |
 | 64 × 65K blocks, not in the CPU cache | sequential | 963 to 1,376 ns | 260 to 394 ns | 3.6× |
 
-The isolated test times each step of the design on its own, on Graviton. It finds `partition_point_le` for random keys in the same synthetic indexes, with each search waiting for the one before it, and with no read of the block offset. It compares a binary search over the index keys in the FlatBuffer, the same search over the flat arrays, a binary search over prefix values (with one shared prefix for each SST and no tree), and the tree. The sections above give its results.
+The isolated test times each step of the design on its own, on Graviton. It finds `partition_point_le` for random keys in the same synthetic indexes, with each search waiting for the one before it, and with no read of the block offset. It compares a binary search over the index keys in the FlatBuffer, the same search over the flat arrays, a binary search over heads (with one shared prefix for each SST and no tree), and the tree. The sections above give its results.
 
 - Latency: point gets spend less CPU in each SST they search. A get takes 10.99 to 11.29 µs, against 11.45 to 11.70 µs today, which is about 4% less. The index search drops from 6.6% to 2.3% of the CPU of a get. Scans and seeks gain on the search when they open an iterator or seek.
 - Memory: the cache weight of an index is the memory of its arrays and its tree. In the prototype, an index of 65K blocks uses 8% to 15% less memory than today, with the tree included, because the arrays drop the FlatBuffer table, offsets, and padding of each block.
@@ -383,16 +383,16 @@ The isolated test times each step of the design on its own, on Graviton. It find
 ## Alternatives
 
 - Status quo. The search cost grows with the number of SSTs that a get searches.
-- Flat arrays only. This gives up the gains of the prefix values and the tree.
-- One shared prefix for each SST. It needs no slot in each node, and the search computes the prefix value of the key one time. But one key from another part of the key space shortens the prefix of the whole SST, and more values then tie.
-- A binary search over the prefix values, with no tree. It misses the CPU cache more often (section Static B+ tree).
+- Flat arrays only. This gives up the gains of the heads and the tree.
+- One shared prefix for each SST. It needs no slot in each node, and the search computes the head of the key one time. But one key from another part of the key space shortens the prefix of the whole SST, and more values then tie.
+- A binary search over the heads, with no tree. It misses the CPU cache more often (section Static B+ tree).
 - Nodes of one 64-byte cache line on x86 and Graviton. A node holds 7 values, so 65K blocks need 6 levels. In the benchmark, 128-byte nodes are 10% to 17% faster.
 - Delta-encoded keys with restart points, as RocksDB uses for data blocks. RocksDB stores index keys in full by default (`index_block_restart_interval` = 1). Delta encoding saves memory, but the search must decode keys one by one.
 
 ## Open Questions
 
-- Should the granularity of the shared prefix be tunable? This RFC takes one shared prefix for each node. A more general design takes one shared prefix for each group of nodes, from one node up to the whole SST. A larger group needs fewer prefix lengths and fewer prefix values of the search key, but keeps fewer values distinct.
-- The prefix value has 8 bytes. Is this the right size? A wider value keeps more values distinct, but a node then holds fewer values.
+- Should the granularity of the shared prefix be tunable? This RFC takes one shared prefix for each node. A more general design takes one shared prefix for each group of nodes, from one node up to the whole SST. A larger group needs fewer prefix lengths and fewer heads of the search key, but keeps fewer values distinct.
+- The head has 8 bytes. Is this the right size? A wider value keeps more values distinct, but a node then holds fewer values.
 - Should the prefix length of a node be in a slot of the node, or in a separate array for each level? A slot needs no extra memory read, but it costs one value in each node.
 - Are evenly spaced keys, such as big-endian sequence numbers, common among SlateDB users? The answer decides whether the interpolation guess is worth its own phase.
 - How much faster is the node search with explicit SIMD, on x86 and on ARM?
