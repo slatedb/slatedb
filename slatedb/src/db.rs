@@ -2282,7 +2282,7 @@ mod tests {
     use fail_parallel::FailPointRegistry;
     use futures::{future, future::join_all, FutureExt, StreamExt};
     use object_store::memory::InMemory;
-    use object_store::ObjectStore;
+    use object_store::{ObjectStore, ObjectStoreExt};
     use proptest::test_runner::{TestRng, TestRunner};
     use slatedb_common::clock::DefaultSystemClock;
     use slatedb_common::clock::MockSystemClock;
@@ -4337,6 +4337,9 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
         let path = "/tmp/test_idle_db_reports_no_object_store_errors";
+        // GC writes this boundary, and every manifest poll then reads it back unchanged.
+        let boundary = Path::from(format!("{path}/gc/manifest.boundary"));
+        object_store.put(&boundary, "0".into()).await.unwrap();
         let db = Db::builder(path, object_store)
             .with_settings(test_db_options(0, 1024, None))
             .with_metrics_recorder(metrics_recorder.clone())
@@ -4371,8 +4374,8 @@ mod tests {
             .sum();
         assert_eq!(
             errors, 0,
-            "an answer that the DB expects, like a NotFound on the next manifest, is not an \
-             object store error"
+            "an answer that the DB expects, like a NotFound on the next manifest or a \
+             NotModified on an unchanged GC boundary, is not an object store error"
         );
         db.close().await.unwrap();
     }

@@ -178,10 +178,11 @@ fn count_read_bytes(mut result: GetResult, read_bytes: &Arc<dyn CounterFn>) -> G
 
 /// Whether a GET counts as successful in the metrics.
 ///
-/// A `NotFound` is a normal answer when the caller marked the GET with [`ExpectedNotFound`].
+/// `NotModified` answers a conditional GET whose object hasn't changed. A `NotFound` is
+/// a normal answer when the caller marked the GET with [`ExpectedNotFound`].
 fn is_successful_get(result: &object_store::Result<GetResult>, not_found_expected: bool) -> bool {
     match result {
-        Ok(_) => true,
+        Ok(_) | Err(object_store::Error::NotModified { .. }) => true,
         Err(object_store::Error::NotFound { .. }) => not_found_expected,
         Err(_) => false,
     }
@@ -879,6 +880,13 @@ mod tests {
         }
     }
 
+    fn not_modified() -> object_store::Error {
+        object_store::Error::NotModified {
+            path: "a".to_string(),
+            source: "unchanged".into(),
+        }
+    }
+
     fn generic() -> object_store::Error {
         object_store::Error::Generic {
             store: "test",
@@ -890,6 +898,7 @@ mod tests {
     #[case::unexpected_not_found(not_found(), false, false)]
     #[case::expected_not_found(not_found(), true, true)]
     #[case::other_error_when_not_found_expected(generic(), true, false)]
+    #[case::not_modified(not_modified(), false, true)]
     fn test_is_successful_get(
         #[case] error: object_store::Error,
         #[case] not_found_expected: bool,
