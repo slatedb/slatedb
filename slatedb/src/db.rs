@@ -2255,7 +2255,7 @@ mod tests {
     use crate::db_stats::IMMUTABLE_MEMTABLE_FLUSHES;
     use crate::format::sst::SsTableFormat;
     use crate::instrumented_object_store::stats::{
-        REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT,
+        ERROR_COUNT as OBJECT_STORE_ERROR_COUNT, REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT,
         REQUEST_DURATION_SECONDS as OBJECT_STORE_REQUEST_DURATION_SECONDS,
     };
     use crate::iter::{IterationOrder, RowEntryIterator};
@@ -4327,6 +4327,53 @@ mod tests {
         assert!(main_after > main_before);
         assert!(wal_hist_after > wal_hist_before);
         assert!(main_hist_after > main_hist_before);
+        db.close().await.unwrap();
+    }
+
+    // Regression test for https://github.com/slatedb/slatedb/issues/2308.
+    #[tokio::test]
+    async fn test_idle_db_reports_no_object_store_errors() {
+        // given:
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
+        let path = "/tmp/test_idle_db_reports_no_object_store_errors";
+        let db = Db::builder(path, object_store)
+            .with_settings(test_db_options(0, 1024, None))
+            .with_metrics_recorder(metrics_recorder.clone())
+            .build()
+            .await
+            .unwrap();
+        let gets = || {
+            let labels = object_store_labels("db", "main", "get", "get");
+            lookup_metric_with_labels(&metrics_recorder, OBJECT_STORE_REQUEST_COUNT, &labels)
+                .unwrap_or(0)
+        };
+
+        // when:
+        let gets_at_open = gets();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while gets() < gets_at_open + 10 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the background manifest polls did not run within timeout");
+
+        // then:
+        let errors: u64 = metrics_recorder
+            .snapshot()
+            .by_name(OBJECT_STORE_ERROR_COUNT)
+            .iter()
+            .map(|metric| match metric.value {
+                MetricValue::Counter(count) => count,
+                ref other => panic!("expected counter metric, got {other:?}"),
+            })
+            .sum();
+        assert_eq!(
+            errors, 0,
+            "an answer that the DB expects, like a NotFound on the next manifest, is not an \
+             object store error"
+        );
         db.close().await.unwrap();
     }
 
