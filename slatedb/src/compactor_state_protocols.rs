@@ -484,7 +484,9 @@ mod tests {
             expected_epoch,
         )
         .await;
-        let compactor_epoch = if should_claim {
+        // A snapshot carries A's writer epoch, so it refuses to claim once B
+        // has fenced A. A fresh load has no writer epoch to compare.
+        let compactor_epoch = if should_claim && !use_snapshot {
             assert_eq!(claim.unwrap().manifest.local_epoch(), 2);
             2
         } else {

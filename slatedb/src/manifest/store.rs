@@ -123,11 +123,22 @@ impl FenceableManifest {
 
     /// Snapshot the locally held manifest version. Refresh the snapshot if its
     /// compactor epoch is behind the expected one.
+    ///
+    /// Every write from the snapshot, including the compactor epoch claim,
+    /// returns `Fenced` once the manifest carries a newer writer epoch.
     pub(crate) async fn snapshot(
         &self,
         expected_compactor_epoch: Option<u64>,
     ) -> Result<StoredManifest, SlateDBError> {
-        let mut inner = self.inner.snapshot()?;
+        let writer_epoch = self.inner.local_epoch();
+        let mut invariants = manifest_invariants();
+        invariants.push(Arc::new(move |dirty: &Manifest, _: &Manifest| {
+            if dirty.writer_epoch > writer_epoch {
+                return Err(SlateDBError::Fenced.into());
+            }
+            Ok(())
+        }));
+        let mut inner = self.inner.snapshot()?.with_invariants(invariants);
         // An exact claim checks its epoch before attempting a write. If another
         // compactor may already have claimed that epoch, read the latest version.
         if expected_compactor_epoch.is_some_and(|epoch| epoch > inner.object().compactor_epoch) {
