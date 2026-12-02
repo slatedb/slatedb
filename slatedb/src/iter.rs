@@ -58,8 +58,18 @@ pub(crate) trait TrackedRowEntryIterator: RowEntryIterator {
 /// Defines an enum with one iterator per variant and implements
 /// [`RowEntryIterator`] for it by delegating to the variant. Code that holds one
 /// of several iterator types holds such an enum instead of boxing them, so that
-/// `next` does not box a future per entry. A variant may be `#[cfg(...)]`, such
-/// as one for an iterator that only tests build.
+/// `next` does not box a future per entry.
+///
+/// The input must follow these rules:
+///
+/// - The enum may have any attributes, such as doc comments, `#[derive(...)]`
+///   or `#[allow(...)]`. Put them before the visibility.
+/// - The enum may have one lifetime parameter, and no type parameters.
+/// - Each variant is a tuple variant with exactly one field. That field must
+///   implement [`RowEntryIterator`].
+/// - A variant may have only doc comments and at most one `#[cfg(...)]`, in that
+///   order. Other variant attributes do not match. Use `#[cfg(...)]` for an
+///   iterator that only tests build.
 macro_rules! row_entry_iterator_enum {
     (
         $(#[$meta:meta])*

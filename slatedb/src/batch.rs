@@ -404,7 +404,7 @@ pub mod benches {
 
 /// Iterator over `WriteBatch` entries.
 pub(crate) struct WriteBatchIterator {
-    iter: Peekable<Box<dyn Iterator<Item = RowEntry> + Send + Sync>>,
+    iter: Peekable<std::vec::IntoIter<RowEntry>>,
     ordering: IterationOrder,
 }
 
@@ -456,10 +456,8 @@ impl WriteBatchIterator {
                 .collect(),
         };
 
-        let iter: Box<dyn Iterator<Item = RowEntry> + Send + Sync> = Box::new(entries.into_iter());
-
         Self {
-            iter: iter.peekable(),
+            iter: entries.into_iter().peekable(),
             ordering,
         }
     }

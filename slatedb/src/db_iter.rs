@@ -392,7 +392,15 @@ impl DbIterator {
 
     pub(crate) async fn next_entry(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
         let read_span = self.read_span.clone();
-        self.next_entry_inner().instrument(read_span).await
+        // The iterators below inline their futures in one another, so this
+        // future nests every layer of the read. Boxing it here keeps that depth
+        // out of the futures of callers, which would otherwise need a higher
+        // `recursion_limit` to compile. The box holds the whole loop of
+        // `next_entry_inner`, so one call allocates once, even when it skips many
+        // tombstones.
+        Box::pin(self.next_entry_inner())
+            .instrument(read_span)
+            .await
     }
 
     async fn next_entry_inner(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
@@ -400,11 +408,7 @@ impl DbIterator {
             Err(error)
         } else {
             let result = loop {
-                // The iterators below inline their futures in one another, so
-                // this future nests every layer of the read. Boxing it here, once
-                // per entry, keeps that depth out of the futures of callers, which
-                // would otherwise need a higher `recursion_limit` to compile.
-                let next = Box::pin(self.iter.next()).await;
+                let next = self.iter.next().await;
                 // Keep cached iteration cooperative.
                 tokio::task::coop::consume_budget().await;
                 match next {
