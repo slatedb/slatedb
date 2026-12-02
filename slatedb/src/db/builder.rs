@@ -1318,10 +1318,12 @@ impl<P: Into<Path>> CompactorBuilder<P> {
 
     /// Attempts to claim compactor epoch `expected_epoch + 1`.
     ///
-    /// If a different compactor epoch is observed, startup fails with
-    /// [`crate::CloseReason::Fenced`]. Writer epoch changes are tolerated.
-    /// Without this option, startup retries claims against newer compactors.
-    /// `expected_epoch` must be less than `u64::MAX`.
+    /// Startup fails with [`crate::CloseReason::Fenced`] if the manifest has a
+    /// different compactor epoch. Standalone compactors built with [`Self::build`]
+    /// tolerate writer epoch changes. Embedded compactors attached through
+    /// [`DbBuilder::with_compactor_builder`] fail with [`crate::CloseReason::Fenced`]
+    /// if a newer writer epoch appears. Without this option, startup retries claims
+    /// against newer compactors. `expected_epoch` must be less than `u64::MAX`.
     pub fn with_expected_epoch(mut self, expected_epoch: u64) -> Self {
         self.expected_epoch = Some(expected_epoch);
         self
