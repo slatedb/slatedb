@@ -1322,8 +1322,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     /// different compactor epoch. Standalone compactors built with [`Self::build`]
     /// tolerate writer epoch changes. Embedded compactors attached through
     /// [`DbBuilder::with_compactor_builder`] fail with [`crate::CloseReason::Fenced`]
-    /// if a newer writer epoch appears. Without this option, startup retries claims
-    /// against newer compactors. `expected_epoch` must be less than `u64::MAX`.
+    /// if a newer writer epoch appears.
     pub fn with_expected_epoch(mut self, expected_epoch: u64) -> Self {
         self.expected_epoch = Some(expected_epoch);
         self
