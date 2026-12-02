@@ -23,6 +23,7 @@ npm install @slatedb/uniffi
 ## API Model
 
 - `ObjectStore.resolve(...)` opens an object store from a URL such as `memory:///` or `file:///...`
+- `ObjectStore.resolve_with_options(...)` does the same, but also takes a `Map` of store options such as S3 credentials
 - `DbBuilder` opens a writable database and `DbReaderBuilder` opens a read-only reader
 - keys and values are binary; pass `Buffer` or `Uint8Array`
 - most database operations are async and should be awaited
@@ -72,6 +73,81 @@ main().catch((error) => {
 ```
 
 Replace `memory:///` with any object store URL supported by Rust's [`object_store`](https://docs.rs/object_store/latest/object_store/fn.parse_url_opts.html) crate.
+
+## Object Store Options
+
+Use `ObjectStore.resolve_with_options(...)` to give a store its own credentials.
+The options apply only to that store. They do not change `process.env`.
+
+```js
+import { ObjectStore } from "@slatedb/uniffi";
+
+const store = ObjectStore.resolve_with_options(
+  "s3://my-bucket",
+  new Map(
+    Object.entries({
+      aws_access_key_id: credentials.accessKeyId,
+      aws_secret_access_key: credentials.secretAccessKey,
+      aws_session_token: credentials.sessionToken,
+      aws_region: "us-east-1",
+    }),
+  ),
+);
+```
+
+Option keys are the `object_store` crate's config keys. For S3, see
+[`AmazonS3ConfigKey`](https://docs.rs/object_store/latest/object_store/aws/enum.AmazonS3ConfigKey.html).
+An option overrides an environment variable with the same name.
+An unknown key for an S3, Azure, or GCS URL causes an error.
+
+## Local Object Mirror
+
+`ObjectStoreMirrorBuilder` wraps an object store and keeps the compacted SSTs of one database on
+local disk. The database then reads those SSTs from local disk. WAL SSTs and manifests stay in the
+wrapped store only.
+
+```js
+import { DbBuilder, ObjectStore, ObjectStoreMirrorBuilder } from "@slatedb/uniffi";
+
+const remote = ObjectStore.resolve("s3://my-bucket");
+const mirror = await new ObjectStoreMirrorBuilder("/var/lib/slatedb/mirror", remote).build();
+const db = await new DbBuilder("demo-db", mirror).build();
+```
+
+- Build one mirror for each database, and use it each time you open that database.
+- Each mirror locks its local directory. `build` fails with an `Unavailable` error if another
+  mirror holds the lock. The lock is released after the mirror store and all handles opened with
+  it are disposed.
+- The local volume must hold the whole database. The mirror does not evict SSTs.
+- Create a clone with the wrapped store, not with a mirror. Then open the clone with its own
+  mirror.
+
+### Mirrored Segments
+
+By default, the mirror keeps all segments. Give it a `SegmentFilter` to keep only some segments.
+The database reads the other segments from the wrapped store.
+
+```js
+class HotSegments {
+  should_mirror(segment) {
+    return Buffer.from(segment).toString("utf8") !== "cold";
+  }
+}
+
+const builder = new ObjectStoreMirrorBuilder("/var/lib/slatedb/mirror", remote);
+builder.with_segment_filter(new HotSegments());
+const mirror = await builder.build();
+```
+
+- The mirror keeps one answer for each segment and manifest version. It asks again when the
+  database writes a new manifest, at a flush or a compaction.
+- The empty prefix is the root segment. A database without a segment extractor has only the root
+  segment, so `false` for it turns the mirror off.
+- A changed answer takes effect at the next manifest. Then the mirror downloads the SSTs of a
+  segment that it starts to keep, and removes the local copies of a segment that it stops keeping.
+- While those downloads run, reads of the segment can fail with a `Data` error.
+- An error from the filter counts as `false` for that manifest version. The mirror logs a warning.
+- The filter blocks a runtime thread that all databases share, so it must return quickly.
 
 ## Metrics
 

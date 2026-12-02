@@ -24,7 +24,7 @@ minutes of activity.
 ## Other benchmarking tools
 
 - [slatedb-bencher](https://github.com/slatedb/slatedb/tree/main/slatedb-bencher)
-  runs configurable database, compaction, and transaction benchmarks against
+  runs configurable database, range scan, compaction, and transaction benchmarks against
   an object store. Its
   [README](https://github.com/slatedb/slatedb/blob/main/slatedb-bencher/README.md)
   documents the command-line options, and
@@ -34,16 +34,6 @@ minutes of activity.
 - SlateDB uses [Criterion](https://bheisler.github.io/criterion.rs/) for
   microbenchmarks of internal functions. The benchmark sources live in
   [slatedb/benches](https://github.com/slatedb/slatedb/tree/main/slatedb/benches).
-
-## Nightly microbenchmarks
-
-The
-[nightly workflow](https://github.com/slatedb/slatedb/actions/workflows/nightly.yaml)
-runs the Criterion microbenchmarks on [WarpBuild](https://warpbuild.com)'s
-[warp-ubuntu-latest-arm64-8x](https://docs.warpbuild.com/cloud-runners) ARM
-runners. It also records profiles with [pprof-rs](https://github.com/tikv/pprof-rs)
-and uploads them to [pprof.me](https://pprof.me). The GitHub Actions job summary
-links to each profile.
 
 ## Benchmarking object stores
 
