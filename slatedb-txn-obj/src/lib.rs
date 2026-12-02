@@ -419,6 +419,11 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
         self.local_epoch
     }
 
+    /// Returns the function that reads this object's epoch from a value.
+    pub fn get_epoch(&self) -> fn(&T) -> u64 {
+        self.get_epoch
+    }
+
     #[allow(clippy::panic)]
     fn check_epoch(&self) -> Result<(), TransactionalObjectError> {
         let stored_epoch = (self.get_epoch)(self.delegate.object());
@@ -476,10 +481,11 @@ pub struct SimpleTransactionalObject<T, Id = MonotonicId> {
 }
 
 impl<T: Clone, Id> SimpleTransactionalObject<T, Id> {
-    /// Register invariants that are checked against the dirty value before every `update`. The
-    /// first failing invariant aborts the write with its error wrapped in `CallbackError`.
+    /// Appends invariants that `update` checks against the dirty value before
+    /// each write. The first failing invariant aborts the write and wraps its
+    /// error in `CallbackError`.
     pub fn with_invariants(mut self, invariants: Vec<Invariant<T>>) -> Self {
-        self.invariants = invariants;
+        self.invariants.extend(invariants);
         self
     }
 
@@ -1614,5 +1620,63 @@ mod tests {
         // write was aborted: id unchanged and stored value still the original.
         assert_eq!(1, sr.id());
         assert_eq!(1, store.try_read_latest().await.unwrap().unwrap().1.payload);
+    }
+
+    #[tokio::test]
+    async fn test_with_invariants_appends_in_registration_order() {
+        let store = new_store();
+        let first_calls = Arc::new(AtomicU64::new(0));
+        let second_calls = Arc::new(AtomicU64::new(0));
+        let mut sr = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 0,
+                payload: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .with_invariants(vec![ceiling_invariant(
+            10,
+            "first",
+            Arc::clone(&first_calls),
+        )])
+        .with_invariants(vec![ceiling_invariant(
+            5,
+            "second",
+            Arc::clone(&second_calls),
+        )]);
+
+        let mut dirty = sr.prepare_dirty().unwrap();
+        dirty.value.payload = 4;
+        sr.update(dirty).await.unwrap();
+        assert_eq!(1, first_calls.load(Ordering::SeqCst));
+        assert_eq!(1, second_calls.load(Ordering::SeqCst));
+
+        // Exceeds only the appended second invariant.
+        let mut dirty = sr.prepare_dirty().unwrap();
+        dirty.value.payload = 7;
+        let err = sr.update(dirty).await.unwrap_err();
+        match err {
+            TransactionalObjectError::CallbackError(e) => {
+                assert!(e.to_string().contains("second"), "unexpected error: {e}");
+            }
+            other => panic!("expected CallbackError, got {other:?}"),
+        }
+        assert_eq!(2, first_calls.load(Ordering::SeqCst));
+        assert_eq!(2, second_calls.load(Ordering::SeqCst));
+
+        // Exceeds the original first invariant and short-circuits before the second.
+        let mut dirty = sr.prepare_dirty().unwrap();
+        dirty.value.payload = 12;
+        let err = sr.update(dirty).await.unwrap_err();
+        match err {
+            TransactionalObjectError::CallbackError(e) => {
+                assert!(e.to_string().contains("first"), "unexpected error: {e}");
+            }
+            other => panic!("expected CallbackError, got {other:?}"),
+        }
+        assert_eq!(3, first_calls.load(Ordering::SeqCst));
+        assert_eq!(2, second_calls.load(Ordering::SeqCst));
     }
 }

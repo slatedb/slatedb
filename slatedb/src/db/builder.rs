@@ -1511,7 +1511,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         let (_tx, rx) = async_channel::unbounded();
         let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
         let stats = Arc::new(CompactionStats::new(&recorder));
-        let manifest = writer_manifest.snapshot(self.expected_epoch).await?;
+        let manifest = writer_manifest.snapshot()?;
         let worker = options.worker.as_ref().map(|opts| (opts, manifest.clone()));
         let handler = CompactorEventHandler::new(
             manifest,

@@ -458,7 +458,7 @@ mod tests {
             .unwrap();
         let writer_b = fence_writer(latest).await.unwrap();
         CompactorStateWriter::new(
-            writer_b.snapshot(None).await.unwrap(),
+            writer_b.snapshot().unwrap(),
             Arc::new(CompactionsStore::new(&root, store)),
             clock.clone(),
             &options,
@@ -469,7 +469,7 @@ mod tests {
         .unwrap();
 
         let manifest = if use_snapshot {
-            writer_a.snapshot(expected_epoch).await.unwrap()
+            writer_a.snapshot().unwrap()
         } else {
             StoredManifest::load(manifests.clone(), clock.clone())
                 .await

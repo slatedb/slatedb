@@ -51,11 +51,16 @@ impl FenceableManifest {
     }
 
     pub(crate) async fn init_compactor(
-        stored_manifest: StoredManifest,
+        mut stored_manifest: StoredManifest,
         manifest_update_timeout: Duration,
         system_clock: Arc<dyn SystemClock>,
         expected_epoch: Option<u64>,
     ) -> Result<Self, SlateDBError> {
+        // An exact claim checks its epoch before a write. If another compactor
+        // may already have claimed that epoch, read the latest version.
+        if expected_epoch.is_some_and(|epoch| epoch > stored_manifest.manifest().compactor_epoch) {
+            stored_manifest.refresh().await?;
+        }
         Self::init(
             stored_manifest,
             manifest_update_timeout,
@@ -121,29 +126,21 @@ impl FenceableManifest {
         Ok(Self { inner, clock })
     }
 
-    /// Snapshot the locally held manifest version. Refresh the snapshot if its
-    /// compactor epoch is behind the expected one.
+    /// Snapshots the local manifest version.
     ///
-    /// Every write from the snapshot, including the compactor epoch claim,
-    /// returns `Fenced` once the manifest carries a newer writer epoch.
-    pub(crate) async fn snapshot(
-        &self,
-        expected_compactor_epoch: Option<u64>,
-    ) -> Result<StoredManifest, SlateDBError> {
-        let writer_epoch = self.inner.local_epoch();
-        let mut invariants = manifest_invariants();
-        invariants.push(Arc::new(move |dirty: &Manifest, _: &Manifest| {
-            if dirty.writer_epoch > writer_epoch {
-                return Err(SlateDBError::Fenced.into());
-            }
-            Ok(())
-        }));
-        let mut inner = self.inner.snapshot()?.with_invariants(invariants);
-        // An exact claim checks its epoch before attempting a write. If another
-        // compactor may already have claimed that epoch, read the latest version.
-        if expected_compactor_epoch.is_some_and(|epoch| epoch > inner.object().compactor_epoch) {
-            inner.refresh().await?;
-        }
+    /// Every write from the snapshot returns `Fenced` once the manifest carries
+    /// a newer epoch for this handle.
+    pub(crate) fn snapshot(&self) -> Result<StoredManifest, SlateDBError> {
+        let local_epoch = self.inner.local_epoch();
+        let get_epoch = self.inner.get_epoch();
+        let inner = self.inner.snapshot()?.with_invariants(vec![Arc::new(
+            move |dirty: &Manifest, _: &Manifest| {
+                if (get_epoch)(dirty) > local_epoch {
+                    return Err(SlateDBError::Fenced.into());
+                }
+                Ok(())
+            },
+        )]);
         Ok(StoredManifest {
             inner,
             clock: self.clock.clone(),
@@ -1906,5 +1903,135 @@ mod tests {
             Some(SlateDBError::Fenced)
         ));
         assert!(fm_a.refresh().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_compactor_snapshot_fences_on_compactor_epoch() {
+        let store = new_memory_manifest_store();
+        let clock = Arc::new(DefaultSystemClock::new());
+        let timeout = Duration::from_secs(5);
+        let initial =
+            StoredManifest::create_new_db(store.clone(), ManifestCore::new(), clock.clone())
+                .await
+                .unwrap();
+
+        let compactor1 = FenceableManifest::init_compactor(initial, timeout, clock.clone(), None)
+            .await
+            .unwrap();
+        let stale_snapshot = compactor1.snapshot().unwrap();
+
+        let latest = StoredManifest::load(store.clone(), clock.clone())
+            .await
+            .unwrap();
+        let mut compactor2 =
+            FenceableManifest::init_compactor(latest, timeout, clock.clone(), None)
+                .await
+                .unwrap();
+
+        // Reject writes once a newer compactor fences compactor1, even while
+        // writer_epoch stays at or below compactor1's epoch.
+        let fenced = FenceableManifest::init_writer(
+            stale_snapshot,
+            timeout,
+            clock.clone(),
+            EpochClaim::Increment,
+        )
+        .await;
+        assert!(matches!(fenced, Err(SlateDBError::Fenced)));
+
+        // Allow writes when writer_epoch exceeds compactor2's epoch and no newer
+        // compactor has fenced compactor2.
+        let latest = StoredManifest::load(store.clone(), clock.clone())
+            .await
+            .unwrap();
+        FenceableManifest::init_writer(
+            latest,
+            timeout,
+            clock.clone(),
+            EpochClaim::AssignIfGreater(5),
+        )
+        .await
+        .unwrap();
+        compactor2.refresh().await.unwrap();
+        let allowed_snapshot = compactor2.snapshot().unwrap();
+        let writer =
+            FenceableManifest::init_writer(allowed_snapshot, timeout, clock, EpochClaim::Increment)
+                .await
+                .unwrap();
+        assert_eq!(writer.local_epoch(), 6);
+        let latest = store.read_latest_manifest().await.unwrap();
+        assert_eq!((latest.writer_epoch(), latest.compactor_epoch()), (6, 2));
+    }
+
+    #[tokio::test]
+    async fn test_chained_snapshot_preserves_outer_epoch_fence() {
+        let store = new_memory_manifest_store();
+        let clock = Arc::new(DefaultSystemClock::new());
+        let timeout = Duration::from_secs(5);
+        let initial =
+            StoredManifest::create_new_db(store.clone(), ManifestCore::new(), clock.clone())
+                .await
+                .unwrap();
+
+        let writer1 =
+            FenceableManifest::init_writer(initial, timeout, clock.clone(), EpochClaim::Increment)
+                .await
+                .unwrap();
+        let compactor1 = FenceableManifest::init_compactor(
+            writer1.snapshot().unwrap(),
+            timeout,
+            clock.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut chained = compactor1.snapshot().unwrap();
+
+        // A newer writer fences writer1 without advancing compactor_epoch.
+        let latest = StoredManifest::load(store.clone(), clock.clone())
+            .await
+            .unwrap();
+        FenceableManifest::init_writer(latest, timeout, clock, EpochClaim::Increment)
+            .await
+            .unwrap();
+
+        chained.refresh().await.unwrap();
+        let dirty = chained.prepare_dirty().unwrap();
+        assert!(matches!(
+            chained.update(dirty).await,
+            Err(SlateDBError::Fenced)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_init_compactor_refreshes_stale_manifest_for_expected_epoch() {
+        let store = new_memory_manifest_store();
+        let clock = Arc::new(DefaultSystemClock::new());
+        let timeout = Duration::from_secs(5);
+        let initial =
+            StoredManifest::create_new_db(store.clone(), ManifestCore::new(), clock.clone())
+                .await
+                .unwrap();
+
+        let writer =
+            FenceableManifest::init_writer(initial, timeout, clock.clone(), EpochClaim::Increment)
+                .await
+                .unwrap();
+
+        // Another compactor claims epoch 1 while the writer still holds epoch 0.
+        let latest = StoredManifest::load(store.clone(), clock.clone())
+            .await
+            .unwrap();
+        FenceableManifest::init_compactor(latest, timeout, clock.clone(), None)
+            .await
+            .unwrap();
+
+        let compactor =
+            FenceableManifest::init_compactor(writer.snapshot().unwrap(), timeout, clock, Some(1))
+                .await
+                .unwrap();
+        assert_eq!(compactor.local_epoch(), 2);
+        let latest = store.read_latest_manifest().await.unwrap();
+        assert_eq!((latest.writer_epoch(), latest.compactor_epoch()), (1, 2));
     }
 }
