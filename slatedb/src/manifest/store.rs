@@ -131,18 +131,8 @@ impl FenceableManifest {
     /// Every write from the snapshot returns `Fenced` once the manifest carries
     /// a newer epoch for this handle.
     pub(crate) fn snapshot(&self) -> Result<StoredManifest, SlateDBError> {
-        let local_epoch = self.inner.local_epoch();
-        let get_epoch = self.inner.get_epoch();
-        let inner = self.inner.snapshot()?.with_invariants(vec![Arc::new(
-            move |dirty: &Manifest, _: &Manifest| {
-                if (get_epoch)(dirty) > local_epoch {
-                    return Err(SlateDBError::Fenced.into());
-                }
-                Ok(())
-            },
-        )]);
         Ok(StoredManifest {
-            inner,
+            inner: self.inner.snapshot()?,
             clock: self.clock.clone(),
         })
     }
