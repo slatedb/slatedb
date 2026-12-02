@@ -407,6 +407,13 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
         .await
     }
 
+    /// Copies the underlying transactional object at its current version so a
+    /// caller can claim an independent epoch against the same store.
+    pub fn snapshot(&self) -> Result<SimpleTransactionalObject<T>, TransactionalObjectError> {
+        self.check_epoch()?;
+        Ok(self.delegate.clone())
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn local_epoch(&self) -> u64 {
         self.local_epoch

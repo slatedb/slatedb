@@ -149,7 +149,7 @@ use crate::format::sst::{validate_block_alignment, BlockTransformer, SsTableForm
 use crate::garbage_collector::GC_TASK_NAME;
 use crate::garbage_collector::{GarbageCollector, GcFilter};
 use crate::instrumented_object_store::{InstrumentedObjectStore, ObjectStoreComponent};
-use crate::manifest::store::{ManifestStore, StoredManifest};
+use crate::manifest::store::{FenceableManifest, ManifestStore, StoredManifest};
 use crate::manifest::ManifestCore;
 use crate::memtable_flusher::MemtableFlusher;
 use crate::merge_operator::MergeOperatorType;
@@ -778,11 +778,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 self.block_cache_policy.clone(),
             ));
             let compactor_handlers = builder
-                .build_handler(
-                    compactor_table_store,
-                    manifest_store.clone(),
-                    compactions_store.clone(),
-                )
+                .build_handler(compactor_table_store, &manifest, compactions_store.clone())
                 .await?;
             task_executor.add_handler(
                 COMPACTOR_TASK_NAME.to_string(),
@@ -1499,7 +1495,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     pub(crate) async fn build_handler(
         self,
         table_store: Arc<TableStore>,
-        manifest_store: Arc<ManifestStore>,
+        writer_manifest: &FenceableManifest,
         compactions_store: Arc<CompactionsStore>,
     ) -> Result<CompactorHandlers, SlateDBError> {
         let recorder = MetricsRecorderHelper::new(
@@ -1513,8 +1509,10 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         let (_tx, rx) = async_channel::unbounded();
         let scheduler = Arc::from(scheduler_supplier.compaction_scheduler(&options));
         let stats = Arc::new(CompactionStats::new(&recorder));
+        let manifest = writer_manifest.snapshot(self.expected_epoch).await?;
+        let worker = options.worker.as_ref().map(|opts| (opts, manifest.clone()));
         let handler = CompactorEventHandler::new(
-            manifest_store.clone(),
+            manifest,
             compactions_store.clone(),
             options.clone(),
             scheduler,
@@ -1525,12 +1523,12 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.expected_epoch,
         )
         .await?;
-        let worker = options.worker.clone().map(|worker_options| {
+        let worker = worker.map(|(worker_options, worker_manifest)| {
             CompactionWorkerHandler::build_worker_handler(
-                manifest_store,
+                worker_manifest,
                 compactions_store,
                 table_store,
-                Arc::new(worker_options),
+                Arc::new(worker_options.clone()),
                 self.compaction_runtime,
                 self.rand,
                 stats,
@@ -1705,14 +1703,9 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
         // external_dbs list is only written when the clone or union manifest is
         // created and only shrinks afterwards, so a snapshot taken at startup
         // covers every SST a later compaction job can reference.
-        let external_ssts =
-            match StoredManifest::try_load(manifest_store.clone(), self.system_clock.clone())
-                .await?
-            {
-                Some(manifest) => manifest.manifest().external_ssts(),
-                None => HashMap::new(),
-            };
-        let path_resolver = PathResolver::new_with_external_ssts(path, external_ssts);
+        let manifest = StoredManifest::load(manifest_store, self.system_clock.clone()).await?;
+        let path_resolver =
+            PathResolver::new_with_external_ssts(path, manifest.manifest().external_ssts());
         let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_main_object_store,
             SsTableFormat {
@@ -1739,7 +1732,7 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
             self.system_clock.clone(),
         ));
         let (handler, rx) = CompactionWorkerHandler::build_worker_handler(
-            manifest_store,
+            manifest,
             compactions_store,
             table_store,
             options,
@@ -2382,7 +2375,7 @@ mod tests {
     use crate::garbage_collector::stats::GC_COUNT;
     use crate::instrumented_object_store::stats::REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT;
     use crate::manifest::store::{ManifestStore, StoredManifest};
-    use crate::test_utils::FlakyObjectStore;
+    use crate::test_utils::{FlakyObjectStore, RecordedCall, RecordingObjectStore};
     use crate::wal::test_utils::FakeWalWriter;
     use crate::wal::{
         WalError, WalIterator, WalRows, WriterInit, WriterInitResult, WriterManifest,
@@ -2451,6 +2444,72 @@ mod tests {
         let counter = helper.counter(name).level(MetricLevel::Debug).register();
         counter.increment(1);
         assert_eq!(lookup_metric(recorder, name), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_build_skips_manifest_read_between_writer_and_compactor_claims() {
+        let root = Path::from("embedded-compactor");
+        let store = Arc::new(RecordingObjectStore::new(Arc::new(InMemory::new())));
+        let manifest_store = ManifestStore::new(&root, store.clone());
+
+        // On the first open, version 1 creates the database. Each subsequent
+        // open starts from the latest version left by close.
+        let mut previous_version = 1;
+        for epoch in 1..=2 {
+            store.clear();
+            let db = crate::Db::builder(root.clone(), store.clone())
+                .with_settings(Settings {
+                    compactor_options: Some(CompactorOptions::default()),
+                    garbage_collector_options: None,
+                    ..Settings::default()
+                })
+                .build()
+                .await
+                .unwrap();
+
+            let calls = store.calls();
+            let writer_version = previous_version + 1;
+            let compactor_version = writer_version + 1;
+            let write_index = |version: u64| {
+                let path = root
+                    .clone()
+                    .join("manifest")
+                    .join(format!("{version:020}.manifest"));
+                calls.iter()
+                    .position(|call| {
+                        matches!(call, RecordedCall::Put { location, .. } if location == &path)
+                    })
+                    .expect("missing epoch write")
+            };
+            let writer_write = write_index(writer_version);
+            let compactor_write = write_index(compactor_version);
+            assert!(writer_write < compactor_write);
+            let between_claims = &calls[writer_write + 1..compactor_write];
+            let read_manifest = between_claims.iter().any(|call| match call {
+                RecordedCall::Get { location, .. } => location.extension() == Some("manifest"),
+                _ => false,
+            });
+            assert!(
+                !read_manifest,
+                "manifest read between epoch claims: {between_claims:?}"
+            );
+
+            let writer = manifest_store.read_manifest(writer_version).await.unwrap();
+            let compactor = manifest_store
+                .read_manifest(compactor_version)
+                .await
+                .unwrap();
+            assert_eq!(
+                (writer.writer_epoch, writer.compactor_epoch),
+                (epoch, epoch - 1)
+            );
+            assert_eq!(
+                (compactor.writer_epoch, compactor.compactor_epoch),
+                (epoch, epoch)
+            );
+            db.close().await.unwrap();
+            previous_version = manifest_store.read_latest_manifest().await.unwrap().id();
+        }
     }
 
     #[tokio::test]

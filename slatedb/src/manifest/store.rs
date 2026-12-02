@@ -121,6 +121,24 @@ impl FenceableManifest {
         Ok(Self { inner, clock })
     }
 
+    /// Snapshot the locally held manifest version. Refresh the snapshot if its
+    /// compactor epoch is behind the expected one.
+    pub(crate) async fn snapshot(
+        &self,
+        expected_compactor_epoch: Option<u64>,
+    ) -> Result<StoredManifest, SlateDBError> {
+        let mut inner = self.inner.snapshot()?;
+        // An exact claim checks its epoch before attempting a write. If another
+        // compactor may already have claimed that epoch, read the latest version.
+        if expected_compactor_epoch.is_some_and(|epoch| epoch > inner.object().compactor_epoch) {
+            inner.refresh().await?;
+        }
+        Ok(StoredManifest {
+            inner,
+            clock: self.clock.clone(),
+        })
+    }
+
     pub(crate) fn manifest(&self) -> (u64, &Manifest) {
         (self.inner.id().id(), self.inner.object())
     }
@@ -237,6 +255,7 @@ impl FenceableManifest {
 // no other writer having made an update to the manifest using that id. Finally, callers
 // can use the `refresh` method to refresh the locally stored manifest+id with the latest
 // manifest stored in the object store.
+#[derive(Clone)]
 pub(crate) struct StoredManifest {
     inner: SimpleTransactionalObject<Manifest>,
     clock: Arc<dyn SystemClock>,
@@ -329,7 +348,6 @@ impl StoredManifest {
         &self.manifest().core
     }
 
-    #[allow(unused)]
     pub(crate) async fn refresh(&mut self) -> Result<&Manifest, SlateDBError> {
         Ok(self.inner.refresh().await?)
     }

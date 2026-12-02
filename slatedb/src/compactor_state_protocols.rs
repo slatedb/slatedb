@@ -120,7 +120,7 @@ impl CompactorStateWriter {
     /// Initializes a fenced compactor state writer with manifest-first ordering.
     ///
     /// ## Arguments
-    /// - `manifest_store`: Manifest store backing the writer.
+    /// - `stored_manifest`: Persisted manifest from which to claim the compactor epoch.
     /// - `compactions_store`: Compactions store backing the writer.
     /// - `system_clock`: Clock for fencing/timeouts.
     /// - `options`: Compactor options containing timeouts.
@@ -130,15 +130,13 @@ impl CompactorStateWriter {
     /// ## Returns
     /// - A new writer seeded with dirty manifest/compactions and finished compactions trimmed.
     pub(crate) async fn new(
-        manifest_store: Arc<ManifestStore>,
+        stored_manifest: StoredManifest,
         compactions_store: Arc<CompactionsStore>,
         system_clock: Arc<dyn SystemClock>,
         options: &CompactorOptions,
         rand: Arc<DbRand>,
         expected_epoch: Option<u64>,
     ) -> Result<Self, SlateDBError> {
-        let stored_manifest =
-            StoredManifest::load(manifest_store.clone(), system_clock.clone()).await?;
         let (manifest, mut compactions) = Self::fence(
             stored_manifest,
             compactions_store,
@@ -380,7 +378,7 @@ mod tests {
         ));
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -392,7 +390,7 @@ mod tests {
         let rand = Arc::new(DbRand::new(7));
 
         let mut first_writer = CompactorStateWriter::new(
-            manifest_store.clone(),
+            stored_manifest,
             compactions_store.clone(),
             system_clock.clone(),
             &options,
@@ -403,7 +401,9 @@ mod tests {
         .unwrap();
 
         let _second_writer = CompactorStateWriter::new(
-            manifest_store,
+            StoredManifest::load(manifest_store, system_clock.clone())
+                .await
+                .unwrap(),
             compactions_store,
             system_clock,
             &options,
@@ -418,6 +418,84 @@ mod tests {
 
         let compactions_result = first_writer.compactions.refresh().await;
         assert!(matches!(compactions_result, Err(SlateDBError::Fenced)));
+    }
+
+    #[rstest::rstest]
+    #[case::increment(None, true)]
+    #[case::stale_expected_epoch(Some(0), false)]
+    #[case::current_expected_epoch(Some(1), true)]
+    #[tokio::test]
+    async fn test_compactor_claim_after_another_writer_fences(
+        #[case] expected_epoch: Option<u64>,
+        #[case] should_claim: bool,
+        #[values(false, true)] use_snapshot: bool,
+    ) {
+        let root = Path::from(ROOT);
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let manifests = Arc::new(ManifestStore::new(&root, store.clone()));
+        let compactions = Arc::new(CompactionsStore::new(&root, store.clone()));
+        let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let options = CompactorOptions::default();
+        let rand = Arc::new(DbRand::new(7));
+        let fence_writer = |stored_manifest| {
+            FenceableManifest::init_writer(
+                stored_manifest,
+                options.manifest_update_timeout,
+                clock.clone(),
+                crate::config::EpochClaim::Increment,
+            )
+        };
+        let initial =
+            StoredManifest::create_new_db(manifests.clone(), ManifestCore::new(), clock.clone())
+                .await
+                .unwrap();
+        let writer_a = fence_writer(initial).await.unwrap();
+
+        // B opens the same database with its own manifest store and version cache.
+        let manifests_b = Arc::new(ManifestStore::new(&root, store.clone()));
+        let latest = StoredManifest::load(manifests_b, clock.clone())
+            .await
+            .unwrap();
+        let writer_b = fence_writer(latest).await.unwrap();
+        CompactorStateWriter::new(
+            writer_b.snapshot(None).await.unwrap(),
+            Arc::new(CompactionsStore::new(&root, store)),
+            clock.clone(),
+            &options,
+            rand.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let manifest = if use_snapshot {
+            writer_a.snapshot(expected_epoch).await.unwrap()
+        } else {
+            StoredManifest::load(manifests.clone(), clock.clone())
+                .await
+                .unwrap()
+        };
+        let claim = CompactorStateWriter::new(
+            manifest,
+            compactions.clone(),
+            clock,
+            &options,
+            rand,
+            expected_epoch,
+        )
+        .await;
+        let compactor_epoch = if should_claim {
+            assert_eq!(claim.unwrap().manifest.local_epoch(), 2);
+            2
+        } else {
+            assert!(matches!(claim, Err(SlateDBError::Fenced)));
+            1
+        };
+        let manifest = manifests.read_latest_manifest().await.unwrap();
+        let jobs = compactions.read_latest_compactions().await.unwrap();
+        assert_eq!(manifest.writer_epoch(), 2);
+        assert_eq!(manifest.compactor_epoch(), compactor_epoch);
+        assert_eq!(jobs.compactions.compactor_epoch, compactor_epoch);
     }
 
     #[test]
@@ -479,18 +557,13 @@ mod tests {
         ));
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        StoredManifest::create_new_db(
+        let mut stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
         )
         .await
         .unwrap();
-
-        let mut stored_manifest =
-            StoredManifest::load(manifest_store.clone(), system_clock.clone())
-                .await
-                .unwrap();
         let mut dirty_manifest = stored_manifest.prepare_dirty().unwrap();
         dirty_manifest.value.compactor_epoch = 8;
         stored_manifest.update(dirty_manifest).await.unwrap();
@@ -503,7 +576,7 @@ mod tests {
         let rand = Arc::new(DbRand::new(7));
 
         CompactorStateWriter::new(
-            manifest_store.clone(),
+            stored_manifest,
             compactions_store.clone(),
             system_clock,
             &options,
@@ -535,7 +608,7 @@ mod tests {
         ));
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -575,7 +648,7 @@ mod tests {
         let rand = Arc::new(DbRand::new(7));
 
         let writer = CompactorStateWriter::new(
-            manifest_store,
+            stored_manifest,
             compactions_store,
             system_clock,
             &options,
@@ -618,7 +691,7 @@ mod tests {
         ));
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -665,7 +738,7 @@ mod tests {
         let rand = Arc::new(DbRand::new(7));
 
         let writer = CompactorStateWriter::new(
-            manifest_store,
+            stored_manifest,
             compactions_store,
             system_clock,
             &options,
@@ -711,7 +784,7 @@ mod tests {
         mock_clock.set(now_ms as i64);
         let system_clock: Arc<dyn SystemClock> = mock_clock.clone();
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -748,7 +821,7 @@ mod tests {
 
         let rand = Arc::new(DbRand::new(7));
         let writer = CompactorStateWriter::new(
-            manifest_store,
+            stored_manifest,
             compactions_store,
             system_clock,
             &options,
@@ -795,7 +868,7 @@ mod tests {
         ));
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -806,7 +879,7 @@ mod tests {
         let options = CompactorOptions::default();
         let rand = Arc::new(DbRand::new(7));
         let mut writer = CompactorStateWriter::new(
-            manifest_store,
+            stored_manifest,
             compactions_store.clone(),
             system_clock,
             &options,
@@ -850,7 +923,7 @@ mod tests {
         ));
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -862,7 +935,7 @@ mod tests {
         let rand = Arc::new(DbRand::new(7));
 
         let mut writer = CompactorStateWriter::new(
-            manifest_store,
+            stored_manifest,
             compactions_store.clone(),
             system_clock,
             &options,
@@ -919,7 +992,7 @@ mod tests {
         ));
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -928,7 +1001,7 @@ mod tests {
         .unwrap();
 
         let mut writer = CompactorStateWriter::new(
-            manifest_store,
+            stored_manifest,
             compactions_store.clone(),
             system_clock,
             &CompactorOptions::default(),
@@ -996,7 +1069,7 @@ mod tests {
         ));
         let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -1008,7 +1081,7 @@ mod tests {
         let rand = Arc::new(DbRand::new(7));
 
         let mut writer = CompactorStateWriter::new(
-            manifest_store,
+            stored_manifest,
             compactions_store.clone(),
             system_clock,
             &options,
@@ -1082,7 +1155,7 @@ mod tests {
         let clock = Arc::new(MockSystemClock::with_time(1_000));
         let system_clock: Arc<dyn SystemClock> = clock.clone();
 
-        StoredManifest::create_new_db(
+        let stored_manifest = StoredManifest::create_new_db(
             manifest_store.clone(),
             ManifestCore::new(),
             system_clock.clone(),
@@ -1096,7 +1169,7 @@ mod tests {
             ..CompactorOptions::default()
         };
         let mut writer = CompactorStateWriter::new(
-            manifest_store.clone(),
+            stored_manifest,
             compactions_store,
             system_clock.clone(),
             &options,
@@ -1159,7 +1232,7 @@ mod tests {
         let rand = Arc::new(DbRand::new(7));
 
         let mut writer = CompactorStateWriter::new(
-            manifest_store.clone(),
+            stored_manifest,
             compactions_store.clone(),
             system_clock,
             &options,
