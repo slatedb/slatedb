@@ -107,22 +107,28 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
+        # `go_test` marks the targets whose runner can execute the library it
+        # built. The other two are cross-compiled and are only built and packed.
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
             library: libslatedb_uniffi.so
+            go_test: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
             library: libslatedb_uniffi.so
+            go_test: true
           - target: x86_64-apple-darwin
             runner: macos-15
             library: libslatedb_uniffi.dylib
           - target: aarch64-apple-darwin
             runner: macos-15
             library: libslatedb_uniffi.dylib
+            go_test: true
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             library: slatedb_uniffi.dll
+            go_test: true
           - target: aarch64-pc-windows-msvc
             runner: windows-latest
             library: slatedb_uniffi.dll
@@ -155,21 +161,40 @@ jobs:
         run: tar -czf "$ARCHIVE" LICENSE -C target/${{ matrix.target }}/release ${{ matrix.library }}
 
       - uses: actions/setup-go@v5
-        if: runner.os == 'Linux'
+        if: matrix.go_test
         with:
           go-version-file: bindings/go/go.mod
           cache: false
 
-      - name: Test Go bindings with the packaged Linux library
-        if: runner.os == 'Linux'
-        working-directory: bindings/go
-        env:
-          CGO_ENABLED: '1'
-          CGO_LDFLAGS: -L${{ runner.temp }}/uniffi
-          LD_LIBRARY_PATH: ${{ runner.temp }}/uniffi
+      # Link and load the library from the archive, not from `target/`. The
+      # search path is exported inside the script because macOS drops `DYLD_*`
+      # variables from the environment of `/bin/bash`, and the archive path is
+      # relative because GNU tar reads `D:\...` as a remote host.
+      - name: Test Go bindings with the packaged library
+        if: matrix.go_test
+        shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/uniffi"
-          tar -xzf "$GITHUB_WORKSPACE/$ARCHIVE" -C "$RUNNER_TEMP/uniffi"
+          lib_dir="$RUNNER_TEMP/uniffi"
+          mkdir -p "$lib_dir"
+          tar -xzf "$ARCHIVE" -C "$lib_dir"
+
+          case "$RUNNER_OS" in
+            Linux)
+              export LD_LIBRARY_PATH="$lib_dir"
+              ;;
+            macOS)
+              export DYLD_LIBRARY_PATH="$lib_dir"
+              ;;
+            Windows)
+              export PATH="$(cygpath -u "$lib_dir"):$PATH"
+              # cgo splits CGO_LDFLAGS itself, so give it forward slashes.
+              lib_dir="$(cygpath -m "$lib_dir")"
+              ;;
+          esac
+
+          export CGO_ENABLED=1
+          export CGO_LDFLAGS="-L$lib_dir"
+          cd bindings/go
           go test ./uniffi -run '^TestDbCrudAndMetadata$' -count=1
 
       - uses: actions/upload-artifact@v4
