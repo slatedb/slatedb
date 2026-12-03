@@ -122,7 +122,7 @@ jobs:
 
       - name: Package shared library
         shell: bash
-        run: tar -czf "$ARCHIVE" -C target/${{ matrix.target }}/release ${{ matrix.library }}
+        run: tar -czf "$ARCHIVE" LICENSE -C target/${{ matrix.target }}/release ${{ matrix.library }}
 
       - uses: actions/setup-go@v5
         if: runner.os == 'Linux'
