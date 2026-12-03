@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use log::{debug, error, info};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use ulid::Ulid;
 
 use crate::db_state::{SortedRun, SsTableHandle, SsTableView};
@@ -92,12 +92,29 @@ pub enum CompactionSpec {
     DrainSegment(DrainSegmentSpec),
 }
 
+/// Places L0 views before sorted runs while keeping the order within each source type.
+///
+/// This matches the compactions FlatBuffer format, which stores L0 views and sorted runs
+/// in separate lists.
+fn canonicalize_sources(mut sources: Vec<SourceId>) -> Vec<SourceId> {
+    sources.sort_by_key(|s| matches!(s, SourceId::SortedRun(_)));
+    sources
+}
+
+fn deserialize_canonical_sources<'de, D>(deserializer: D) -> Result<Vec<SourceId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<SourceId>::deserialize(deserializer).map(canonicalize_sources)
+}
+
 /// Tiered compaction spec: read inputs, merge into one output sorted run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TieredCompactionSpec {
     /// Target segment prefix. Empty `Bytes` targets the `prefix=""` segment.
     segment: Bytes,
-    /// Input sources for the compaction.
+    /// Input sources for the compaction, with L0 views before sorted runs.
+    #[serde(deserialize_with = "deserialize_canonical_sources")]
     sources: Vec<SourceId>,
     /// Destination sorted run id for the compaction output.
     destination: u32,
@@ -113,8 +130,8 @@ pub struct DrainSegmentSpec {
     /// Target segment prefix. Must be non-empty — the `prefix=""` segment
     /// (root tree) cannot be drained.
     segment: Bytes,
-    /// L0 SSTs and sorted runs the compactor has observed in the segment
-    /// and is draining.
+    /// L0 SSTs and sorted runs that the compactor drains, with L0 views before sorted runs.
+    #[serde(deserialize_with = "deserialize_canonical_sources")]
     sources: Vec<SourceId>,
 }
 
@@ -125,7 +142,8 @@ impl CompactionSpec {
     /// use [`CompactionSpec::drain_segment`].
     ///
     /// ## Arguments
-    /// - `sources`: Ordered list of sources (L0 SST ULIDs and/or existing SR ids).
+    /// - `sources`: Input sources. The constructor places L0 views before sorted runs
+    ///   and keeps the order within each type.
     /// - `destination`: Sorted Run id for the compaction output.
     pub fn new(sources: Vec<SourceId>, destination: u32) -> Self {
         Self::for_segment(Bytes::new(), sources, destination)
@@ -137,21 +155,26 @@ impl CompactionSpec {
     ///
     /// ## Arguments
     /// - `segment`: Target segment prefix.
-    /// - `sources`: Ordered list of sources (L0 SST ULIDs and/or existing SR ids).
+    /// - `sources`: Input sources. The constructor places L0 views before sorted runs
+    ///   and keeps the order within each type.
     /// - `destination`: Sorted Run id for the compaction output.
     pub fn for_segment(segment: Bytes, sources: Vec<SourceId>, destination: u32) -> Self {
         CompactionSpec::Tiered(TieredCompactionSpec {
             segment,
-            sources,
+            sources: canonicalize_sources(sources),
             destination,
         })
     }
 
     /// Creates a drain-segment spec targeting the named (non-empty-prefix)
-    /// segment. `sources` lists the L0s and SRs the compactor has observed in
-    /// the segment and is draining.
+    /// segment. `sources` lists the L0s and SRs the compactor drains in the
+    /// segment. The constructor places L0 views before sorted runs and keeps
+    /// the order within each type.
     pub fn drain_segment(segment: Bytes, sources: Vec<SourceId>) -> Self {
-        CompactionSpec::DrainSegment(DrainSegmentSpec { segment, sources })
+        CompactionSpec::DrainSegment(DrainSegmentSpec {
+            segment,
+            sources: canonicalize_sources(sources),
+        })
     }
 
     /// The target segment prefix. Empty bytes mean the compatibility-encoded
@@ -163,7 +186,7 @@ impl CompactionSpec {
         }
     }
 
-    /// The sources (input SSTs and sorted runs) for this compaction.
+    /// The sources for this compaction, with L0 views before sorted runs.
     pub fn sources(&self) -> &[SourceId] {
         match self {
             CompactionSpec::Tiered(s) => &s.sources,
@@ -2909,5 +2932,54 @@ mod tests {
         let compactions = new_dirty_compactions(stored_manifest.manifest().compactor_epoch);
         let state = CompactorState::new(stored_manifest.prepare_dirty().unwrap(), compactions);
         (os, stored_manifest, state, system_clock, rand)
+    }
+
+    #[test]
+    fn test_compaction_spec_canonicalizes_sources_on_construction_and_deserialize() {
+        let l0_a = SstView(Ulid::from_parts(1, 0));
+        let l0_b = SstView(Ulid::from_parts(2, 0));
+        let sr_a = SourceId::SortedRun(2);
+        let sr_b = SourceId::SortedRun(1);
+        let canonical = vec![l0_a, l0_b, sr_a, sr_b];
+        let interleaved = vec![l0_a, sr_a, l0_b, sr_b];
+        let segment = Bytes::from_static(b"seg-a/");
+
+        let specs = [
+            (
+                CompactionSpec::new(interleaved.clone(), 1),
+                CompactionSpec::new(canonical.clone(), 1),
+            ),
+            (
+                CompactionSpec::for_segment(segment.clone(), interleaved.clone(), 1),
+                CompactionSpec::for_segment(segment.clone(), canonical.clone(), 1),
+            ),
+            (
+                CompactionSpec::drain_segment(segment.clone(), interleaved.clone()),
+                CompactionSpec::drain_segment(segment.clone(), canonical.clone()),
+            ),
+        ];
+
+        for (actual, expected) in specs {
+            assert_eq!(actual, expected);
+            assert_eq!(actual.sources(), canonical.as_slice());
+
+            // Serde deserialization enforces the same canonical order.
+            let mut value = serde_json::to_value(&expected).unwrap();
+            let inner = value.as_object_mut().unwrap().values_mut().next().unwrap();
+            inner["sources"] = serde_json::to_value(&interleaved).unwrap();
+            let deserialized: CompactionSpec = serde_json::from_value(value).unwrap();
+            assert_eq!(deserialized, expected);
+            assert_eq!(deserialized.sources(), canonical.as_slice());
+        }
+
+        // Order within each source type remains significant.
+        assert_ne!(
+            CompactionSpec::new(vec![l0_a, l0_b, sr_a, sr_b], 1),
+            CompactionSpec::new(vec![l0_b, l0_a, sr_a, sr_b], 1),
+        );
+        assert_ne!(
+            CompactionSpec::new(vec![l0_a, l0_b, sr_a, sr_b], 1),
+            CompactionSpec::new(vec![l0_a, l0_b, sr_b, sr_a], 1),
+        );
     }
 }

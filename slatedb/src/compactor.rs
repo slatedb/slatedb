@@ -4634,8 +4634,11 @@ mod tests {
         assert_eq!(stored.status(), CompactionStatus::Submitted);
     }
 
+    #[rstest]
+    #[case::drain(true)]
+    #[case::tiered(false)]
     #[tokio::test]
-    async fn test_submit_drain_returns_ok_when_conflict_retry_finds_own_id() {
+    async fn test_submit_returns_ok_when_conflict_retry_finds_own_id(#[case] drain: bool) {
         let raw_os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (manifest_store, raw_compactions_store, _table_store) =
             build_test_stores(raw_os.clone());
@@ -4671,10 +4674,22 @@ mod tests {
         let flaky_compactions_store =
             Arc::new(CompactionsStore::new(&Path::from(PATH), flaky_os.clone()));
 
-        let spec = CompactionSpec::drain_segment(
-            Bytes::from_static(b"seg-a/"),
-            vec![SourceId::SortedRun(1)],
-        );
+        let l0_a = SourceId::SstView(Ulid::new());
+        let l0_b = SourceId::SstView(Ulid::new());
+        let sr_a = SourceId::SortedRun(2);
+        let sr_b = SourceId::SortedRun(1);
+        let spec = if drain {
+            CompactionSpec::drain_segment(
+                Bytes::from_static(b"seg-a/"),
+                vec![l0_a, sr_a, l0_b, sr_b],
+            )
+        } else {
+            CompactionSpec::for_segment(
+                Bytes::from_static(b"seg-a/"),
+                vec![l0_a, sr_a, l0_b, sr_b],
+                1,
+            )
+        };
         let compaction_id = Compactor::submit(
             spec.clone(),
             flaky_compactions_store,
@@ -4691,11 +4706,12 @@ mod tests {
         let stored = latest
             .compactions
             .get(&compaction_id)
-            .expect("missing submitted drain compaction");
+            .expect("missing submitted compaction");
 
         assert_eq!(flaky_os.put_attempts(), 1);
         assert_eq!(latest.id, start_id + 1);
         assert_eq!(stored.spec(), &spec);
+        assert_eq!(stored.spec().sources(), &[l0_a, l0_b, sr_a, sr_b]);
         assert_eq!(stored.status(), CompactionStatus::Submitted);
     }
 
