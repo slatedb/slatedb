@@ -18,6 +18,7 @@ jobs:
     name: Prepare release commit
     runs-on: ubuntu-latest
     outputs:
+      base: ${{ steps.base_commit.outputs.sha }}
       commit: ${{ steps.release_commit.outputs.sha }}
       previous_tag: ${{ steps.previous_release.outputs.tag }}
 
@@ -36,6 +37,10 @@ jobs:
           ssh-key: ${{ secrets.RELEASE_SSH_KEY }}
           ref: ${{ github.ref }}
           fetch-depth: 0
+
+      - name: Record base commit
+        id: base_commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       # Select the most recent stable release tag reachable from the release branch.
       - name: Find previous release tag
@@ -68,16 +73,29 @@ jobs:
         run: |
           sed -i '0,/"version": "[^"]*"/s//"version": "${{ github.event.inputs.version }}"/' bindings/node/package.json
 
-      # Commit changes
+      # Commit the changes locally. The `release` job pushes this commit, and
+      # only after every `build-uniffi` leg has built it.
       - name: Commit version bump
         uses: EndBug/add-and-commit@v9
         with:
           message: "Bump version to ${{ github.event.inputs.version }}"
-          push: true
+          push: false
 
       - name: Record release commit
         id: release_commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Hand the unpushed commit to the later jobs as a git bundle, so they
+      # build and push this exact commit.
+      - name: Bundle release commit
+        run: git bundle create "$RUNNER_TEMP/release.bundle" -1 HEAD
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-commit
+          path: ${{ runner.temp }}/release.bundle
+          if-no-files-found: error
+          overwrite: true
 
   build-uniffi:
     name: Build UniFFI (${{ matrix.target }})
@@ -113,7 +131,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ needs.prepare.outputs.base }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-commit
+          path: ${{ runner.temp }}/release-commit
+
+      # The release commit is not on GitHub yet, so take it from the bundle.
+      - name: Check out release commit
+        shell: bash
+        run: |
+          git fetch "$RUNNER_TEMP/release-commit/release.bundle" HEAD
+          git checkout --detach "${{ needs.prepare.outputs.commit }}"
 
       - name: Build shared library
         run: |
@@ -156,8 +186,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ needs.prepare.outputs.base }}
           ssh-key: ${{ secrets.RELEASE_SSH_KEY }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-commit
+          path: ${{ runner.temp }}/release-commit
+
+      # Push the version bump now that every UniFFI target has built it. The
+      # push is not forced, so it fails if the branch moved after `prepare`.
+      - name: Push release commit
+        run: |
+          git fetch "$RUNNER_TEMP/release-commit/release.bundle" HEAD
+          git checkout --detach "${{ needs.prepare.outputs.commit }}"
+          git push origin "${{ needs.prepare.outputs.commit }}:${{ github.ref }}"
 
       - uses: actions/download-artifact@v4
         with:

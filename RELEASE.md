@@ -24,11 +24,15 @@ The release action will do the following:
 1. Verify that the version adheres to the semantic versioning format.
 2. Check out the selected release branch.
 3. Update the version in Cargo.toml to the specified version.
-4. Commit the changes and push to that branch.
+4. Commit the changes without pushing them.
 5. Build the UniFFI shared libraries from the version bump commit for Linux (glibc), macOS,
-   and Windows on x86-64 and ARM64. Publish the GitHub release with the target archives,
-   `SHA256SUMS`, and the generated release notes.
-6. Publish a release to crates.io.
+   and Windows on x86-64 and ARM64.
+6. Push the version bump commit to that branch. This happens only if every build succeeds.
+   The push fails if the branch received other commits after the workflow started. In that
+   case nothing has been released, and you can run the workflow again.
+7. Publish the GitHub release with the target archives, `SHA256SUMS`, and the generated
+   release notes.
+8. Publish a release to crates.io.
 
 ### Patch releases
 
