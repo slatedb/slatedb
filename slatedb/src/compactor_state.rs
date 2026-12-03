@@ -204,6 +204,12 @@ impl CompactionSpec {
             .iter()
             .any(|s| matches!(s, SourceId::SortedRun(_)))
     }
+
+    /// Returns true if all L0 SST views appear before all sorted runs.
+    pub(crate) fn has_valid_source_order(&self) -> bool {
+        self.sources()
+            .is_sorted_by_key(|s| matches!(s, SourceId::SortedRun(_)))
+    }
 }
 
 impl Display for CompactionSpec {
@@ -2917,5 +2923,39 @@ mod tests {
         let compactions = new_dirty_compactions(stored_manifest.manifest().compactor_epoch);
         let state = CompactorState::new(stored_manifest.prepare_dirty().unwrap(), compactions);
         (os, stored_manifest, state, system_clock, rand)
+    }
+
+    #[test]
+    fn test_compaction_spec_has_valid_source_order() {
+        let l0_a = SstView(Ulid::from_parts(1, 0));
+        let l0_b = SstView(Ulid::from_parts(2, 0));
+        let sr_a = SourceId::SortedRun(2);
+        let sr_b = SourceId::SortedRun(1);
+        let segment = Bytes::from_static(b"seg-a/");
+
+        for sources in [
+            vec![],
+            vec![l0_a, l0_b],
+            vec![sr_a, sr_b],
+            vec![l0_a, l0_b, sr_a, sr_b],
+        ] {
+            assert!(
+                CompactionSpec::for_segment(segment.clone(), sources.clone(), 1)
+                    .has_valid_source_order()
+            );
+            assert!(
+                CompactionSpec::drain_segment(segment.clone(), sources).has_valid_source_order()
+            );
+        }
+
+        for sources in [vec![sr_a, l0_a], vec![l0_a, sr_a, l0_b, sr_b]] {
+            assert!(
+                !CompactionSpec::for_segment(segment.clone(), sources.clone(), 1)
+                    .has_valid_source_order()
+            );
+            assert!(
+                !CompactionSpec::drain_segment(segment.clone(), sources).has_valid_source_order()
+            );
+        }
     }
 }
