@@ -560,6 +560,7 @@ impl Compactor {
                 return Err(Error::from(SlateDBError::InvalidDBState));
             }
             let mut dirty = stored_compactions.prepare_dirty()?;
+            // Reject a drain compaction if another active drain targets the same segment.
             if compaction.spec().is_drain()
                 && dirty.value.iter_active().any(|c| {
                     c.id() != compaction_id
