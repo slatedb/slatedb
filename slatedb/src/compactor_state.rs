@@ -960,6 +960,19 @@ impl CompactorState {
         self.compactions.value.iter_with_status(statuses)
     }
 
+    /// Returns true if an active compaction whose status satisfies `claims` already
+    /// targets destination SR `dst`.
+    pub(crate) fn has_destination_claim(
+        &self,
+        dst: u32,
+        claims: impl Fn(CompactionStatus) -> bool,
+    ) -> bool {
+        self.compactions
+            .value
+            .iter_active()
+            .any(|c| claims(c.status()) && c.spec().destination() == Some(dst))
+    }
+
     /// Returns the dirty compactions tracked by this state.
     pub(crate) fn compactions(&self) -> &DirtyObject<Compactions> {
         &self.compactions
@@ -1123,14 +1136,9 @@ impl CompactorState {
         // SR ids are globally unique across all segment trees (RFC-0024), so destination
         // collisions are checked across every active compaction regardless of target
         // segment. Drain specs produce no output SR, so this only applies to tiered specs.
+        // The new entry is not in the map yet, so every active status counts as a claim.
         if let Some(dst) = spec.destination() {
-            if self
-                .compactions
-                .value
-                .iter_active()
-                .filter_map(|c| c.spec().destination())
-                .any(|d| d == dst)
-            {
+            if self.has_destination_claim(dst, |_| true) {
                 return Err(SlateDBError::InvalidCompaction);
             }
         }

@@ -1175,9 +1175,10 @@ impl CompactorEventHandler {
     ///
     /// Runs when a Submitted compaction is accepted and when a Compacted entry is
     /// committed, so this is the canonical gate for compaction-against-current-state
-    /// validity. Cross-compaction conflicts (destination collisions across active
-    /// compactions, concurrent drains on the same segment) are enforced upstream in
-    /// [`CompactorState::add_compaction`] and are not re-checked here.
+    /// validity. Destination collisions are checked for Submitted specs here as
+    /// well as in [`CompactorState::add_compaction`], because
+    /// `Admin::submit_compaction` bypasses `add_compaction`. Concurrent drains on
+    /// the same segment are still enforced only by `add_compaction`.
     ///
     /// Invariants checked:
     /// - Compaction has sources
@@ -1267,16 +1268,14 @@ impl CompactorEventHandler {
         }
 
         Self::validate_destination_overwrite(spec, db_state)?;
+        // Admin specs skip `add_compaction`, so re-check destination claims here.
+        // Ignore Submitted entries (including this one), or two Submitted duplicates
+        // would reject each other; the first one to become Scheduled wins.
         if compaction.status() == CompactionStatus::Submitted {
             if let Some(dst) = spec.destination() {
                 let claimed = self
                     .state()
-                    .compactions_with_status(&[
-                        CompactionStatus::Scheduled,
-                        CompactionStatus::Running,
-                        CompactionStatus::Compacted,
-                    ])
-                    .any(|c| c.spec().destination() == Some(dst));
+                    .has_destination_claim(dst, |s| s != CompactionStatus::Submitted);
                 if claimed {
                     warn!("compaction destination already claimed: {:?}", dst);
                     return Err(SlateDBError::InvalidCompaction);
