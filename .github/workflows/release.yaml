@@ -156,6 +156,18 @@ jobs:
           rustup target add ${{ matrix.target }}
           cargo build --locked --release -p slatedb-uniffi --target ${{ matrix.target }}
 
+      - name: Verify macOS install name
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          dylib="target/${{ matrix.target }}/release/${{ matrix.library }}"
+          expected="@rpath/${{ matrix.library }}"
+          actual="$(otool -D "$dylib" | tail -n +2)"
+          if [ "$actual" != "$expected" ]; then
+            echo "Expected install name '$expected', got '$actual'" >&2
+            exit 1
+          fi
+
       - name: Package shared library
         shell: bash
         run: tar -czf "$ARCHIVE" LICENSE -C target/${{ matrix.target }}/release ${{ matrix.library }}
@@ -166,34 +178,36 @@ jobs:
           go-version-file: bindings/go/go.mod
           cache: false
 
-      # Link and load the library from the archive, not from `target/`. The
-      # search path is exported inside the script because macOS drops `DYLD_*`
-      # variables from the environment of `/bin/bash`, and the archive path is
-      # relative because GNU tar reads `D:\...` as a remote host.
+      # Link and load the library from the archive, not from `target/`. Remove
+      # `target/` so the macOS run proves `@rpath` resolution works without
+      # `DYLD_LIBRARY_PATH`. The archive path stays relative because GNU tar
+      # reads `D:\...` as a remote host.
       - name: Test Go bindings with the packaged library
         if: matrix.go_test
         shell: bash
         run: |
+          rm -rf target
           lib_dir="$RUNNER_TEMP/uniffi"
           mkdir -p "$lib_dir"
           tar -xzf "$ARCHIVE" -C "$lib_dir"
 
+          cgo_ldflags="-L$lib_dir"
           case "$RUNNER_OS" in
             Linux)
               export LD_LIBRARY_PATH="$lib_dir"
               ;;
             macOS)
-              export DYLD_LIBRARY_PATH="$lib_dir"
+              cgo_ldflags="$cgo_ldflags -Wl,-rpath,$lib_dir"
               ;;
             Windows)
               export PATH="$(cygpath -u "$lib_dir"):$PATH"
               # cgo splits CGO_LDFLAGS itself, so give it forward slashes.
-              lib_dir="$(cygpath -m "$lib_dir")"
+              cgo_ldflags="-L$(cygpath -m "$lib_dir")"
               ;;
           esac
 
           export CGO_ENABLED=1
-          export CGO_LDFLAGS="-L$lib_dir"
+          export CGO_LDFLAGS="$cgo_ldflags"
           cd bindings/go
           go test ./uniffi -run '^TestDbCrudAndMetadata$' -count=1
 

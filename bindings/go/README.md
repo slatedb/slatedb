@@ -46,11 +46,12 @@ export CGO_LDFLAGS="-L$PWD/lib${CGO_LDFLAGS:+ $CGO_LDFLAGS}"
 export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-On macOS, select the Darwin target, verify with `shasum -a 256 -c -`, and set
-`DYLD_LIBRARY_PATH` to the extracted library directory. On Windows, compare
-`Get-FileHash -Algorithm SHA256 <archive>` with the archive's entry in `SHA256SUMS`.
-Add the extracted DLL directory to `PATH` or put the DLL beside your executable.
-Use `CGO_LDFLAGS=-L<library-directory>` when building on either platform.
+On macOS, select the Darwin target and verify with `shasum -a 256 -c -`. Build with
+`CGO_LDFLAGS="-L<library-directory> -Wl,-rpath,<library-directory>"` so the binary finds the dylib
+at runtime, or set `DYLD_LIBRARY_PATH` to the extracted library directory. On Windows, compare
+`Get-FileHash -Algorithm SHA256 <archive>` with the archive's entry in `SHA256SUMS`. Build with
+`CGO_LDFLAGS=-L<library-directory>`, and add the extracted DLL directory to `PATH` or put the DLL
+beside your executable.
 
 To build the native library from source, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
