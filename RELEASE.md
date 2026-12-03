@@ -14,7 +14,7 @@ Anyone may propose a new SlateDB release by opening a Github issue.
 
 ## Publication
 
-SlateDB releases are published using a Github release action defined in `.github/workflows/release.yml`. To create a new release:
+Use the `.github/workflows/release.yaml` workflow to publish a SlateDB release.
 
 1. Go to the [release action page](https://github.com/slatedb/slatedb/actions/workflows/release.yaml)
 2. Input a version value in the format `X.Y.Z` and click `Run workflow`.
@@ -22,10 +22,12 @@ SlateDB releases are published using a Github release action defined in `.github
 The release action will do the following:
 
 1. Verify that the version adheres to the semantic versioning format.
-2. Check out the latest code from the `main` branch.
+2. Check out the selected release branch.
 3. Update the version in Cargo.toml to the specified version.
-4. Commit the changes and push to the `main` branch.
-5. Create a Github release with the specified version and auto-generated release notes.
+4. Commit the changes and push to that branch.
+5. Build the UniFFI shared libraries from the version bump commit for Linux (glibc), macOS,
+   and Windows on x86-64 and ARM64. Publish the GitHub release with the target archives,
+   `SHA256SUMS`, and the generated release notes.
 6. Publish a release to crates.io.
 
 ### Patch releases
