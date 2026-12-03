@@ -194,7 +194,8 @@ pub struct DirtyObject<T, Id = MonotonicId> {
 
 /// A predicate over a dirty value and the current committed value that must hold before the dirty
 /// value is committed. The closure receives `(dirty, current)` and returns `Err` to abort the
-/// pending update; the error is surfaced wrapped in [`TransactionalObjectError::CallbackError`].
+/// pending update. A [`TransactionalObjectError`] is surfaced as is; any other error is wrapped
+/// in [`TransactionalObjectError::CallbackError`].
 /// Registered via [`SimpleTransactionalObject::with_invariants`] and checked in `update`.
 pub type Invariant<T> =
     Arc<dyn Fn(&T, &T) -> Result<(), Box<dyn std::error::Error + Send + Sync>> + Send + Sync>;
@@ -407,6 +408,30 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
         .await
     }
 
+    /// Copies the underlying transactional object at its current version so a
+    /// caller can claim an independent epoch against the same store.
+    ///
+    /// The copy carries an invariant that fails every write with
+    /// [`TransactionalObjectError::Fenced`] once the dirty value carries an
+    /// epoch newer than this object's local epoch.
+    pub fn snapshot(&self) -> Result<SimpleTransactionalObject<T>, TransactionalObjectError>
+    where
+        T: 'static,
+    {
+        self.check_epoch()?;
+        let local_epoch = self.local_epoch;
+        let get_epoch = self.get_epoch;
+        Ok(self
+            .delegate
+            .clone()
+            .with_invariants(vec![Arc::new(move |dirty: &T, _: &T| {
+                if get_epoch(dirty) > local_epoch {
+                    return Err(TransactionalObjectError::Fenced.into());
+                }
+                Ok(())
+            })]))
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn local_epoch(&self) -> u64 {
         self.local_epoch
@@ -469,10 +494,12 @@ pub struct SimpleTransactionalObject<T, Id = MonotonicId> {
 }
 
 impl<T: Clone, Id> SimpleTransactionalObject<T, Id> {
-    /// Register invariants that are checked against the dirty value before every `update`. The
-    /// first failing invariant aborts the write with its error wrapped in `CallbackError`.
+    /// Appends invariants that `update` checks against the dirty value before
+    /// each write. The first failing invariant aborts the write. Its error is
+    /// returned as is if it is a `TransactionalObjectError`, and wrapped in
+    /// `CallbackError` otherwise.
     pub fn with_invariants(mut self, invariants: Vec<Invariant<T>>) -> Self {
-        self.invariants = invariants;
+        self.invariants.extend(invariants);
         self
     }
 
@@ -558,7 +585,12 @@ impl<T: Clone + Send + Sync, Id: Clone + PartialEq + Send + Sync> TransactionalO
             return Err(TransactionalObjectError::ObjectVersionExists);
         }
         for invariant in &self.invariants {
-            invariant(&dirty.value, &self.object).map_err(CallbackError)?;
+            invariant(&dirty.value, &self.object).map_err(|err| match err
+                .downcast::<TransactionalObjectError>()
+            {
+                Ok(err) => *err,
+                Err(err) => CallbackError(err),
+            })?;
         }
         self.id = self.ops.write(Some(dirty.id), &dirty.value).await?;
         self.object = dirty.value;
@@ -1607,5 +1639,102 @@ mod tests {
         // write was aborted: id unchanged and stored value still the original.
         assert_eq!(1, sr.id());
         assert_eq!(1, store.try_read_latest().await.unwrap().unwrap().1.payload);
+    }
+
+    #[tokio::test]
+    async fn test_with_invariants_appends_in_registration_order() {
+        let store = new_store();
+        let first_calls = Arc::new(AtomicU64::new(0));
+        let second_calls = Arc::new(AtomicU64::new(0));
+        let mut sr = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 0,
+                payload: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .with_invariants(vec![ceiling_invariant(
+            10,
+            "first",
+            Arc::clone(&first_calls),
+        )])
+        .with_invariants(vec![ceiling_invariant(
+            5,
+            "second",
+            Arc::clone(&second_calls),
+        )]);
+
+        let mut dirty = sr.prepare_dirty().unwrap();
+        dirty.value.payload = 4;
+        sr.update(dirty).await.unwrap();
+        assert_eq!(1, first_calls.load(Ordering::SeqCst));
+        assert_eq!(1, second_calls.load(Ordering::SeqCst));
+
+        // Exceeds only the appended second invariant.
+        let mut dirty = sr.prepare_dirty().unwrap();
+        dirty.value.payload = 7;
+        let err = sr.update(dirty).await.unwrap_err();
+        match err {
+            TransactionalObjectError::CallbackError(e) => {
+                assert!(e.to_string().contains("second"), "unexpected error: {e}");
+            }
+            other => panic!("expected CallbackError, got {other:?}"),
+        }
+        assert_eq!(2, first_calls.load(Ordering::SeqCst));
+        assert_eq!(2, second_calls.load(Ordering::SeqCst));
+
+        // Exceeds the original first invariant and short-circuits before the second.
+        let mut dirty = sr.prepare_dirty().unwrap();
+        dirty.value.payload = 12;
+        let err = sr.update(dirty).await.unwrap_err();
+        match err {
+            TransactionalObjectError::CallbackError(e) => {
+                assert!(e.to_string().contains("first"), "unexpected error: {e}");
+            }
+            other => panic!("expected CallbackError, got {other:?}"),
+        }
+        assert_eq!(3, first_calls.load(Ordering::SeqCst));
+        assert_eq!(2, second_calls.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_fenceable_snapshot_fences_writes_with_newer_epoch() {
+        let store = new_store();
+        let sr = SimpleTransactionalObject::<TestVal>::init(
+            Arc::clone(&store) as Arc<dyn TransactionalStorageProtocol<TestVal, MonotonicId>>,
+            TestVal {
+                epoch: 0,
+                payload: 0,
+            },
+        )
+        .await
+        .unwrap();
+        let fenceable = FenceableTransactionalObject::init(
+            sr,
+            TokioDuration::from_secs(5),
+            Arc::new(DefaultSystemClock::new()),
+            |v: &TestVal| v.epoch,
+            |v: &mut TestVal, e: u64| v.epoch = e,
+        )
+        .await
+        .unwrap();
+        let mut snapshot = fenceable.snapshot().unwrap();
+
+        // A write at the local epoch passes.
+        let mut dirty = snapshot.prepare_dirty().unwrap();
+        dirty.value.payload = 7;
+        snapshot.update(dirty).await.unwrap();
+
+        // A write carrying a newer epoch is fenced and never reaches the store.
+        let mut dirty = snapshot.prepare_dirty().unwrap();
+        dirty.value.epoch = 2;
+        dirty.value.payload = 8;
+        let err = snapshot.update(dirty).await.unwrap_err();
+        assert!(matches!(err, TransactionalObjectError::Fenced));
+        let (_, latest) = store.try_read_latest().await.unwrap().unwrap();
+        assert_eq!(1, latest.epoch);
+        assert_eq!(7, latest.payload);
     }
 }
