@@ -530,7 +530,8 @@ impl Compactor {
     /// - `Ok(Ulid)` with the submitted compaction id.
     /// - `SlateDBError::InvalidDBState` if the compactions file does not exist or another
     ///   compaction already uses the generated id.
-    /// - `SlateDBError::InvalidCompaction` if the segment already has an active drain compaction.
+    /// - `SlateDBError::InvalidCompaction` if an L0 source follows a sorted run or the segment
+    ///   already has an active drain compaction.
     /// - `SlateDBError` if the compaction could not be persisted.
     pub(crate) async fn submit(
         spec: CompactionSpec,
@@ -538,6 +539,9 @@ impl Compactor {
         rand: Arc<DbRand>,
         system_clock: Arc<dyn SystemClock>,
     ) -> Result<Ulid, Error> {
+        if !spec.has_valid_source_order() {
+            return Err(Error::from(SlateDBError::InvalidCompaction));
+        }
         let compaction_id = rand.rng().gen_ulid(system_clock.as_ref());
         let compaction = Compaction::new(compaction_id, spec);
         let mut stored_compactions =
@@ -1202,6 +1206,7 @@ impl CompactorEventHandler {
     /// - Compaction has sources
     /// - Drain specs do not target the empty-prefix (root) segment
     /// - The target segment exists in the manifest
+    /// - All L0 sources appear before all sorted runs
     /// - All sources exist in the target segment's tree
     /// - Submitted L0-only tiered compactions have a destination > highest SR id across all trees
     /// - Compacted L0-only tiered compactions have a destination > highest SR id in their segment
@@ -1214,6 +1219,13 @@ impl CompactorEventHandler {
         // Validate compaction sources exist
         if spec.sources().is_empty() {
             warn!("submitted compaction is empty: {:?}", spec.sources());
+            return Err(SlateDBError::InvalidCompaction);
+        }
+        if !spec.has_valid_source_order() {
+            warn!(
+                "submitted compaction lists L0 sources after sorted runs: {:?}",
+                spec.sources()
+            );
             return Err(SlateDBError::InvalidCompaction);
         }
 
@@ -4674,19 +4686,19 @@ mod tests {
         let flaky_compactions_store =
             Arc::new(CompactionsStore::new(&Path::from(PATH), flaky_os.clone()));
 
-        let l0_a = SourceId::SstView(Ulid::new());
-        let l0_b = SourceId::SstView(Ulid::new());
+        let l0_a = SourceId::SstView(Ulid::from_parts(1, 0));
+        let l0_b = SourceId::SstView(Ulid::from_parts(2, 0));
         let sr_a = SourceId::SortedRun(2);
         let sr_b = SourceId::SortedRun(1);
         let spec = if drain {
             CompactionSpec::drain_segment(
                 Bytes::from_static(b"seg-a/"),
-                vec![l0_a, sr_a, l0_b, sr_b],
+                vec![l0_a, l0_b, sr_a, sr_b],
             )
         } else {
             CompactionSpec::for_segment(
                 Bytes::from_static(b"seg-a/"),
-                vec![l0_a, sr_a, l0_b, sr_b],
+                vec![l0_a, l0_b, sr_a, sr_b],
                 1,
             )
         };
@@ -4713,6 +4725,58 @@ mod tests {
         assert_eq!(stored.spec(), &spec);
         assert_eq!(stored.spec().sources(), &[l0_a, l0_b, sr_a, sr_b]);
         assert_eq!(stored.status(), CompactionStatus::Submitted);
+    }
+
+    #[rstest]
+    #[case::drain(true)]
+    #[case::tiered(false)]
+    #[tokio::test]
+    async fn test_submit_rejects_l0_after_sr(#[case] drain: bool) {
+        let os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (manifest_store, compactions_store, _table_store) = build_test_stores(os);
+        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+
+        StoredManifest::create_new_db(
+            manifest_store.clone(),
+            ManifestCore::new(),
+            system_clock.clone(),
+        )
+        .await
+        .unwrap();
+        let stored_manifest = StoredManifest::load(manifest_store.clone(), system_clock.clone())
+            .await
+            .unwrap();
+        StoredCompactions::create(
+            compactions_store.clone(),
+            stored_manifest.manifest().compactor_epoch,
+        )
+        .await
+        .unwrap();
+        let start_id = compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap()
+            .id;
+
+        let sources = vec![SourceId::SortedRun(1), SourceId::SstView(Ulid::new())];
+        let spec = if drain {
+            CompactionSpec::drain_segment(Bytes::from_static(b"seg-a/"), sources)
+        } else {
+            CompactionSpec::for_segment(Bytes::from_static(b"seg-a/"), sources, 1)
+        };
+        let err = Compactor::submit(
+            spec,
+            compactions_store.clone(),
+            Arc::new(DbRand::default()),
+            system_clock,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.kind(), crate::ErrorKind::Invalid);
+        let latest = compactions_store.read_latest_compactions().await.unwrap();
+        assert_eq!(latest.id, start_id);
+        assert_eq!(latest.compactions.iter().count(), 0);
     }
 
     #[tokio::test]
@@ -6724,7 +6788,33 @@ mod tests {
         fixture.simulate_worker_completes().await;
         fixture.handler.handle_ticker().await.unwrap();
 
-        // prepare a mixed compaction: one SR source and one L0 source
+        // prepare a mixed compaction: one L0 source and one SR source
+        fixture.write_l0().await;
+        fixture.handler.handle_ticker().await.unwrap();
+        let state = fixture.latest_db_state().await;
+        let sr_id = state.tree.compacted.first().unwrap().id;
+        let l0_view_id = state.tree.l0.front().unwrap().id;
+        let mixed = CompactionSpec::new(
+            vec![SourceId::SstView(l0_view_id), SourceId::SortedRun(sr_id)],
+            sr_id,
+        );
+        // Compactor-level validation should not reject (scheduler default validate returns Ok(()))
+        fixture
+            .handler
+            .validate_compaction(&Compaction::new(Ulid::new(), mixed))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_validate_compaction_rejects_l0_after_sr() {
+        let mut fixture = CompactorEventHandlerTestFixture::new().await;
+        fixture.write_l0().await;
+        let c1 = fixture.build_l0_compaction().await;
+        fixture.scheduler.inject_compaction(c1);
+        fixture.handler.handle_ticker().await.unwrap();
+        fixture.simulate_worker_completes().await;
+        fixture.handler.handle_ticker().await.unwrap();
+
         fixture.write_l0().await;
         fixture.handler.handle_ticker().await.unwrap();
         let state = fixture.latest_db_state().await;
@@ -6734,11 +6824,11 @@ mod tests {
             vec![SourceId::SortedRun(sr_id), SourceId::SstView(l0_view_id)],
             sr_id,
         );
-        // Compactor-level validation should not reject (scheduler default validate returns Ok(()))
-        fixture
+        let err = fixture
             .handler
             .validate_compaction(&Compaction::new(Ulid::new(), mixed))
-            .unwrap();
+            .unwrap_err();
+        assert!(matches!(err, SlateDBError::InvalidCompaction));
     }
 
     #[tokio::test]
