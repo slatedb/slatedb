@@ -40,6 +40,7 @@ use object_store::{
     RenameOptions,
 };
 use slatedb_common::metrics::{CounterFn, MetricsRecorderHelper};
+use slatedb_common::ExpectedNotFound;
 
 use crate::utils::ObjectStoreType;
 
@@ -175,6 +176,18 @@ fn count_read_bytes(mut result: GetResult, read_bytes: &Arc<dyn CounterFn>) -> G
     result
 }
 
+/// Whether a GET counts as successful in the metrics.
+///
+/// `NotModified` answers a conditional GET whose object hasn't changed. A `NotFound` is
+/// a normal answer when the caller marked the GET with [`ExpectedNotFound`].
+fn is_successful_get(result: &object_store::Result<GetResult>, not_found_expected: bool) -> bool {
+    match result {
+        Ok(_) | Err(object_store::Error::NotModified { .. }) => true,
+        Err(object_store::Error::NotFound { .. }) => not_found_expected,
+        Err(_) => false,
+    }
+}
+
 #[async_trait]
 impl ObjectStore for InstrumentedObjectStore {
     async fn get_opts(
@@ -192,9 +205,13 @@ impl ObjectStore for InstrumentedObjectStore {
         } else {
             (&self.stats.get, Some(&self.stats.get_read_bytes))
         };
+        let not_found_expected = options.extensions.get::<ExpectedNotFound>().is_some();
         let start = Instant::now();
         let result = self.inner.get_opts(location, options).await;
-        metric.record(start.elapsed(), result.is_ok());
+        metric.record(
+            start.elapsed(),
+            is_successful_get(&result, not_found_expected),
+        );
         match (result, read_bytes) {
             (Ok(result), Some(read_bytes)) => Ok(count_read_bytes(result, read_bytes)),
             (result, _) => result,
@@ -522,17 +539,19 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{
-        Attributes, Extensions, GetResult, GetResultPayload, ObjectMeta, ObjectStore,
+        Attributes, Extensions, GetOptions, GetResult, GetResultPayload, ObjectMeta, ObjectStore,
         ObjectStoreExt,
     };
+    use rstest::rstest;
     use slatedb_common::clock::DefaultSystemClock;
     use slatedb_common::metrics::{lookup_metric_with_labels, test_recorder_helper, MetricValue};
+    use slatedb_common::ExpectedNotFound;
 
     use crate::instrumented_object_store::stats::{
         get_labels, ERROR_COUNT, READ_BYTES, REQUEST_COUNT, REQUEST_DURATION_SECONDS,
     };
     use crate::instrumented_object_store::{
-        count_read_bytes, InstrumentedObjectStore, ObjectStoreComponent,
+        count_read_bytes, is_successful_get, InstrumentedObjectStore, ObjectStoreComponent,
     };
     use crate::retrying_object_store::RetryingObjectStore;
     use crate::test_utils::FlakyObjectStore;
@@ -816,6 +835,78 @@ mod tests {
                 )
             ),
             Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_instrumented_object_store_does_not_count_expected_not_found() {
+        // given:
+        let (recorder, helper) = test_recorder_helper();
+        let store = InstrumentedObjectStore::new(
+            Arc::new(InMemory::new()),
+            &helper,
+            ObjectStoreComponent::Db,
+            ObjectStoreType::Main,
+        );
+        let options = GetOptions {
+            extensions: ExpectedNotFound.into(),
+            ..GetOptions::default()
+        };
+
+        // when:
+        let result = store.get_opts(&Path::from("missing"), options).await;
+
+        // then:
+        assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+        assert_eq!(
+            lookup_metric_with_labels(
+                &recorder,
+                ERROR_COUNT,
+                &get_labels(
+                    ObjectStoreComponent::Db,
+                    ObjectStoreType::Main,
+                    "get",
+                    "get"
+                )
+            ),
+            Some(0)
+        );
+    }
+
+    fn not_found() -> object_store::Error {
+        object_store::Error::NotFound {
+            path: "a".to_string(),
+            source: "missing".into(),
+        }
+    }
+
+    fn not_modified() -> object_store::Error {
+        object_store::Error::NotModified {
+            path: "a".to_string(),
+            source: "unchanged".into(),
+        }
+    }
+
+    fn generic() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "test",
+            source: "failed".into(),
+        }
+    }
+
+    #[rstest]
+    #[case::unexpected_not_found(not_found(), false, false)]
+    #[case::expected_not_found(not_found(), true, true)]
+    #[case::other_error_when_not_found_expected(generic(), true, false)]
+    #[case::not_modified(not_modified(), false, true)]
+    fn test_is_successful_get(
+        #[case] error: object_store::Error,
+        #[case] not_found_expected: bool,
+        #[case] successful: bool,
+    ) {
+        assert_eq!(
+            is_successful_get(&Err(error), not_found_expected),
+            successful
         );
     }
 

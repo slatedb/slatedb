@@ -167,7 +167,7 @@ All object store metrics carry four labels:
 | Name | Type | Description |
 |------|------|-------------|
 | `slatedb.object_store.request_count` | counter | Total API calls (success and error) |
-| `slatedb.object_store.error_count` | counter | Failed API calls |
+| `slatedb.object_store.error_count` | counter | Failed API calls. Not counted: a `NotModified` answer to a conditional read, and a `NotFound` on a read where it is a normal answer, such as a probe for the next manifest |
 | `slatedb.object_store.request_duration_seconds` | histogram | Per-request latency |
 | `slatedb.object_store.read_bytes` | counter | Payload bytes received from `get`, `get_range` and `get_ranges` calls |
 
