@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.17.0"
+version = "0.18.1"
 edition = "2021"
 repository = "https://github.com/slatedb/slatedb"
 license = "Apache-2.0"
@@ -72,10 +72,10 @@ serde = "1.0"
 serde_json = "1.0.142"
 siphasher = "1"
 smallvec = "1.15.1"
-slatedb = { path = "slatedb", version = "0.17.0" }
-slatedb-common = { path = "slatedb-common", version = "0.17.0" }
-slatedb-mirror = { path = "slatedb-mirror", version = "0.17.0" }
-slatedb-txn-obj = { path = "slatedb-txn-obj", version = "0.17.0" }
+slatedb = { path = "slatedb", version = "0.18.1" }
+slatedb-common = { path = "slatedb-common", version = "0.18.1" }
+slatedb-mirror = { path = "slatedb-mirror", version = "0.18.1" }
+slatedb-txn-obj = { path = "slatedb-txn-obj", version = "0.18.1" }
 snap = "1.1.1"
 sysinfo = "0.35.2"
 thiserror = "1.0.63"
@@ -86,7 +86,6 @@ tracing-log = "0.2"
 tracing-subscriber = { version = "0.3" }
 thread_local = "1.1.9"
 uniffi = "0.31.0"
-uniffi_meta = "0.31.0"
 ulid = "1.2.1"
 uuid = "1.18.0"
 url = "2.5.8"
@@ -97,7 +96,6 @@ zstd = "0.14.3"
 bincode = "1"
 criterion = "0.5.1"
 ctor = "0.5.0"
-filetime = "0.2"
 insta = "1.39.0"
 pprof = "0.14.0"
 proptest = "1.12.0"

@@ -18,6 +18,7 @@ mod merge_operator;
 mod metrics;
 mod object_store;
 mod object_store_builder;
+mod object_store_mirror;
 mod runtime;
 mod settings;
 mod types;
@@ -34,16 +35,19 @@ pub use clock::SystemClock;
 pub use config::{
     CloseOptions, CompactionWorkerOptions, CompactorOptions, DurabilityLevel, FlushOptions,
     FlushType, GarbageCollectorDirectoryOptions, GarbageCollectorOptions,
-    GarbageCollectorScheduleOptions, IsolationLevel, IterationOrder, MergeOptions,
-    ObjectStoreCacheOptions, PreloadLevel, PutOptions, ReadOptions, ReaderMode, ReaderOptions,
-    ScanOptions, SstBlockSize, TracingOptions, Ttl, WriteOptions,
+    GarbageCollectorScheduleOptions, IsolationLevel, IterationOrder, MergeOptions, PutOptions,
+    ReadOptions, ReaderMode, ReaderOptions, ScanOptions, SstBlockSize, TracingOptions, Ttl,
+    WriteOptions,
 };
 pub use db::Db;
 pub use db_reader::DbReader;
 pub use db_snapshot::DbSnapshot;
 pub use db_status_subscription::DbStatusSubscription;
 pub use db_transaction::DbTransaction;
-pub use error::{BlockTransformerCallbackError, CloseReason, Error, MergeOperatorCallbackError};
+pub use error::{
+    BlockTransformerCallbackError, CloseReason, Error, MergeOperatorCallbackError,
+    SegmentFilterCallbackError,
+};
 pub use filter_policy::{
     BloomFilterOptions, FilterContext, FilterPolicy, PrefixExtractor, PrefixTarget,
 };
@@ -56,13 +60,14 @@ pub use metrics::{
 };
 pub use object_store::ObjectStore;
 pub use object_store_builder::{ObjectStoreBuilder, ObjectStoreType};
+pub use object_store_mirror::{ObjectStoreMirrorBuilder, SegmentFilter};
 pub use settings::Settings;
 pub use types::{
     CacheTarget, Checkpoint, CloneSourceSpec, Compaction, CompactionSpec, CompactionStatus,
     CompactorStateView, CompressionCodec, DbStatus, ExternalDb, FilterFormat,
     IdentifiedObjectMetadata, KeyRange, KeyValue, ObjectMetadata, RowEntry, RowEntryKind, Segment,
     SegmentPrefix, SortedRun, SourceId, SsTableHandle, SsTableId, SsTableInfo, SsTableView,
-    SstType, VersionedCompactions, VersionedManifest,
+    SstType, VersionedCompactions, VersionedManifest, WriteOp,
 };
 pub use wal_reader::{SlateDbWalIterator, SlateDbWalReader, SlateDbWalReaderOptions, WalRows};
 pub use write_batch::WriteBatch;

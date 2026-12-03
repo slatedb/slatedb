@@ -114,9 +114,9 @@ impl WriterManifest {
         self.manifest().writer_epoch()
     }
 
-    /// Refreshes the current manifest. Implementations of `WriterInit::fence_and_init` can
-    /// use this to detect whether the manifest has been fenced while executing the fencing
-    /// protocol. SlateDB will call this after calling [`WriterInit::fence_and_init`]
+    /// Refreshes the manifest and checks that this writer still owns its epoch.
+    /// [`WriterInit::fence_and_init`] implementations can call this during WAL fencing.
+    /// SlateDB also validates epoch ownership after WAL replay, before opening the database.
     pub async fn refresh(&mut self) -> Result<(), WalError> {
         self.manifest.refresh().await?;
         Ok(())
@@ -244,6 +244,19 @@ pub trait WalWriter: Send {
     ///   flushed WAL file. If the upload fails, the WAL closes with an error.
     /// - Each WAL file that a flush uploads contains at least one row.
     async fn flush(&mut self) -> Result<WalFlushResult, WalError>;
+
+    /// Requests a flush of all appended write batches to durable storage without a WAL file ID.
+    /// This method does not wait for the upload.
+    ///
+    /// Unlike [`WalWriter::flush`], an implementation does not need to cut a WAL file before
+    /// returning. It may defer the cut until the flush runs so writes appended in the meantime
+    /// join the same WAL file.
+    ///
+    /// The returned future completes when all rows appended before the call are durable, or
+    /// returns the flush error.
+    async fn request_flush(&mut self) -> Result<FlushResultFuture, WalError> {
+        Ok(self.flush().await?.completion)
+    }
 
     /// Returns true if the WAL implementation wants to request that the current in-memory
     /// writes be flushed to a new l0. WAL implementations can use this to (1) bound the range
