@@ -346,7 +346,7 @@ final class TestSupport {
     }
 
     static ReadOptions readOptions() {
-        return new ReadOptions(DurabilityLevel.MEMORY, false, true, null, null);
+        return new ReadOptions(DurabilityLevel.MEMORY, false, true, 1, null, null);
     }
 
     static ScanOptions scanOptions(long readAheadBytes, boolean cacheBlocks, long maxFetchTasks) {
@@ -362,7 +362,7 @@ final class TestSupport {
     }
 
     static ReaderOptions readerOptions(boolean skipWalReplay) {
-        return new ReaderOptions(100L, 1000L, 64L * 1024 * 1024, skipWalReplay, null, null);
+        return new ReaderOptions(100L, 1000L, 64L * 1024 * 1024, skipWalReplay, null);
     }
 
     private static Throwable unwrap(Throwable thrown) {

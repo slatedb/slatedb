@@ -20,8 +20,9 @@ use crate::compactor_state::CompactionContext;
 use crate::config::CompactionWorkerOptions;
 use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableView};
 use crate::error::SlateDBError;
-use crate::iter::{IterationOrder, RowEntryIterator, TrackedRowEntryIterator};
-use crate::manifest::store::{ManifestStore, StoredManifest};
+use crate::iter::{
+    row_entry_iterator_enum, IterationOrder, RowEntryIterator, TrackedRowEntryIterator,
+};
 use crate::merge_iterator::MergeIterator;
 use crate::merge_operator::{
     instrument_merge_operator, MergeOperatorIterator, MergeOperatorRequiredIterator,
@@ -30,7 +31,6 @@ use crate::merge_operator::{
 use crate::peeking_iterator::PeekingIterator;
 use crate::read_trace::ReadTrace;
 use crate::retention_iterator::RetentionIterator;
-use crate::seq_tracker::SequenceTracker;
 use crate::sorted_run_iterator::SortedRunIterator;
 use crate::sst_iter::{SstIterator, SstIteratorOptions};
 use crate::subcompaction::{plan_subcompaction_ranges, Subcompaction};
@@ -46,6 +46,50 @@ use crate::utils::{
 use log::{debug, error};
 use tracing::instrument;
 use ulid::Ulid;
+
+row_entry_iterator_enum! {
+    /// The two merges a compaction combines: one over its L0 SSTs, one over its sorted runs.
+    enum CompactionSource<'a> {
+        L0(Box<MergeIterator<Box<SstIterator<'a>>>>),
+        SortedRuns(Box<MergeIterator<Box<SortedRunIterator<'a>>>>),
+    }
+}
+
+row_entry_iterator_enum! {
+    enum CompactionMerge<'a> {
+        MergeOperator(Box<MergeOperatorIterator<MergeIterator<CompactionSource<'a>>>>),
+        MergeOperatorRequired(
+            Box<MergeOperatorRequiredIterator<MergeIterator<CompactionSource<'a>>>>,
+        ),
+    }
+}
+
+impl TrackedRowEntryIterator for CompactionMerge<'_> {
+    fn bytes_processed(&self) -> u64 {
+        match self {
+            Self::MergeOperator(iter) => iter.bytes_processed(),
+            Self::MergeOperatorRequired(iter) => iter.bytes_processed(),
+        }
+    }
+}
+
+row_entry_iterator_enum! {
+    enum CompactionOutput<'a> {
+        Retained(RetentionIterator<CompactionMerge<'a>>),
+        #[cfg(feature = "compaction_filters")]
+        Filtered(CompactionFilterIterator<RetentionIterator<CompactionMerge<'a>>>),
+    }
+}
+
+impl TrackedRowEntryIterator for CompactionOutput<'_> {
+    fn bytes_processed(&self) -> u64 {
+        match self {
+            Self::Retained(iter) => iter.bytes_processed(),
+            #[cfg(feature = "compaction_filters")]
+            Self::Filtered(iter) => iter.bytes_processed(),
+        }
+    }
+}
 
 /// Arguments for starting a compaction job.
 ///
@@ -182,7 +226,6 @@ impl<T: RowEntryIterator> ResumingIterator<T> {
     }
 }
 
-#[async_trait::async_trait]
 impl<T: RowEntryIterator> RowEntryIterator for ResumingIterator<T> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         self.iterator.init().await
@@ -228,7 +271,6 @@ pub(crate) struct TokioCompactionExecutorOptions {
     pub stats: Arc<CompactionStats>,
     pub worker_stats: WorkerStats,
     pub clock: Arc<dyn SystemClock>,
-    pub manifest_store: Arc<ManifestStore>,
     pub merge_operator: Option<MergeOperatorType>,
     #[cfg(feature = "compaction_filters")]
     pub compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
@@ -260,7 +302,6 @@ impl TokioCompactionExecutor {
                 worker_stats: opts.worker_stats,
                 clock: opts.clock,
                 is_stopped: AtomicBool::new(false),
-                manifest_store: opts.manifest_store,
                 merge_operator,
                 #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: opts.compaction_filter_supplier,
@@ -313,7 +354,6 @@ pub(crate) struct TokioCompactionExecutorInner {
     worker_stats: WorkerStats,
     clock: Arc<dyn SystemClock>,
     is_stopped: AtomicBool,
-    manifest_store: Arc<ManifestStore>,
     merge_operator: Option<MergeOperatorType>,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
@@ -325,14 +365,11 @@ impl TokioCompactionExecutorInner {
     ///
     /// `output_ssts` are the output SSTs already written by a previous attempt of
     /// this (sub)compaction; the returned iterator is positioned just past the last
-    /// entry they contain. `sequence_tracker` is the manifest's sequence tracker,
-    /// loaded once per job so concurrent subcompactions don't each re-read the
-    /// manifest.
+    /// entry they contain.
     async fn load_iterators<'a>(
         &self,
         job_args: &'a SubcompactionArgs,
-        sequence_tracker: Arc<SequenceTracker>,
-    ) -> Result<ResumingIterator<Box<dyn TrackedRowEntryIterator + 'a>>, SlateDBError> {
+    ) -> Result<ResumingIterator<CompactionOutput<'a>>, SlateDBError> {
         let retention_min_seq = job_args.retention_min_seq;
         let resume_cursor = match job_args.output_ssts.last() {
             Some(output_sst) => {
@@ -389,31 +426,35 @@ impl TokioCompactionExecutorInner {
         let l0_iters = l0_iters_res?;
         let sr_iters = sr_iters_res?;
 
-        let l0_merge_iter = MergeIterator::new(l0_iters)?.with_dedup(false);
-        let sr_merge_iter = MergeIterator::new(sr_iters)?.with_dedup(false);
+        let l0_merge_iter =
+            MergeIterator::new(l0_iters.into_iter().map(Box::new))?.with_dedup(false);
+        let sr_merge_iter =
+            MergeIterator::new(sr_iters.into_iter().map(Box::new))?.with_dedup(false);
 
-        let merge_iter = MergeIterator::new([l0_merge_iter, sr_merge_iter])?.with_dedup(false);
-        let merge_iter: Box<dyn TrackedRowEntryIterator> =
-            if let Some(merge_operator) = self.merge_operator.clone() {
-                Box::new(MergeOperatorIterator::new(
-                    merge_operator,
-                    merge_iter,
-                    false,
-                    retention_min_seq,
-                    ReadTrace::none(),
-                ))
-            } else {
-                Box::new(MergeOperatorRequiredIterator::new(merge_iter))
-            };
+        let merge_iter = MergeIterator::new([
+            CompactionSource::L0(Box::new(l0_merge_iter)),
+            CompactionSource::SortedRuns(Box::new(sr_merge_iter)),
+        ])?
+        .with_dedup(false);
+        let merge_iter = if let Some(merge_operator) = self.merge_operator.clone() {
+            CompactionMerge::MergeOperator(Box::new(MergeOperatorIterator::new(
+                merge_operator,
+                merge_iter,
+                false,
+                retention_min_seq,
+                ReadTrace::none(),
+            )))
+        } else {
+            CompactionMerge::MergeOperatorRequired(Box::new(MergeOperatorRequiredIterator::new(
+                merge_iter,
+            )))
+        };
 
         let mut retention_iter = RetentionIterator::new(
             merge_iter,
-            None,
             retention_min_seq,
             job_args.is_dest_last_run,
             job_args.compaction_clock_tick,
-            self.clock.clone(),
-            sequence_tracker,
             Some(self.stats.retention_metrics()),
         )
         .await?;
@@ -431,13 +472,15 @@ impl TokioCompactionExecutorInner {
             };
             let filter = supplier.create_compaction_filter(&context).await?;
             let filter_iter = CompactionFilterIterator::new(retention_iter, filter);
-            let boxed: Box<dyn TrackedRowEntryIterator> = Box::new(filter_iter);
-            let resuming_iter = ResumingIterator::new(boxed, resume_cursor).await?;
+            let resuming_iter =
+                ResumingIterator::new(CompactionOutput::Filtered(filter_iter), resume_cursor)
+                    .await?;
             return Ok(resuming_iter);
         }
 
-        let boxed: Box<dyn TrackedRowEntryIterator> = Box::new(retention_iter);
-        let resuming_iter = ResumingIterator::new(boxed, resume_cursor).await?;
+        let resuming_iter =
+            ResumingIterator::new(CompactionOutput::Retained(retention_iter), resume_cursor)
+                .await?;
         Ok(resuming_iter)
     }
 
@@ -544,24 +587,9 @@ impl TokioCompactionExecutorInner {
         // ticker while planning is in flight. The executor only reports
         // progress when it has compaction context that may need to be persisted
         // for resume.
-        let (sequence_tracker, planned) = self.load_manifest_and_plan(args).await?;
-
-        self.execute_compaction_job(id, destination, planned, sequence_tracker)
-            .await
-    }
-
-    /// Loads the manifest's shared sequence tracker and plans the job's ranges
-    /// (RFC-0028). Every range shares the one sequence tracker rather than
-    /// re-reading the manifest.
-    async fn load_manifest_and_plan(
-        &self,
-        args: StartCompactionJobArgs,
-    ) -> Result<(Arc<SequenceTracker>, PlannedCompaction), SlateDBError> {
-        let stored_manifest =
-            StoredManifest::load(self.manifest_store.clone(), self.clock.clone()).await?;
-        let sequence_tracker = Arc::new(stored_manifest.db_state().sequence_tracker.clone());
         let planned = self.plan_compaction_job(args).await?;
-        Ok((sequence_tracker, planned))
+
+        self.execute_compaction_job(id, destination, planned).await
     }
 
     /// Plans the subcompaction ranges for a fresh job (RFC-0028).
@@ -606,7 +634,6 @@ impl TokioCompactionExecutorInner {
         id: Ulid,
         destination: u32,
         planned: PlannedCompaction,
-        sequence_tracker: Arc<SequenceTracker>,
     ) -> Result<SortedRun, SlateDBError> {
         let PlannedCompaction {
             mut ctx,
@@ -653,7 +680,6 @@ impl TokioCompactionExecutorInner {
             }
             let this = self.clone();
             let index = args.index;
-            let sequence_tracker = sequence_tracker.clone();
             let event_tx = sub_tx.clone();
             let finished_tx = sub_tx.clone();
             let task = spawn_bg_task(
@@ -682,8 +708,7 @@ impl TokioCompactionExecutorInner {
                             output_ssts: output_ssts.to_vec(),
                         });
                     };
-                    this.run_subcompaction_merge(args, sequence_tracker, &progress)
-                        .await
+                    this.run_subcompaction_merge(args, &progress).await
                 },
             );
             // Wrapping each task in an `AbortOnDropHandle` is what propagates a
@@ -787,10 +812,9 @@ impl TokioCompactionExecutorInner {
     async fn run_subcompaction_merge(
         &self,
         args: SubcompactionArgs,
-        sequence_tracker: Arc<SequenceTracker>,
         progress: &(dyn Fn(u64, &[SsTableHandle]) + Send + Sync),
     ) -> Result<Vec<SsTableHandle>, SlateDBError> {
-        let mut all_iter = self.load_iterators(&args, sequence_tracker).await?;
+        let mut all_iter = self.load_iterators(&args).await?;
         let mut output_ssts = args.output_ssts.clone();
         let mut current_writer = self.table_store.table_writer(
             SsTableId::from(self.rand.rng().gen_ulid(self.clock.as_ref())),
@@ -1479,10 +1503,6 @@ mod tests {
             TableStoreKind::Compactor,
             BlockCachePolicy::default(),
         ));
-        let manifest_store = Arc::new(ManifestStore::new(&root_path, object_store.clone()));
-        StoredManifest::create_new_db(manifest_store.clone(), ManifestCore::new(), clock.clone())
-            .await
-            .unwrap();
         let retention_min_seq = if merge_operator.is_some() {
             None
         } else {
@@ -1500,7 +1520,6 @@ mod tests {
             },
             worker_stats: WorkerStats::noop(),
             clock,
-            manifest_store,
             merge_operator,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
@@ -1570,18 +1589,9 @@ mod tests {
 
         // Verify the resumed iterator yields all remaining rows, starting immediately
         // after the persisted prefix and continuing in sorted order.
-        let sequence_tracker = {
-            let stored_manifest = StoredManifest::load(
-                executor.inner.manifest_store.clone(),
-                executor.inner.clock.clone(),
-            )
-            .await
-            .unwrap();
-            Arc::new(stored_manifest.db_state().sequence_tracker.clone())
-        };
         let mut iter = executor
             .inner
-            .load_iterators(&subcompaction_args, sequence_tracker)
+            .load_iterators(&subcompaction_args)
             .await
             .unwrap();
         let mut resumed_entries = Vec::new();
@@ -1701,14 +1711,6 @@ mod tests {
                     root_path.clone(),
                     None,
                     TableStoreKind::Compactor, BlockCachePolicy::default()));
-                let manifest_store = Arc::new(ManifestStore::new(&root_path, object_store.clone()));
-                StoredManifest::create_new_db(
-                    manifest_store.clone(),
-                    ManifestCore::new(),
-                    clock.clone(),
-                )
-                .await
-                .unwrap();
 
                 let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
                     handle,
@@ -1722,7 +1724,6 @@ mod tests {
                     },
                     worker_stats: WorkerStats::noop(),
                     clock,
-                    manifest_store,
                     merge_operator,
                     #[cfg(feature = "compaction_filters")]
                     compaction_filter_supplier: None,
@@ -1940,10 +1941,6 @@ mod tests {
             TableStoreKind::Compactor,
             BlockCachePolicy::default(),
         ));
-        let manifest_store = Arc::new(ManifestStore::new(&root_path, object_store.clone()));
-        StoredManifest::create_new_db(manifest_store.clone(), ManifestCore::new(), clock.clone())
-            .await
-            .unwrap();
         let (tx, rx) = async_channel::unbounded::<WorkerMessage>();
         let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
             handle: tokio::runtime::Handle::current(),
@@ -1960,7 +1957,6 @@ mod tests {
             },
             worker_stats: WorkerStats::noop(),
             clock,
-            manifest_store,
             merge_operator: None,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: filter,
@@ -2627,10 +2623,6 @@ mod tests {
             TableStoreKind::Compactor,
             BlockCachePolicy::default(),
         ));
-        let manifest_store = Arc::new(ManifestStore::new(&root_path, object_store.clone()));
-        StoredManifest::create_new_db(manifest_store.clone(), ManifestCore::new(), clock.clone())
-            .await
-            .unwrap();
 
         let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
             handle,
@@ -2644,7 +2636,6 @@ mod tests {
             },
             worker_stats: WorkerStats::noop(),
             clock,
-            manifest_store,
             merge_operator: None,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
@@ -2785,10 +2776,6 @@ mod tests {
             TableStoreKind::Compactor,
             BlockCachePolicy::default(),
         ));
-        let manifest_store = Arc::new(ManifestStore::new(&root_path, object_store.clone()));
-        StoredManifest::create_new_db(manifest_store.clone(), ManifestCore::new(), clock.clone())
-            .await
-            .unwrap();
 
         let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
             handle,
@@ -2802,7 +2789,6 @@ mod tests {
             },
             worker_stats: WorkerStats::noop(),
             clock,
-            manifest_store,
             merge_operator: None,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
@@ -2981,10 +2967,6 @@ mod tests {
                 .await
                 .unwrap();
             let table_store = db.inner.table_store.clone();
-            let manifest_store = Arc::new(ManifestStore::new(
-                &Path::from(self.path.as_str()),
-                os.clone(),
-            ));
 
             let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
                 handle,
@@ -2998,7 +2980,6 @@ mod tests {
                 },
                 worker_stats: WorkerStats::noop(),
                 clock,
-                manifest_store,
                 merge_operator: self.merge_operator,
                 #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: self.compaction_filter_supplier,

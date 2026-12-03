@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "examples"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "anyhow",
  "object_store",
@@ -1015,16 +1015,6 @@ dependencies = [
  "toml 0.8.23",
  "uncased",
  "version_check",
-]
-
-[[package]]
-name = "filetime"
-version = "0.2.29"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
-dependencies = [
- "cfg-if",
- "libc",
 ]
 
 [[package]]
@@ -3246,7 +3236,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slatedb"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -3265,14 +3255,12 @@ dependencies = [
  "duration-str",
  "fail-parallel",
  "figment",
- "filetime",
  "flatbuffers",
  "flate2",
  "foyer",
  "futures",
  "insta",
  "log",
- "lru",
  "lz4_flex",
  "moka",
  "object_store",
@@ -3301,17 +3289,17 @@ dependencies = [
  "ulid",
  "url",
  "uuid",
- "walkdir",
  "zstd 0.14.3",
 ]
 
 [[package]]
 name = "slatedb-bencher"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "foyer",
  "futures",
  "object_store",
  "rand 0.10.3",
@@ -3325,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "slatedb-cli"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "chrono",
  "clap",
@@ -3345,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "slatedb-common"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3364,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "slatedb-dst"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3379,6 +3367,7 @@ dependencies = [
  "rstest",
  "slatedb",
  "slatedb-common",
+ "slatedb-mirror",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3389,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "slatedb-mirror"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "async-trait",
  "backon",
@@ -3412,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "slatedb-txn-obj"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3429,7 +3418,7 @@ dependencies = [
 
 [[package]]
 name = "slatedb-uniffi"
-version = "0.17.0"
+version = "0.18.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3440,6 +3429,8 @@ dependencies = [
  "serde_json",
  "slatedb",
  "slatedb-common",
+ "slatedb-mirror",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
@@ -3448,7 +3439,6 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "uniffi",
- "uniffi_meta",
  "url",
  "uuid",
 ]
