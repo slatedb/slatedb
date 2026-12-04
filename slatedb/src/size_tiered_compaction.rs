@@ -212,8 +212,12 @@ impl CompactionScheduler for SizeTieredCompactionScheduler {
         // reservation, but do not count it against execution capacity.
         let compaction_slots_in_use = active_compactions
             .iter()
-            .filter(|c| c.status().counts_against_max_concurrent())
+            .filter(|c| c.reserves_worker_slot())
             .count();
+        // This scheduler proposes only worker jobs. Skip tree planning when all slots are in use.
+        if compaction_slots_in_use >= self.max_concurrent_compactions {
+            return compactions;
+        }
         let mut next_fresh_sr_id = next_global_sr_id(db_state, &active_compactions);
 
         // Precompute per-tree (sources, conflict checker, backpressure) once
@@ -1199,11 +1203,13 @@ mod tests {
         assert_eq!(requests.len(), 0);
     }
 
-    #[test]
-    fn test_compacted_job_does_not_consume_compaction_slot() {
-        // A finished worker job in one tree is still waiting for its manifest
-        // commit, while a disjoint tree has eligible work. With one worker
-        // slot, the scheduler should immediately refill that slot.
+    #[rstest::rstest]
+    #[case::finished_worker(false, 1)]
+    #[case::submitted_drain(true, 0)]
+    fn test_job_without_worker_does_not_consume_compaction_slot(
+        #[case] drain: bool,
+        #[case] expected_dst: u32,
+    ) {
         let scheduler =
             SizeTieredCompactionScheduler::new(SizeTieredCompactionSchedulerOptions::default(), 1);
         let root_l0: Vec<SsTableView> = (0..4).map(|_| create_sst_view(1)).collect();
@@ -1216,18 +1222,22 @@ mod tests {
         )];
         let mut state = create_compactor_state(core);
 
-        let completed_worker_job = Compaction::new(
-            ulid::Ulid::new(),
-            create_segment_l0_compaction(b"finished/", &segment_l0, 0),
-        )
-        .with_status(CompactionStatus::Compacted);
-        state.insert_compaction_for_test(completed_worker_job);
+        let spec = create_segment_l0_compaction(b"finished/", &segment_l0, 0);
+        let job = if drain {
+            Compaction::new(
+                ulid::Ulid::new(),
+                CompactionSpec::drain_segment(spec.segment().clone(), spec.sources().to_vec()),
+            )
+        } else {
+            Compaction::new(ulid::Ulid::new(), spec).with_status(CompactionStatus::Compacted)
+        };
+        state.insert_compaction_for_test(job);
 
         let requests = scheduler.propose(&(&state).into());
 
         assert_eq!(requests.len(), 1);
         assert!(requests[0].segment().is_empty());
-        assert_eq!(requests[0].destination(), Some(1));
+        assert_eq!(requests[0].destination(), Some(expected_dst));
     }
 
     #[test]

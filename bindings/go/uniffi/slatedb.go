@@ -558,7 +558,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_admin_submit_compaction()
 		})
-		if checksum != 20337 {
+		if checksum != 55514 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_admin_submit_compaction: UniFFI API checksum mismatch")
 		}
@@ -2662,11 +2662,12 @@ type AdminInterface interface {
 	//
 	// When `options` is `None`, SlateDB's default garbage collector options are used.
 	RunGcOnce(options *GarbageCollectorOptions) error
-	// Generate a compaction from a spec and submit it.
+	// Submits a compaction. The stored spec lists SST views before sorted runs
+	// and keeps the order within each group.
 	//
 	// ## Returns
 	// - `Ok(Compaction)`: The submitted compaction.
-	// - `Err`: If there was an error during submission or reading the submitted compaction.
+	// - `Err`: If submission fails or garbage collection prevents confirmation of the write.
 	SubmitCompaction(spec CompactionSpec) (Compaction, error)
 }
 
@@ -3297,11 +3298,12 @@ func (_self *Admin) RunGcOnce(options *GarbageCollectorOptions) error {
 	return err
 }
 
-// Generate a compaction from a spec and submit it.
+// Submits a compaction. The stored spec lists SST views before sorted runs
+// and keeps the order within each group.
 //
 // ## Returns
 // - `Ok(Compaction)`: The submitted compaction.
-// - `Err`: If there was an error during submission or reading the submitted compaction.
+// - `Err`: If submission fails or garbage collection prevents confirmation of the write.
 func (_self *Admin) SubmitCompaction(spec CompactionSpec) (Compaction, error) {
 	_pointer := _self.ffiObject.incrementPointer("*Admin")
 	defer _self.ffiObject.decrementPointer()

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::mem;
 use std::ops::{Bound, RangeBounds};
 use std::sync::atomic::{self, AtomicBool};
@@ -7,6 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::future::{join, join_all};
 use parking_lot::Mutex;
+use siphasher::sip::SipHasher13;
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -159,6 +161,7 @@ struct SubcompactionArgs {
     is_dest_last_run: bool,
     retention_min_seq: Option<u64>,
     output_ssts: Vec<SsTableHandle>,
+    compaction_id: Ulid,
 }
 
 /// A compaction that has been planned and is ready to be executed
@@ -556,6 +559,7 @@ impl TokioCompactionExecutorInner {
                 is_dest_last_run: args.is_dest_last_run,
                 retention_min_seq: ctx.retention_min_seq(),
                 output_ssts: s.output_ssts().clone(),
+                compaction_id: args.compaction_id,
             })
             .collect::<Vec<_>>();
         Ok(PlannedCompaction {
@@ -806,6 +810,21 @@ impl TokioCompactionExecutorInner {
         ))
     }
 
+    /// Allocates an output SST ID with a timestamp at least as recent as its job.
+    ///
+    /// Executors can share a random seed, and the timestamp floor can hide their clocks. The
+    /// hash separates writes that differ in job, range, output position, or clock reading. It
+    /// cannot separate two attempts with the same seed for which all of these match.
+    fn new_output_id(&self, args: &SubcompactionArgs, position: usize) -> SsTableId {
+        let id = self.rand.rng().gen_ulid(self.clock.as_ref());
+        let mut hasher = SipHasher13::new();
+        (args.compaction_id, args.index, position, id.timestamp_ms()).hash(&mut hasher);
+        SsTableId::from(Ulid::from_parts(
+            id.timestamp_ms().max(args.compaction_id.timestamp_ms()),
+            id.random() ^ u128::from(hasher.finish()),
+        ))
+    }
+
     /// Runs the merge for one key range of a compaction job and returns the
     /// output SSTs, including any `initial_output_ssts` written by a previous
     /// attempt. This is the shared execution path for whole compactions (an
@@ -817,10 +836,14 @@ impl TokioCompactionExecutorInner {
     ) -> Result<Vec<SsTableHandle>, SlateDBError> {
         let mut all_iter = self.load_iterators(&args).await?;
         let mut output_ssts = args.output_ssts.clone();
-        let mut current_writer = self.table_store.table_writer(
-            SsTableId::from(self.rand.rng().gen_ulid(self.clock.as_ref())),
-            Some(args.segment.clone()),
-        );
+        let mut output_position = output_ssts.len();
+        let mut new_output_writer = || {
+            let id = self.new_output_id(&args, output_position);
+            output_position += 1;
+            self.table_store
+                .table_writer(id, Some(args.segment.clone()))
+        };
+        let mut current_writer = new_output_writer();
         let mut bytes_written = 0usize;
         // Estimate bytes processed within this range before the resume point,
         // if any. For an unbounded range this is the estimate of everything
@@ -874,13 +897,7 @@ impl TokioCompactionExecutorInner {
                 if let Some(pending) = pending_close.take() {
                     self.collect_close(pending, &mut output_ssts).await?;
                 }
-                let finished_writer = mem::replace(
-                    &mut current_writer,
-                    self.table_store.table_writer(
-                        SsTableId::from(self.rand.rng().gen_ulid(self.clock.as_ref())),
-                        Some(args.segment.clone()),
-                    ),
-                );
+                let finished_writer = mem::replace(&mut current_writer, new_output_writer());
                 pending_close = Some(AbortOnDropHandle::new(spawn_bg_task(
                     format!("compactor_sst_close:{:?}", finished_writer.id()),
                     &self.handle,
@@ -1588,6 +1605,7 @@ mod tests {
             is_dest_last_run: false,
             retention_min_seq,
             output_ssts,
+            compaction_id: Ulid::nil(),
         };
 
         // Verify the resumed iterator yields all remaining rows, starting immediately
@@ -2065,15 +2083,22 @@ mod tests {
         let (sst_views, sorted_runs) = split_inputs(&table_store).await;
 
         // when: the job runs split into four ranges.
+        let mut job = job_with_subcompactions(sst_views, sorted_runs, four_ranges());
+        let job_ms = Ulid::new().timestamp_ms() + 3_600_000;
+        job.compaction_id = Ulid::from_parts(job_ms, 0);
         let split = executor
             .inner
-            .plan_and_execute_compaction_job(job_with_subcompactions(
-                sst_views,
-                sorted_runs,
-                four_ranges(),
-            ))
+            .plan_and_execute_compaction_job(job)
             .await
             .unwrap();
+        assert!(
+            split.sst_views().len() > 4,
+            "at least one range must roll over to another SST"
+        );
+        assert!(split
+            .sst_views()
+            .iter()
+            .all(|v| v.sst.id.value().timestamp_ms() >= job_ms));
 
         // then: every snapshot reports the same four-range plan, and the last
         // one accounts for every output SST in the run.
@@ -2091,6 +2116,56 @@ mod tests {
             split.sst_views().len(),
             "final snapshot should capture every output SST"
         );
+    }
+
+    /// Attempts that draw the same random bits behind the job timestamp keep earlier output if
+    /// their job, clock, range, or output position differs.
+    #[rstest::rstest]
+    #[case::other_job(1000, 2, |_| vec![Subcompaction::new(BytesRange::unbounded())])]
+    #[case::restarted_worker(2000, 1, |_| vec![Subcompaction::new(BytesRange::unbounded())])]
+    #[case::resumed_write(1000, 1, |sst| {
+        vec![Subcompaction::new(BytesRange::unbounded()).with_output_ssts(vec![sst])]
+    })]
+    #[case::resumed_range(1000, 1, |sst| {
+        let split = b"key00001".as_slice();
+        vec![
+            Subcompaction::new(BytesRange::from_slice(..split))
+                .with_output_ssts(vec![sst])
+                .with_status(crate::subcompaction::SubcompactionStatus::Completed),
+            Subcompaction::new(BytesRange::from_slice(split..)),
+        ]
+    })]
+    #[tokio::test]
+    async fn should_not_overwrite_output_of_another_attempt(
+        #[case] second_time: i64,
+        #[case] second_job: u128,
+        #[case] second_plan: fn(SsTableHandle) -> Vec<Subcompaction>,
+    ) {
+        let (mut executor, table_store, _rx) = subcompaction_env(
+            "testdb-output-ids",
+            #[cfg(feature = "compaction_filters")]
+            None,
+        )
+        .await;
+        let mut run = async |time, job_id, plan, input: &[RowEntry]| {
+            let inner = Arc::get_mut(&mut executor.inner).unwrap();
+            inner.rand = Arc::new(DbRand::new(42));
+            inner.clock = Arc::new(slatedb_common::MockSystemClock::with_time(time));
+            let ssts = write_ssts(&table_store, input, usize::MAX).await;
+            let views = ssts.into_iter().map(SsTableView::identity).collect();
+            let mut job = job_with_subcompactions(views, vec![], plan);
+            job.compaction_id = Ulid::from_parts(4000, job_id);
+            let result = executor.inner.plan_and_execute_compaction_job(job).await;
+            result.unwrap()
+        };
+        let first_rows = rows(0..1, 1, "first", 10);
+        let whole_range = vec![Subcompaction::new(BytesRange::unbounded())];
+        let first = run(1000, 1, whole_range, &first_rows).await;
+        let plan = second_plan(first.sst_views()[0].sst.clone());
+        let second_rows = [first_rows.clone(), rows(1..2, 1, "second", 10)].concat();
+        let second = run(second_time, second_job, plan, &second_rows).await;
+        assert_eq!(read_run_entries(&table_store, &first).await, first_rows);
+        assert_eq!(read_run_entries(&table_store, &second).await, second_rows);
     }
 
     /// Resuming from any persisted snapshot — the bare plan, a mid-flight

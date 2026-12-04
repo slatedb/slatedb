@@ -13,9 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use log::{debug, info};
+use ulid::Ulid;
 
 use crate::compactions_store::{CompactionsStore, FenceableCompactions, StoredCompactions};
-use crate::compactor_state::{CompactionStatus, CompactorState, VersionedCompactions};
+use crate::compactor_state::{
+    log_submitted_compaction, Compaction, CompactionSpec, CompactionStatus, Compactions,
+    CompactorState, VersionedCompactions,
+};
 use crate::config::{CheckpointOptions, CompactorOptions};
 use crate::error::SlateDBError;
 use crate::manifest::store::{FenceableManifest, ManifestStore, StoredManifest};
@@ -300,11 +304,71 @@ impl CompactorStateWriter {
     /// - `Ok(())` when compactions are successfully written.
     /// - `SlateDBError` if an unrecoverable error occurs.
     pub(crate) async fn write_compactions_safely(&mut self) -> Result<(), SlateDBError> {
-        let mut desired_value = self.state.compactions().value.clone();
-        desired_value.retain_active_and_last_finished();
+        self.write_compactions_with(|_, _| Ok(true)).await
+    }
+
+    pub(crate) async fn write_new_compactions(
+        &mut self,
+        mut specs: Vec<CompactionSpec>,
+        max_concurrent: usize,
+        clock: &dyn SystemClock,
+    ) -> Result<(), SlateDBError> {
+        for spec in &mut specs {
+            spec.order_sources_for_storage();
+        }
+        let rand = self.rand.clone();
+        let mut attempted = Vec::<(Ulid, &CompactionSpec)>::new();
+        self.write_compactions_with(|stored, desired| {
+            // The coordinator cannot promote its submitted jobs while this write is pending.
+            if !attempted.is_empty()
+                && attempted
+                    .iter()
+                    .all(|(id, spec)| stored.get(id).is_some_and(|saved| saved.spec() == *spec))
+            {
+                return Ok(false);
+            }
+            attempted.clear();
+            let slots_in_use = desired
+                .iter_active()
+                .filter(|job| job.reserves_worker_slot())
+                .count();
+            let mut slots = max_concurrent.saturating_sub(slots_in_use);
+            for spec in &specs {
+                if slots == 0 && !spec.is_drain() {
+                    continue;
+                }
+                let id = desired.new_job_id(&rand, clock, stored.max_id())?;
+                if desired
+                    .add_compaction(Compaction::new(id, spec.clone()))
+                    .is_ok()
+                {
+                    attempted.push((id, spec));
+                    if !spec.is_drain() {
+                        slots -= 1;
+                    }
+                }
+            }
+            Ok(!attempted.is_empty())
+        })
+        .await?;
+        for (id, spec) in attempted {
+            log_submitted_compaction(id, spec, clock);
+        }
+        Ok(())
+    }
+
+    async fn write_compactions_with(
+        &mut self,
+        mut prepare: impl FnMut(&Compactions, &mut Compactions) -> Result<bool, SlateDBError>,
+    ) -> Result<(), SlateDBError> {
         loop {
             let mut dirty_compactions = self.compactions.prepare_dirty()?;
-            dirty_compactions.value = desired_value.clone();
+            let mut desired_value = self.state.compactions().value.clone();
+            if !prepare(&dirty_compactions.value, &mut desired_value)? {
+                return Ok(());
+            }
+            desired_value.retain_active_and_last_finished();
+            dirty_compactions.value = desired_value;
             match self.compactions.update(dirty_compactions).await {
                 Ok(()) => {
                     let refreshed = self.compactions.prepare_dirty()?;
@@ -318,8 +382,6 @@ impl CompactorStateWriter {
                     // progress. Local terminal entries also prevent stale remote active states
                     // for the same ids from being resurrected.
                     self.load_compactions().await?;
-                    desired_value = self.state.compactions().value.clone();
-                    desired_value.retain_active_and_last_finished();
                 }
                 Err(err) => return Err(err),
             }
@@ -354,11 +416,12 @@ mod tests {
     use crate::manifest::store::{ManifestStore, StoredManifest};
     use crate::manifest::{ExternalDb, Manifest, ManifestCore, VersionedManifest};
     use crate::subcompaction::Subcompaction;
-    use crate::test_utils::GatedObjectStore;
+    use crate::test_utils::{FlakyObjectStore, GatedObjectStore};
     use bytes::Bytes;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::ObjectStore;
+    use rstest::rstest;
     use slatedb_common::clock::{DefaultSystemClock, SystemClock};
     use slatedb_common::MockSystemClock;
     use slatedb_txn_obj::test_utils::new_dirty_object;
@@ -837,18 +900,26 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::rejected_write(false, 3)]
+    #[case::committed_write_reports_conflict(true, 3)]
+    #[case::last_slot_claimed(false, 1)]
     #[tokio::test]
-    async fn test_write_compactions_safely_retries_on_version_conflict() {
+    async fn test_write_new_compactions_retries_batch(
+        #[case] write_commits: bool,
+        #[case] capacity: usize,
+    ) {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let flaky = Arc::new(FlakyObjectStore::new(Arc::clone(&object_store), 0));
         let manifest_store = Arc::new(ManifestStore::new(
             &Path::from(ROOT),
             Arc::clone(&object_store),
         ));
         let compactions_store = Arc::new(CompactionsStore::new(
             &Path::from(ROOT),
-            Arc::clone(&object_store),
+            flaky.clone() as Arc<dyn ObjectStore>,
         ));
-        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let system_clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(10));
 
         StoredManifest::create_new_db(
             manifest_store.clone(),
@@ -864,7 +935,7 @@ mod tests {
         let mut writer = CompactorStateWriter::new(
             manifest_store,
             compactions_store.clone(),
-            system_clock,
+            system_clock.clone(),
             &options,
             rand,
             None,
@@ -872,38 +943,74 @@ mod tests {
         .await
         .unwrap();
 
-        // Record the version after fencing.
-        let start_id = compactions_store
-            .read_latest_compactions()
-            .await
-            .unwrap()
-            .id;
-
-        // Simulate an external writer racing and creating the next version.
+        // Admin claims a source and one slot before the coordinator saves its proposals.
+        use crate::compactor_state::SourceId;
+        let view = SourceId::SstView(Ulid::from_parts(7, 0));
+        let mut specs: Vec<_> = (0..4).map(|dst| CompactionSpec::new(vec![], dst)).collect();
+        specs[0] = CompactionSpec::new(vec![SourceId::SortedRun(4), SourceId::SortedRun(0)], 0);
+        specs[1] = CompactionSpec::new(vec![SourceId::SortedRun(1), view], 1);
+        let external_id = Ulid::from_parts(1_000, 0);
         let mut external = StoredCompactions::load(compactions_store.clone())
             .await
             .unwrap();
-        external
-            .update(external.prepare_dirty().unwrap())
-            .await
-            .unwrap();
+        let mut dirty = external.prepare_dirty().unwrap();
+        let admin_spec = CompactionSpec::new(vec![SourceId::SortedRun(4)], 4);
+        dirty
+            .value
+            .insert(Compaction::new(external_id, admin_spec.clone()));
+        external.update(dirty).await.unwrap();
 
-        let conflicting_id = compactions_store
-            .read_latest_compactions()
-            .await
-            .unwrap()
-            .id;
-        assert_eq!(conflicting_id, start_id + 1);
+        if write_commits {
+            writer.load_compactions().await.unwrap();
+            writer.state.update_compaction(&external_id, |job| {
+                job.set_status(CompactionStatus::Running)
+            });
+            flaky.committed_put_gate.close();
+            flaky.arm_put_succeeds_but_returns_already_exists_once();
+        }
 
-        // This should retry on conflict and succeed with a new version.
-        writer.write_compactions_safely().await.unwrap();
+        let (write, ()) = tokio::join!(
+            writer.write_new_compactions(specs.clone(), capacity, system_clock.as_ref()),
+            async {
+                if write_commits {
+                    // Free a slot after the batch commits and before the writer sees the conflict.
+                    flaky.committed_put_gate.wait_for_arrivals(1).await;
+                    external.refresh().await.unwrap();
+                    let mut dirty = external.prepare_dirty().unwrap();
+                    dirty
+                        .value
+                        .get_mut(&external_id)
+                        .unwrap()
+                        .set_status(CompactionStatus::Compacted);
+                    external.update(dirty).await.unwrap();
+                    flaky.committed_put_gate.release();
+                }
+            }
+        );
+        write.unwrap();
 
-        let final_id = compactions_store
-            .read_latest_compactions()
-            .await
-            .unwrap()
-            .id;
-        assert_eq!(final_id, start_id + 2);
+        let persisted = compactions_store.read_latest_compactions().await.unwrap();
+        let accepted = capacity - 1;
+        if write_commits || accepted == 0 {
+            assert_eq!(persisted.id, external.id(), "unexpected coordinator write");
+        } else {
+            assert_eq!(persisted.id, external.id() + 1);
+        }
+        assert_eq!(&writer.state.compactions().value, &persisted.compactions);
+        assert_eq!(
+            persisted.compactions.get(&external_id).unwrap().spec(),
+            &admin_spec
+        );
+        assert_eq!(persisted.compactions.iter().count(), 1 + accepted);
+        specs[1] = CompactionSpec::new(vec![view, SourceId::SortedRun(1)], 1);
+        for spec in &specs[1..1 + accepted] {
+            let job = persisted
+                .compactions
+                .iter()
+                .find(|job| job.spec() == spec)
+                .unwrap();
+            assert_eq!(job.id().timestamp_ms(), external_id.timestamp_ms());
+        }
     }
 
     #[tokio::test]

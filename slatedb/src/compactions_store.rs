@@ -285,6 +285,19 @@ impl CompactionsStore {
         Ok(self.inner.try_read_unchecked(MonotonicId::new(id)).await?)
     }
 
+    /// Reads a specific version that GC has not fenced. A stale writer can recreate a fenced file.
+    pub(crate) async fn try_read_unfenced_compactions(
+        &self,
+        id: MonotonicId,
+    ) -> Result<Option<Compactions>, SlateDBError> {
+        let value = self.inner.try_read_unchecked(id).await?;
+        match self.inner.check(id).await {
+            Ok(()) => Ok(value),
+            Err(TransactionalObjectError::ObjectVersionExists) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) async fn read_compactions(&self, id: u64) -> Result<Compactions, SlateDBError> {
         self.try_read_compactions(id)

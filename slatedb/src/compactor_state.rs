@@ -4,7 +4,7 @@ use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -13,6 +13,8 @@ use crate::error::SlateDBError;
 use crate::incremental_progress::IncrementalProgress;
 use crate::manifest::{Manifest, ManifestCore};
 use crate::subcompaction::{Subcompaction, SubcompactionStatus};
+use crate::utils::IdGenerator;
+use slatedb_common::clock::SystemClock;
 use slatedb_common::DbRand;
 use slatedb_txn_obj::DirtyObject;
 
@@ -169,6 +171,24 @@ impl CompactionSpec {
             CompactionSpec::Tiered(s) => &s.sources,
             CompactionSpec::DrainSegment(s) => &s.sources,
         }
+    }
+
+    /// Match the codec's two source lists. Keep the order within each list.
+    pub(crate) fn order_sources_for_storage(&mut self) {
+        let sources = match self {
+            Self::Tiered(s) => &mut s.sources,
+            Self::DrainSegment(s) => &mut s.sources,
+        };
+        sources.sort_by_key(|source| matches!(source, SourceId::SortedRun(_)));
+    }
+
+    pub(crate) fn shares_sources_with<'a>(
+        &self,
+        jobs: impl Iterator<Item = &'a Compaction>,
+    ) -> bool {
+        let sources: HashSet<_> = self.sources().iter().collect();
+        jobs.filter(|job| job.spec().segment() == self.segment())
+            .any(|job| job.spec().sources().iter().any(|s| sources.contains(s)))
     }
 
     /// The destination sorted run id this compaction will produce, or `None`
@@ -470,6 +490,23 @@ pub struct Compaction {
     ctx: Option<CompactionContext>,
 }
 
+/// Logs a confirmed submission and warns when its timestamp can delay garbage collection.
+pub(crate) fn log_submitted_compaction(id: Ulid, spec: &CompactionSpec, clock: &dyn SystemClock) {
+    const CLOCK_SKEW_WARNING_MS: i64 = 5 * 60 * 1000;
+    info!("stored compaction [job_id={id}, spec={spec}]");
+    let job_ms = id.timestamp_ms() as i64;
+    let local_ms = clock.now().timestamp_millis();
+    let ahead_ms = job_ms.saturating_sub(local_ms);
+    if ahead_ms > CLOCK_SKEW_WARNING_MS {
+        warn!(
+            "Compaction job timestamp is far ahead of the local clock. Check Admin and compactor \
+             clocks. Future timestamps delay output SST garbage collection. \
+             [job_id={id}, job_timestamp_ms={job_ms}, local_timestamp_ms={local_ms}, \
+             ahead_ms={ahead_ms}]"
+        );
+    }
+}
+
 impl Compaction {
     pub(crate) fn new(id: Ulid, spec: CompactionSpec) -> Self {
         Self {
@@ -636,6 +673,10 @@ impl Compaction {
     /// Returns the current status of this compaction.
     pub fn status(&self) -> CompactionStatus {
         self.status
+    }
+
+    pub(crate) fn reserves_worker_slot(&self) -> bool {
+        !self.spec().is_drain() && self.status.counts_against_max_concurrent()
     }
 
     /// Returns whether a worker can claim this compaction but has not yet.
@@ -826,6 +867,30 @@ impl Compactions {
             .insert(compaction.id, compaction);
     }
 
+    /// Registers a newly proposed compaction in the pending update.
+    ///
+    /// Checks the proposal for conflicts with active jobs. Before promotion, the coordinator
+    /// checks every submitted job against the manifest in
+    /// [`crate::compactor::CompactorEventHandler::validate_compaction`].
+    ///
+    /// ## Returns
+    /// - `Ok(())` if accepted, or [`SlateDBError::InvalidCompaction`] if the compaction
+    ///   conflicts with another active compaction.
+    pub(crate) fn add_compaction(&mut self, compaction: Compaction) -> Result<(), SlateDBError> {
+        let spec = compaction.spec();
+        // Tiered destinations are global. Each segment can have one active drain.
+        let destination_in_use = self.iter_active().any(|job| match spec.destination() {
+            Some(dst) => job.spec().destination() == Some(dst),
+            None => job.spec().is_drain() && job.spec().segment() == spec.segment(),
+        });
+        if destination_in_use || (!spec.is_drain() && spec.shares_sources_with(self.iter_active()))
+        {
+            return Err(SlateDBError::InvalidCompaction);
+        }
+        self.insert(compaction);
+        Ok(())
+    }
+
     /// Returns the tracked compaction for the specified id, if any.
     pub(crate) fn get(&self, compaction_id: &Ulid) -> Option<&Compaction> {
         self.core.recent_compactions.get(compaction_id)
@@ -868,20 +933,51 @@ impl Compactions {
             .filter(move |c| statuses.contains(&c.status()))
     }
 
+    pub(crate) fn max_id(&self) -> Option<Ulid> {
+        self.core
+            .recent_compactions
+            .last_key_value()
+            .map(|(id, _)| *id)
+    }
+
+    /// Allocates a job ID above `stored_max` and every ID in this update. Pruning always keeps
+    /// the greatest ID, so a new job cannot reuse the ID of a pruned job.
+    ///
+    /// Returns [`SlateDBError::InvalidClockTick`] if no greater ID is available.
+    pub(crate) fn new_job_id(
+        &self,
+        rand: &DbRand,
+        clock: &dyn SystemClock,
+        stored_max: Option<Ulid>,
+    ) -> Result<Ulid, SlateDBError> {
+        let id = rand.rng().gen_ulid(clock);
+        let Some(max) = self.max_id().max(stored_max).filter(|max| id <= *max) else {
+            return Ok(id);
+        };
+        // A retry identifies its own write by job ID. Include the clock reading in the step so
+        // that callers with the same seed get the same ID only if their clocks also match.
+        let step = (id.0 >> 64) as u64 ^ id.0 as u64;
+        max.0
+            .checked_add(1 + u128::from(step))
+            .map(Ulid)
+            .ok_or(SlateDBError::InvalidClockTick {
+                last_tick: max.timestamp_ms() as i64,
+                next_tick: id.timestamp_ms() as i64,
+            })
+    }
+
+    pub(crate) fn last_finished_id(&self) -> Option<Ulid> {
+        self.core
+            .recent_compactions
+            .values()
+            .rev()
+            .find(|c| c.status().finished())
+            .map(Compaction::id)
+    }
+
     /// Keeps the most recently finished compaction and any active compactions, and removes others.
     pub(crate) fn retain_active_and_last_finished(&mut self) {
-        let latest_finished = self
-            .core
-            .recent_compactions
-            .iter()
-            .filter_map(|(_, c)| {
-                if c.status().finished() {
-                    Some(c.id())
-                } else {
-                    None
-                }
-            })
-            .max();
+        let latest_finished = self.last_finished_id();
 
         self.core
             .recent_compactions
@@ -936,7 +1032,7 @@ impl CompactorState {
     }
 
     /// Test-only injection of a Submitted compaction into the in-memory
-    /// state. Production callers route through [`Self::add_compaction`]
+    /// state. Production callers route through [`Compactions::add_compaction`]
     /// (validation + dedup); this helper bypasses both for tests that want
     /// to set up specific scheduling scenarios.
     #[cfg(test)]
@@ -1107,49 +1203,9 @@ impl CompactorState {
         Ok(changed)
     }
 
-    /// Registers a newly proposed compaction in the compactor's local state.
-    ///
-    /// Only enforces invariants about *conflicts across in-flight compactions* — checks
-    /// that depend on the set of other active compactions, not on the spec in isolation.
-    /// Spec-against-current-state validity (sources exist in the target tree, drain doesn't
-    /// target the root segment, SR id overwrites, etc.) is enforced later by
-    /// [`CompactorEventHandler::validate_compaction`], which runs on every Submitted spec
-    /// regardless of origin (internal scheduler, admin submission, reloaded `.compactions`).
-    ///
-    /// ## Returns
-    /// - `Ok(())` if accepted, or [`SlateDBError::InvalidCompaction`] if the compaction
-    ///   conflicts with another active compaction.
+    #[cfg(test)]
     pub(crate) fn add_compaction(&mut self, compaction: Compaction) -> Result<(), SlateDBError> {
-        let spec = compaction.spec();
-        // At most one active drain per segment. Drain specs have no destination, so the
-        // destination-collision check below cannot catch duplicates; an explicit
-        // per-segment guard does.
-        if spec.is_drain()
-            && self
-                .compactions
-                .value
-                .iter_active()
-                .any(|c| c.spec().is_drain() && c.spec().segment() == spec.segment())
-        {
-            return Err(SlateDBError::InvalidCompaction);
-        }
-        // SR ids are globally unique across all segment trees (RFC-0024), so destination
-        // collisions are checked across every active compaction regardless of target
-        // segment. Drain specs produce no output SR, so this only applies to tiered specs.
-        // The new entry is not in the map yet, so every active status counts as a claim.
-        if let Some(dst) = spec.destination() {
-            if self.has_destination_claim(dst, |_| true) {
-                return Err(SlateDBError::InvalidCompaction);
-            }
-        }
-        info!("accepted submitted compaction [compaction={}]", compaction);
-
-        self.compactions
-            .value
-            .core
-            .recent_compactions
-            .insert(compaction.id(), compaction);
-        Ok(())
+        self.compactions.value.add_compaction(compaction)
     }
 
     /// Mutates a compaction in place if it exists.
@@ -1610,6 +1666,26 @@ mod tests {
         assert!(compactions.contains(&active));
         assert!(compactions.contains(&latest_finished));
         assert!(!compactions.contains(&oldest_finished));
+    }
+
+    #[test]
+    fn test_new_job_id_is_above_stored_and_pending_ids() {
+        let rand = DbRand::new(42);
+        let clock = slatedb_common::MockSystemClock::with_time(1);
+        // The next ID must carry into the timestamp.
+        let mut max = Ulid::from_parts(10, u128::MAX);
+        let mut pending = Compactions::new(0);
+        for _ in 0..3 {
+            let id = pending.new_job_id(&rand, &clock, Some(max)).unwrap();
+            assert!(id > max && id.timestamp_ms() == 11);
+            pending.insert(compaction_with_status(id, CompactionStatus::Submitted));
+            max = id;
+        }
+        assert!(pending.new_job_id(&rand, &clock, None).unwrap() > max);
+        assert!(matches!(
+            pending.new_job_id(&rand, &clock, Some(Ulid(u128::MAX))),
+            Err(SlateDBError::InvalidClockTick { .. })
+        ));
     }
 
     #[test]
