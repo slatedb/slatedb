@@ -170,7 +170,19 @@ jobs:
 
       - name: Package shared library
         shell: bash
-        run: tar -czf "$ARCHIVE" LICENSE -C target/${{ matrix.target }}/release ${{ matrix.library }}
+        run: |
+          release_dir="target/${{ matrix.target }}/release"
+          files=("${{ matrix.library }}")
+          if [ "$RUNNER_OS" = Windows ]; then
+            # Ship the DLL's import library too: MSVC linkers and `ld.lld`
+            # need one to link against a DLL. Cargo writes it as
+            # `slatedb_uniffi.dll.lib` (`slatedb_uniffi.lib` is the static
+            # library). MinGW linkers resolve `-lslatedb_uniffi` to
+            # `libslatedb_uniffi.dll.a`, so ship a copy under that name.
+            cp "$release_dir/slatedb_uniffi.dll.lib" "$release_dir/libslatedb_uniffi.dll.a"
+            files+=(slatedb_uniffi.dll.lib libslatedb_uniffi.dll.a)
+          fi
+          tar -czf "$ARCHIVE" LICENSE -C "$release_dir" "${files[@]}"
 
       - uses: actions/setup-go@v5
         if: matrix.go_test

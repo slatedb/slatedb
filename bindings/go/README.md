@@ -51,7 +51,8 @@ On macOS, select the Darwin target and verify with `shasum -a 256 -c -`. Build w
 at runtime, or set `DYLD_LIBRARY_PATH` to the extracted library directory. On Windows, compare
 `Get-FileHash -Algorithm SHA256 <archive>` with the archive's entry in `SHA256SUMS`. Build with
 `CGO_LDFLAGS=-L<library-directory>`, and add the extracted DLL directory to `PATH` or put the DLL
-beside your executable.
+beside your executable. The Windows archives also contain the DLL's import library, as
+`slatedb_uniffi.dll.lib` for MSVC linkers and as `libslatedb_uniffi.dll.a` for MinGW linkers.
 
 To build the native library from source, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
