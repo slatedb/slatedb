@@ -15,6 +15,8 @@ jeromegn
 jrandolf
 kkould
 kumarujjawal
+luca-filipponi
 sgbalogh
 siddontang
+tsenart thanks!
 yiming-fang

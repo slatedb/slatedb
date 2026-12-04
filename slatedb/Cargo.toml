@@ -176,6 +176,10 @@ name = "sst_block_fetch_bench"
 harness = false
 required-features = ["foyer"]
 
+[[bench]]
+name = "retention_throughput"
+harness = false
+
 [lints]
 workspace = true
 

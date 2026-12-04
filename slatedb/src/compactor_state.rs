@@ -1056,6 +1056,19 @@ impl CompactorState {
         self.compactions.value.iter_with_status(statuses)
     }
 
+    /// Returns true if an active compaction whose status satisfies `claims` already
+    /// targets destination SR `dst`.
+    pub(crate) fn has_destination_claim(
+        &self,
+        dst: u32,
+        claims: impl Fn(CompactionStatus) -> bool,
+    ) -> bool {
+        self.compactions
+            .value
+            .iter_active()
+            .any(|c| claims(c.status()) && c.spec().destination() == Some(dst))
+    }
+
     /// Returns the dirty compactions tracked by this state.
     pub(crate) fn compactions(&self) -> &DirtyObject<Compactions> {
         &self.compactions
