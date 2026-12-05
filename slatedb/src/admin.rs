@@ -1755,6 +1755,17 @@ mod tests {
         let seg_a = bytes::Bytes::from_static(b"seg-a/");
         let seg_b = bytes::Bytes::from_static(b"seg-b/");
 
+        // An active tiered compaction on seg-a/ still allows a drain on seg-a/.
+        let tiered = admin
+            .submit_compaction(CompactionSpec::for_segment(
+                seg_a.clone(),
+                vec![SourceId::SortedRun(10)],
+                10,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(tiered.status(), CompactionStatus::Submitted);
+
         let first = admin
             .submit_compaction(CompactionSpec::drain_segment(
                 seg_a.clone(),
@@ -1774,7 +1785,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Invalid);
 
         let latest = compactions_store.read_latest_compactions().await.unwrap();
-        assert_eq!(latest.compactions.iter().count(), 1);
+        assert_eq!(latest.compactions.iter().count(), 2);
 
         // Drains for different segments can still proceed together.
         let other = admin
@@ -1786,7 +1797,7 @@ mod tests {
             .unwrap();
         assert_eq!(other.status(), CompactionStatus::Submitted);
 
-        // A new drain for seg-a/ succeeds after the active drain finishes.
+        // A new drain for seg-a/ succeeds after the active drain completes.
         let mut stored = StoredCompactions::load(compactions_store.clone())
             .await
             .unwrap();
@@ -1800,12 +1811,33 @@ mod tests {
 
         let next = admin
             .submit_compaction(CompactionSpec::drain_segment(
-                seg_a,
+                seg_a.clone(),
                 vec![SourceId::SortedRun(3)],
             ))
             .await
             .unwrap();
         assert_eq!(next.status(), CompactionStatus::Submitted);
+
+        // A new drain for seg-a/ also succeeds after a prior drain fails.
+        let mut stored = StoredCompactions::load(compactions_store.clone())
+            .await
+            .unwrap();
+        let mut dirty = stored.prepare_dirty().unwrap();
+        dirty
+            .value
+            .get_mut(&next.id())
+            .unwrap()
+            .set_status(CompactionStatus::Failed);
+        stored.update(dirty).await.unwrap();
+
+        let after_failure = admin
+            .submit_compaction(CompactionSpec::drain_segment(
+                seg_a,
+                vec![SourceId::SortedRun(4)],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(after_failure.status(), CompactionStatus::Submitted);
     }
 
     #[tokio::test]
@@ -1852,6 +1884,49 @@ mod tests {
         assert_eq!(latest.id, 2);
         assert_eq!(latest.compactions.iter().count(), 1);
         assert!(latest.compactions.get(&winner.id()).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_admin_submit_compaction_concurrent_drains_different_segments_both_succeed() {
+        let raw_os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_admin_submit_compaction_concurrent_drains_diff_segments");
+        let compactions_store = Arc::new(CompactionsStore::new(&path, raw_os.clone()));
+        StoredCompactions::create(compactions_store.clone(), 0)
+            .await
+            .unwrap();
+
+        let gated = Arc::new(GatedObjectStore::new(raw_os.clone()));
+        gated.put_opts_gate.close();
+
+        let admin_a = AdminBuilder::new(path.clone(), gated.clone()).build();
+        let admin_b = AdminBuilder::new(path.clone(), gated.clone()).build();
+        let seg_a = bytes::Bytes::from_static(b"seg-a/");
+        let seg_b = bytes::Bytes::from_static(b"seg-b/");
+
+        let spec_a = CompactionSpec::drain_segment(seg_a, vec![SourceId::SortedRun(1)]);
+        let spec_b = CompactionSpec::drain_segment(seg_b, vec![SourceId::SortedRun(2)]);
+
+        let task_a = tokio::spawn(async move { admin_a.submit_compaction(spec_a).await });
+        let task_b = tokio::spawn(async move { admin_b.submit_compaction(spec_b).await });
+
+        // Hold both submitters at the CAS write so both read the same initial state.
+        gated.put_opts_gate.wait_for_arrivals(2).await;
+        gated.put_opts_gate.release();
+
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        let drain_a = res_a.unwrap().unwrap();
+        let drain_b = res_b.unwrap().unwrap();
+
+        assert_eq!(drain_a.status(), CompactionStatus::Submitted);
+        assert_eq!(drain_b.status(), CompactionStatus::Submitted);
+        // The CAS loser refreshes, sees another segment's drain, and succeeds on retry.
+        assert_eq!(gated.put_opts_gate.arrivals(), 3);
+
+        let latest = compactions_store.read_latest_compactions().await.unwrap();
+        assert_eq!(latest.id, 3);
+        assert_eq!(latest.compactions.iter().count(), 2);
+        assert!(latest.compactions.get(&drain_a.id()).is_some());
+        assert!(latest.compactions.get(&drain_b.id()).is_some());
     }
 
     #[cfg(feature = "compaction_filters")]

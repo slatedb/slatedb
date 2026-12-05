@@ -207,8 +207,12 @@ impl CompactionSpec {
 
     /// Returns true if all L0 SST views appear before all sorted runs.
     pub(crate) fn has_valid_source_order(&self) -> bool {
-        self.sources()
-            .is_sorted_by_key(|s| matches!(s, SourceId::SortedRun(_)))
+        // Use an exhaustive match, not `matches!`, so a new `SourceId` variant requires an
+        // explicit order instead of defaulting to L0.
+        self.sources().is_sorted_by_key(|s| match s {
+            SourceId::SstView(_) => false,
+            SourceId::SortedRun(_) => true,
+        })
     }
 }
 
