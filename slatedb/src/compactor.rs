@@ -532,6 +532,9 @@ impl Compactor {
     ///   compaction already uses the generated id.
     /// - `SlateDBError::InvalidCompaction` if an L0 source follows a sorted run or the segment
     ///   already has an active drain compaction.
+    /// - `SlateDBError::InvalidClockTick` if the generated id's timestamp is older than the
+    ///   newest stored compaction's. This happens with clock skew, or when a concurrent submit
+    ///   with a newer id wins the write. The id is never regenerated; callers may retry.
     /// - `SlateDBError` if the compaction could not be persisted.
     pub(crate) async fn submit(
         spec: CompactionSpec,
@@ -551,6 +554,7 @@ impl Compactor {
             };
 
         let mut write_attempted = false;
+        // Retries keep `compaction_id`, so a lost write is never submitted twice under two ids.
         loop {
             // Succeed if our retried write persisted; reject an ID collision.
             if let Some(existing) = stored_compactions.compactions().get(&compaction_id) {

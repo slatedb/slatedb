@@ -1042,7 +1042,7 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt};
-    use slatedb_common::clock::DefaultSystemClock;
+    use slatedb_common::clock::{DefaultSystemClock, MockSystemClock, SystemClock};
     use slatedb_common::metrics::{lookup_metric_with_labels, DefaultMetricsRecorder, MetricValue};
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
@@ -1898,8 +1898,15 @@ mod tests {
         let gated = Arc::new(GatedObjectStore::new(raw_os.clone()));
         gated.put_opts_gate.close();
 
-        let admin_a = AdminBuilder::new(path.clone(), gated.clone()).build();
-        let admin_b = AdminBuilder::new(path.clone(), gated.clone()).build();
+        // Share a fixed clock so both job ids carry the same timestamp. A CAS loser keeps its
+        // id on retry, so an id older than the winner's would fail the job id cutoff.
+        let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+        let admin_a = AdminBuilder::new(path.clone(), gated.clone())
+            .with_system_clock(clock.clone())
+            .build();
+        let admin_b = AdminBuilder::new(path.clone(), gated.clone())
+            .with_system_clock(clock)
+            .build();
         let seg_a = bytes::Bytes::from_static(b"seg-a/");
         let seg_b = bytes::Bytes::from_static(b"seg-b/");
 
@@ -1927,6 +1934,64 @@ mod tests {
         assert_eq!(latest.compactions.iter().count(), 2);
         assert!(latest.compactions.get(&drain_a.id()).is_some());
         assert!(latest.compactions.get(&drain_b.id()).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_admin_submit_compaction_cas_loser_with_older_id_fails() {
+        let raw_os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_admin_submit_compaction_cas_loser_with_older_id");
+        let compactions_store = Arc::new(CompactionsStore::new(&path, raw_os.clone()));
+        StoredCompactions::create(compactions_store.clone(), 0)
+            .await
+            .unwrap();
+
+        // Gate each submitter separately so the test picks the CAS winner.
+        let gated_old = Arc::new(GatedObjectStore::new(raw_os.clone()));
+        let gated_new = Arc::new(GatedObjectStore::new(raw_os.clone()));
+        gated_old.put_opts_gate.close();
+        gated_new.put_opts_gate.close();
+
+        let admin_old = AdminBuilder::new(path.clone(), gated_old.clone())
+            .with_system_clock(Arc::new(MockSystemClock::with_time(1_000)))
+            .build();
+        let admin_new = AdminBuilder::new(path.clone(), gated_new.clone())
+            .with_system_clock(Arc::new(MockSystemClock::with_time(2_000)))
+            .build();
+
+        let spec_old = CompactionSpec::drain_segment(
+            bytes::Bytes::from_static(b"seg-a/"),
+            vec![SourceId::SortedRun(1)],
+        );
+        let spec_new = CompactionSpec::drain_segment(
+            bytes::Bytes::from_static(b"seg-b/"),
+            vec![SourceId::SortedRun(2)],
+        );
+
+        let task_old = tokio::spawn(async move { admin_old.submit_compaction(spec_old).await });
+        let task_new = tokio::spawn(async move { admin_new.submit_compaction(spec_new).await });
+
+        // Hold both submitters at the CAS write so both read the same initial state.
+        gated_old.put_opts_gate.wait_for_arrivals(1).await;
+        gated_new.put_opts_gate.wait_for_arrivals(1).await;
+
+        // The newer id wins the CAS and raises the job id watermark.
+        gated_new.put_opts_gate.release();
+        let winner = task_new.await.unwrap().unwrap();
+        assert_eq!(winner.status(), CompactionStatus::Submitted);
+
+        // The loser keeps its older id, so its retry fails instead of minting a new id.
+        gated_old.put_opts_gate.release();
+        let loser_err = task_old.await.unwrap().unwrap_err();
+        assert_eq!(loser_err.kind(), ErrorKind::Invalid);
+        assert!(
+            loser_err.to_string().contains("clock"),
+            "unexpected error: {loser_err}"
+        );
+
+        let latest = compactions_store.read_latest_compactions().await.unwrap();
+        assert_eq!(latest.id, 2);
+        assert_eq!(latest.compactions.iter().count(), 1);
+        assert!(latest.compactions.get(&winner.id()).is_some());
     }
 
     #[cfg(feature = "compaction_filters")]
