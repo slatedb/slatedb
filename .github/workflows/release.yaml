@@ -72,11 +72,16 @@ jobs:
           message: "Bump version to ${{ github.event.inputs.version }}"
           push: true
 
+      - name: Record release commit
+        id: release_commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       # Publish a git release that creates a new "vX.Y.Z" release tag and includes generated notes
       - name: Create Release
         uses: ncipollo/release-action@v1
         with:
           tag: v${{ github.event.inputs.version }}
+          commit: ${{ steps.release_commit.outputs.sha }}
           name: v${{ github.event.inputs.version }}
           generateReleaseNotes: true
           generateReleaseNotesPreviousTag: ${{ steps.previous_release.outputs.tag }}
