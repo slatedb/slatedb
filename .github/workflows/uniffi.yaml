@@ -1,0 +1,112 @@
+name: Publish Release (UniFFI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version of the existing release (e.g., 1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency: uniffi-release-${{ inputs.version }}
+
+jobs:
+  build-uniffi:
+    name: Build UniFFI (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            files: libslatedb_uniffi.so
+            go_test: true
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+            files: libslatedb_uniffi.so
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            files: libslatedb_uniffi.dylib
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            files: libslatedb_uniffi.dylib
+            go_test: true
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            files: slatedb_uniffi.dll slatedb_uniffi.dll.lib
+            go_test: true
+          - target: aarch64-pc-windows-msvc
+            runner: windows-latest
+            files: slatedb_uniffi.dll slatedb_uniffi.dll.lib
+    env:
+      ARCHIVE: slatedb-uniffi-v${{ inputs.version }}-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/v${{ inputs.version }}
+
+      - name: Build shared library
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo build --locked --release -p slatedb-uniffi --target ${{ matrix.target }}
+
+      - name: Package shared library
+        shell: bash
+        run: |
+          tar -czf "$ARCHIVE" LICENSE -C "target/${{ matrix.target }}/release" ${{ matrix.files }}
+
+      - uses: actions/setup-go@v5
+        if: matrix.go_test
+        with:
+          go-version-file: bindings/go/go.mod
+          cache: false
+
+      - name: Test Go bindings with the packaged library
+        if: matrix.go_test
+        shell: bash
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          # Remove the build tree so the test must load the library from the archive.
+          rm -rf target
+          mkdir lib
+          tar -xzf "$ARCHIVE" -C lib
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export PATH="$PWD/lib:$PATH"
+            lib_dir=$(cygpath -m "$PWD/lib")
+            export CGO_LDFLAGS="-L$lib_dir"
+          else
+            export CGO_LDFLAGS="-L$PWD/lib -Wl,-rpath,$PWD/lib"
+          fi
+          go -C bindings/go test ./uniffi -run '^TestDbCrudAndMetadata$' -count=1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uniffi-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Upload UniFFI release assets
+    needs: build-uniffi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: uniffi-*
+          merge-multiple: true
+
+      - name: Upload archives and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ inputs.version }}
+        run: |
+          sha256sum slatedb-uniffi-*.tar.gz > SHA256SUMS
+          gh release upload "$TAG" slatedb-uniffi-*.tar.gz SHA256SUMS --clobber

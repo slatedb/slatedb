@@ -24,13 +24,9 @@ The release action will do the following:
 1. Verify that the version adheres to the semantic versioning format.
 2. Check out the selected release branch.
 3. Update the version in Cargo.toml to the specified version.
-4. Commit the changes and push to that branch. If the branch already has that version, skip the
-   commit and reuse `HEAD` so you can rerun a failed workflow.
-5. Build the UniFFI shared libraries from the version bump commit for Linux (glibc), macOS,
-   and Windows on x86-64 and ARM64.
-6. Publish the GitHub release with the target archives, `SHA256SUMS`, and the generated
-   release notes.
-7. Publish a release to crates.io.
+4. Commit the version bump and push it to that branch.
+5. Create the `vX.Y.Z` GitHub release with generated release notes.
+6. Publish the crates to crates.io and tag the Go module as `bindings/go/vX.Y.Z`.
 
 ### Patch releases
 
@@ -41,6 +37,15 @@ To create a patch release for an existing version:
 3. Run the release workflow against the release branch and specify the desired release version (e.g. v0.6.1)
 
 ### Bindings
+
+#### UniFFI shared libraries
+
+After the `vX.Y.Z` GitHub release exists, enter `X.Y.Z` as the version and click `Run workflow` in
+the [UniFFI release workflow](https://github.com/slatedb/slatedb/actions/workflows/uniffi.yaml).
+
+The workflow builds the tagged source for Linux (glibc), macOS, and Windows on x86-64 and ARM64.
+After the builds and Go smoke tests pass, it uploads the six archives and `SHA256SUMS` to the
+existing release. If a build or upload fails, rerun the UniFFI workflow for that version.
 
 #### Python Bindings
 
