@@ -36,11 +36,11 @@ jobs:
             go_test: true
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
-            files: slatedb_uniffi.dll slatedb_uniffi.dll.lib
+            files: slatedb_uniffi.dll slatedb_uniffi.dll.lib libslatedb_uniffi.dll.a
             go_test: true
           - target: aarch64-pc-windows-msvc
             runner: windows-latest
-            files: slatedb_uniffi.dll slatedb_uniffi.dll.lib
+            files: slatedb_uniffi.dll slatedb_uniffi.dll.lib libslatedb_uniffi.dll.a
     env:
       ARCHIVE: slatedb-uniffi-v${{ inputs.version }}-${{ matrix.target }}.tar.gz
     steps:
@@ -56,6 +56,13 @@ jobs:
       - name: Package shared library
         shell: bash
         run: |
+          if [[ "${{ matrix.target }}" == *-windows-msvc ]]; then
+            # Go's MinGW linkers resolve -lslatedb_uniffi through lib<name>.dll.a, not
+            # <name>.dll.lib, and lld (used on windows/arm64) cannot link a DLL directly.
+            # MinGW linkers read MSVC import libraries, so ship a copy under that name.
+            cp "target/${{ matrix.target }}/release/slatedb_uniffi.dll.lib" \
+              "target/${{ matrix.target }}/release/libslatedb_uniffi.dll.a"
+          fi
           tar -czf "$ARCHIVE" LICENSE -C "target/${{ matrix.target }}/release" ${{ matrix.files }}
 
       - uses: actions/setup-go@v5
