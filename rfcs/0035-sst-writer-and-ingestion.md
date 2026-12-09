@@ -117,15 +117,12 @@ flowchart LR
     M --> C[Compactor and GC: separate processes]
 ```
 
-Shared SST reading and writing live in `slatedb-sst`; client coordination
-remains in `slatedb`.
-
 ### SST Interfaces
 
 ```rust
-pub enum SstSequence {
-    FromRows,
-    Fixed(u64),
+pub struct SstWriterOptions {
+    pub seqnum: u64,
+    // Other SST format options omitted.
 }
 
 pub struct SstArtifact {
@@ -166,25 +163,22 @@ impl SstReader {
 }
 ```
 
-Each writer produces one file. Options select the format version, compression,
-filters, block transformation, and sequence:
+Each writer produces one file. Standalone writers take options for the format
+version, compression, filters, and block transformation. By default, `seqnum`
+is zero and a standalone writer keeps each row's sequence. A nonzero `seqnum`
+sets the sequence for every row in the file.
 
-| Sequence | Row contract | Use |
-| --- | --- | --- |
-| `FromRows` | Each row keeps its sequence. A key can have many versions. | Standalone creation and inspection |
-| `Fixed(s)` | The writer stores `s` in every row and ignores the sequence in each `RowEntry`. One value, merge operand, or tombstone per key. | `Lsm::new_sst_writer` |
-
-In both cases, rows keep their `create_ts` and `expire_ts`. Keys ascend in byte
+Rows keep their `create_ts` and `expire_ts`. Keys ascend in byte
 order, with versions in descending sequence order. The writer rejects unordered
 entries, duplicate key-sequence pairs, empty files, and records outside the
-format limits before passing them to the builder. With `Fixed(s)`, a repeated
-key is a duplicate key-sequence pair.
+format limits before passing them to the builder. If all rows use one sequence,
+each key can appear only once.
 
 When `close()` succeeds, the file is uploaded and the caller gets an
 `SstArtifact` with the fields shown above. Its handle includes the file ID, key
 bounds, and format metadata. `sequences` holds the lowest and highest sequence
-in the file. For a `Fixed(s)` file, both are `s`. If upload fails, the writer
-attempts to abort it and returns no artifact.
+in the file. If upload fails, the writer attempts to abort it and returns no
+artifact.
 
 The artifact can stay in memory. An application can save its metadata if a
 standalone tool needs it, but the API doesn't require a JSON file or a
@@ -225,17 +219,12 @@ those keys fail.
 ### Lsm API
 
 ```rust
-pub enum IngestSequence {
-    Allocate,
-    Explicit(u64),
-}
-
 impl Lsm {
     pub fn builder(path: Path, store: Arc<dyn ObjectStore>) -> LsmBuilder;
 
     pub async fn new_sst_writer(
         &self,
-        sequence: IngestSequence,
+        options: SstWriterOptions,
     ) -> Result<SstWriter, Error>;
 
     pub async fn ingest(&self, artifacts: Vec<SstArtifact>) -> Result<(), Error>;
@@ -247,22 +236,22 @@ impl Lsm {
 Configure the object store, block transformer, file format, segment extractor,
 WAL, and system clock on the `Lsm` builder. The builder takes no block cache,
 merge operator, or compaction settings, because `Lsm` does not read or compact.
-Files use the client's store, transformer, and format configuration, with no
-per-import override.
+Files use the builder's store, transformer, and format settings. If an explicit
+file option conflicts with those settings, `Lsm::new_sst_writer` returns an error.
 
 The WAL configuration selects the WAL store or custom `WriterInit` used for
 fencing and recovery checks when switching from `Db`. Imports don't append WAL
 records.
 
 `Lsm::new_sst_writer` returns an `SstWriter` with the final path, file ID, and
-sequence `s`, in `Fixed(s)` mode. The application adds sorted records, closes
+one sequence for every row in the file. The application adds sorted records, closes
 the writer, and passes the artifact to `ingest`, alone or in a batch with other
 artifacts. It requests writers in publication order. Files can build and upload
 in parallel.
 
-With `Allocate`, `Lsm` assigns the next sequence number. `Explicit` works like
-`WriteOptions::seqnum`. The caller supplies a sequence above every sequence that
-`Lsm` gave out or published. It also keeps those values ordered across imports
+`Lsm` follows `WriteOptions::seqnum`. If `seqnum` is zero, `Lsm` assigns the
+next sequence. A nonzero value must exceed the highest reserved or published
+sequence. The caller keeps explicit values ordered across imports
 and later `Db` writes. `Lsm` reserves the sequence when it creates the writer,
 so sequences rise in allocation order, and publication order decides which
 record wins when files overlap. If the application drops a writer, its sequence
@@ -553,11 +542,6 @@ aren't retry tokens.
 
 ### Compatibility
 
-Keep existing `SstReader`, `SstFile`, `SstIndex`, `RowEntry`, `ValueDeletable`,
-`SstStats`, and `BlockStats` paths through re-exports with unchanged type identity.
-Share the SST handle, ID, info, type, and filter-format types without circular
-dependencies. Move `CompressionCodec` with the file code while preserving
-`slatedb::config::CompressionCodec` and forwarding existing compression features.
 Expose the handle's format version through an accessor.
 
 The manifest, `.compactions`, SST, and WAL formats do not change. Ingested files
@@ -577,15 +561,17 @@ unchanged. New writer and `Lsm` bindings are follow-up work.
 
 ## Testing
 
-- SST contracts: Round-trip `FromRows` and `Fixed(s)` files and standalone
-  paths, including versions, timestamps, merges, tombstones, compression,
+- SST contracts: Round-trip standalone files with per-row and file-wide
+  sequences. Cover standalone paths, versions, timestamps, merges, tombstones, compression,
   transformers, stats, and sequence ranges. Check that invalid ordering,
-  repeated keys in `Fixed(s)` files, and format violations are rejected before
+  repeated keys in files with one sequence, and format violations are rejected before
   reaching the builder. Merge effects must survive ordered ingested files and
   later `Db` writes. Reject a `create_ts` above the `Lsm` clock. Read and
   compact merge operands with and without the merge operator.
 - Direct construction: Check that `Lsm` assigns the final path, ID, and sequence
-  before writing and uploads each file once. Finish uploads out of order and
+  before writing and uploads each file once. Cover both zero and explicit
+  `seqnum` values. Request a conflicting compression codec and verify that
+  writer creation fails before upload. Finish uploads out of order and
   verify that publication stays in allocation order. Abandon an earlier file
   before ingestion and verify that later files can progress without publishing
   the abandoned ID. Check that artifacts match the issued physical IDs and
@@ -647,7 +633,7 @@ unchanged. New writer and `Lsm` bindings are follow-up work.
 ## Rollout
 
 1. Measure manifest growth and establish a bulk-load baseline, including sorting and compaction.
-2. Extract shared SST code with compatible exports, then expose the standalone writer and reader paths.
+2. Expose the standalone SST writer and let the reader open files by path.
 3. Change `DbReader` to list the WAL before it loads the manifest. This ships before the first import.
 4. Add `Lsm` file allocation, direct SST construction, and ingestion, including exclusive fencing and handling of uncertain outcomes.
 5. Validate the `Db` handoff, the `DbReader` WAL order, and segment routing.
