@@ -14,7 +14,7 @@ Anyone may propose a new SlateDB release by opening a Github issue.
 
 ## Publication
 
-SlateDB releases are published using a Github release action defined in `.github/workflows/release.yml`. To create a new release:
+Use the `.github/workflows/release.yaml` workflow to publish a SlateDB release.
 
 1. Go to the [release action page](https://github.com/slatedb/slatedb/actions/workflows/release.yaml)
 2. Input a version value in the format `X.Y.Z` and click `Run workflow`.
@@ -22,11 +22,11 @@ SlateDB releases are published using a Github release action defined in `.github
 The release action will do the following:
 
 1. Verify that the version adheres to the semantic versioning format.
-2. Check out the latest code from the `main` branch.
+2. Check out the selected release branch.
 3. Update the version in Cargo.toml to the specified version.
-4. Commit the changes and push to the `main` branch.
-5. Create a Github release with the specified version and auto-generated release notes.
-6. Publish a release to crates.io.
+4. Commit the version bump and push it to that branch.
+5. Create the `vX.Y.Z` GitHub release with generated release notes.
+6. Publish the crates to crates.io and tag the Go module as `bindings/go/vX.Y.Z`.
 
 ### Patch releases
 
@@ -37,6 +37,15 @@ To create a patch release for an existing version:
 3. Run the release workflow against the release branch and specify the desired release version (e.g. v0.6.1)
 
 ### Bindings
+
+#### UniFFI shared libraries
+
+After the `vX.Y.Z` GitHub release exists, enter `X.Y.Z` as the version and click `Run workflow` in
+the [UniFFI release workflow](https://github.com/slatedb/slatedb/actions/workflows/uniffi.yaml).
+
+The workflow builds the tagged source for Linux (glibc), macOS, and Windows on x86-64 and ARM64.
+After the builds and Go smoke tests pass, it uploads the six archives and `SHA256SUMS` to the
+existing release. If a build or upload fails, rerun the UniFFI workflow for that version.
 
 #### Python Bindings
 
