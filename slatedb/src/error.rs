@@ -11,19 +11,26 @@ use crate::error::SlateDBError::{
     LatestTransactionalObjectVersionMissing, TransactionalObjectVersionExists,
 };
 use crate::merge_operator::MergeOperatorError;
+use slatedb_mirror::error::MIRROR_STORE_NAME;
+use slatedb_mirror::MirrorError;
 use slatedb_txn_obj::TransactionalObjectError;
 
 #[non_exhaustive]
 #[derive(Clone, Debug, ThisError)]
 pub(crate) enum SlateDBError {
     #[error("io error")]
-    IoError(#[from] Arc<std::io::Error>),
+    IoError(#[source] Arc<std::io::Error>),
 
     #[error("checksum mismatch{}", .path.as_ref().map(|p| format!(" in {p}")).unwrap_or_default())]
     ChecksumMismatch { path: Option<Path> },
 
+    /// A zero-byte SST object. A WAL fence is a zero-byte object.
     #[error("empty SSTable")]
     EmptySSTable,
+
+    /// An SST object that is too short to hold its metadata and footer.
+    #[error("truncated SSTable{}. len=`{len}`", .path.as_ref().map(|p| format!(" in {p}")).unwrap_or_default())]
+    TruncatedSSTable { path: Option<Path>, len: u64 },
 
     #[error("empty block metadata")]
     EmptyBlockMeta,
@@ -44,7 +51,13 @@ pub(crate) enum SlateDBError {
     EmptyManifest,
 
     #[error("object store error")]
-    ObjectStoreError(#[from] Arc<object_store::Error>),
+    ObjectStoreError(#[source] Arc<object_store::Error>),
+
+    /// An error raised by an `ObjectStoreMirror`. `From` picks this over
+    /// `IoError` and `ObjectStoreError` when the source chain holds a
+    /// `MirrorError`.
+    #[error("object store mirror error")]
+    MirrorError(#[source] Arc<object_store::Error>),
 
     #[error("failed to find manifest with id. id=`{0}`")]
     ManifestMissing(u64),
@@ -126,9 +139,6 @@ pub(crate) enum SlateDBError {
     #[error("detected newer DB client")]
     Fenced,
 
-    #[error("invalid cache part size bytes, it must be multiple of 1024 and greater than 0")]
-    InvalidCachePartSize,
-
     #[error("invalid compression codec")]
     InvalidCompressionCodec,
 
@@ -190,6 +200,9 @@ pub(crate) enum SlateDBError {
 
     #[error("checkpoint missing. checkpoint_id=`{0}`")]
     CheckpointMissing(Uuid),
+
+    #[error("checkpoint outcome is unknown. checkpoint_id=`{0}`")]
+    CheckpointOutcomeUnknown(Uuid),
 
     #[error(
         "unsupported {format_name} format version. supported_versions=`{supported_versions:?}`, actual_version=`{actual_version}`"
@@ -316,6 +329,10 @@ impl SlateDBError {
             SlateDBError::ChecksumMismatch { path: None } => SlateDBError::ChecksumMismatch {
                 path: Some(path.clone()),
             },
+            SlateDBError::TruncatedSSTable { path: None, len } => SlateDBError::TruncatedSSTable {
+                path: Some(path.clone()),
+                len,
+            },
             other => other,
         }
     }
@@ -348,11 +365,22 @@ impl SlateDBError {
     /// Classifies this error as a recoverable SST validation failure to reissue
     /// the read with a [`RetryReason`], or `None` if it is not recoverable.
     ///
-    /// This doesn't include transient errors like I/O or object store errors.
-    /// It includes errors that indicate the SST is corrupt or invalid, and the
-    /// read should be retried with a different strategy.
+    /// This doesn't include transient errors like remote I/O or object store
+    /// errors. It includes errors that indicate the SST is corrupt or invalid,
+    /// and failed reads of a local mirror copy. The read should be retried with
+    /// a different strategy.
     pub(crate) fn maybe_validation_retry_reason(&self) -> Option<RetryReason> {
         match self {
+            // A local copy on a bad disk sector fails every read until it's
+            // replaced.
+            SlateDBError::MirrorError(err)
+                if matches!(
+                    MirrorError::find(err.as_ref()),
+                    Some(MirrorError::Local { .. })
+                ) =>
+            {
+                Some(RetryReason::LocalReadError)
+            }
             SlateDBError::ChecksumMismatch { .. } => Some(RetryReason::CrcMismatch),
             #[cfg(any(
                 feature = "snappy",
@@ -401,13 +429,53 @@ impl From<TransactionalObjectError> for SlateDBError {
 
 impl From<std::io::Error> for SlateDBError {
     fn from(value: std::io::Error) -> Self {
-        Self::IoError(Arc::new(value))
+        Self::from(Arc::new(value))
+    }
+}
+
+impl From<Arc<std::io::Error>> for SlateDBError {
+    fn from(value: Arc<std::io::Error>) -> Self {
+        if MirrorError::find(value.as_ref()).is_none() {
+            return Self::IoError(value);
+        }
+        // `BufWriter` wraps object-store errors from multipart uploads in
+        // `io::Error`. Take the original error out when we can. Otherwise keep
+        // the `io::Error` as the source so the mirror error is still found.
+        let source: Box<dyn std::error::Error + Send + Sync> = match Arc::try_unwrap(value) {
+            Ok(err)
+                if err
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<object_store::Error>()) =>
+            {
+                let inner = err
+                    .into_inner()
+                    .and_then(|inner| inner.downcast::<object_store::Error>().ok())
+                    .expect("checked that io::Error wraps an object_store::Error");
+                return Self::MirrorError(Arc::new(*inner));
+            }
+            Ok(err) => Box::new(err),
+            Err(value) => Box::new(value),
+        };
+        Self::MirrorError(Arc::new(object_store::Error::Generic {
+            store: MIRROR_STORE_NAME,
+            source,
+        }))
     }
 }
 
 impl From<object_store::Error> for SlateDBError {
     fn from(value: object_store::Error) -> Self {
-        Self::ObjectStoreError(Arc::new(value))
+        Self::from(Arc::new(value))
+    }
+}
+
+impl From<Arc<object_store::Error>> for SlateDBError {
+    fn from(value: Arc<object_store::Error>) -> Self {
+        if MirrorError::find(value.as_ref()).is_some() {
+            Self::MirrorError(value)
+        } else {
+            Self::ObjectStoreError(value)
+        }
     }
 }
 
@@ -509,8 +577,8 @@ impl std::fmt::Display for ErrorKind {
     }
 }
 
-/// Why a recoverable SST read is being reissued (the reason it failed validation
-/// the first time).
+/// Why a recoverable SST read is being reissued: the first read failed
+/// validation, or it could not read a local copy.
 ///
 /// Carried on the reissued read's
 /// [`ObjectStoreCallTag`](crate::object_store_tag::ObjectStoreCallTag) so a
@@ -521,6 +589,8 @@ impl std::fmt::Display for ErrorKind {
 pub enum RetryReason {
     /// The read bytes failed a checksum validation.
     CrcMismatch,
+    /// Reading a local copy failed with an I/O error.
+    LocalReadError,
     /// The read bytes could not be decoded as a block.
     BlockDecodeError,
     /// The read bytes could not be decompressed.
@@ -649,13 +719,43 @@ impl From<SlateDBError> for Error {
                 };
                 error.with_source(Box::new(err))
             }
+            SlateDBError::MirrorError(err) => {
+                let error = match MirrorError::find(err.as_ref()) {
+                    // The policy routed the read to the local copy and it
+                    // wasn't there. Like a remote `NotFound`, retrying the
+                    // read won't help.
+                    Some(MirrorError::NotLocal { .. }) => Error::data(msg),
+                    // The object is durable remotely but the mirror's
+                    // follow-up work didn't finish. `Db` and the compactor
+                    // close with this error, and reopening runs `observe`
+                    // again (RFC 0034).
+                    Some(MirrorError::WriteCommitted { .. }) => Error::data(msg),
+                    // `observe` did not find an object that the read object
+                    // references, such as an SST of a manifest. The data is
+                    // lost.
+                    Some(MirrorError::Policy { source })
+                        if matches!(
+                            source.downcast_ref::<object_store::Error>(),
+                            Some(object_store::Error::NotFound { .. })
+                        ) =>
+                    {
+                        Error::data(msg)
+                    }
+                    Some(
+                        MirrorError::Policy { .. }
+                        | MirrorError::Unsupported { .. }
+                        | MirrorError::InvalidConfig { .. },
+                    ) => Error::invalid(msg),
+                    _ => Error::unavailable(msg),
+                };
+                error.with_source(Box::new(err))
+            }
             #[cfg(feature = "foyer")]
             SlateDBError::FoyerError(err) => Error::unavailable(msg).with_source(Box::new(err)),
             SlateDBError::TransactionalObjectTimeout { .. } => Error::unavailable(msg),
             SlateDBError::WalUnavailable(src) => Error::unavailable(msg).with_source(Box::new(src)),
 
             // Invalid errors
-            SlateDBError::InvalidCachePartSize => Error::invalid(msg),
             SlateDBError::InvalidCompressionCodec => Error::invalid(msg),
             SlateDBError::WalStoreReconfigurationError => Error::invalid(msg),
             SlateDBError::InvalidConfigurationFormat(err) => {
@@ -723,6 +823,7 @@ impl From<SlateDBError> for Error {
             SlateDBError::EmptyBlockMeta => Error::data(msg),
             SlateDBError::InvalidFilterBlock => Error::data(msg),
             SlateDBError::EmptySSTable => Error::data(msg),
+            SlateDBError::TruncatedSSTable { .. } => Error::data(msg),
             SlateDBError::ChecksumMismatch { .. } => Error::data(msg),
             SlateDBError::CloneExternalDbMissing => Error::data(msg),
             SlateDBError::CloneIncorrectExternalDbCheckpoint { .. } => Error::data(msg),
@@ -738,6 +839,7 @@ impl From<SlateDBError> for Error {
             SlateDBError::ReadChannelError(err) => Error::internal(msg).with_source(Box::new(err)),
             SlateDBError::BackgroundTaskExists(_) => Error::internal(msg),
             SlateDBError::BackgroundTaskCancelled(_) => Error::internal(msg),
+            SlateDBError::CheckpointOutcomeUnknown(_) => Error::internal(msg),
             SlateDBError::BackgroundTaskExecutorStarted => Error::internal(msg),
             SlateDBError::UnexpectedTombstone => Error::internal(msg),
             SlateDBError::TransactionalObjectError(err) => {
@@ -782,5 +884,136 @@ mod tests {
         let public_err = Error::from(err);
 
         assert_eq!(public_err.kind(), ErrorKind::Unavailable);
+    }
+
+    fn mirror_error_kind(err: MirrorError) -> ErrorKind {
+        let err = SlateDBError::from(object_store::Error::from(err));
+        assert!(matches!(err, SlateDBError::MirrorError(_)));
+        Error::from(err).kind()
+    }
+
+    #[test]
+    fn mirror_errors_map_to_public_kinds() {
+        let path = Path::from("compacted/01K.sst");
+        assert_eq!(
+            mirror_error_kind(MirrorError::NotLocal { path: path.clone() }),
+            ErrorKind::Data
+        );
+        assert_eq!(
+            mirror_error_kind(MirrorError::WriteCommitted {
+                path: path.clone(),
+                source: Box::new(std::io::Error::other("disk full")),
+            }),
+            ErrorKind::Data
+        );
+        assert_eq!(
+            mirror_error_kind(MirrorError::Policy {
+                source: Box::new(object_store::Error::NotFound {
+                    path: path.to_string(),
+                    source: Box::new(std::io::Error::other("missing")),
+                }),
+            }),
+            ErrorKind::Data
+        );
+        assert_eq!(
+            mirror_error_kind(MirrorError::Local {
+                source: std::io::Error::other("disk full"),
+            }),
+            ErrorKind::Unavailable
+        );
+        assert_eq!(
+            mirror_error_kind(MirrorError::Policy {
+                source: Box::new(std::io::Error::other("wrong root")),
+            }),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            mirror_error_kind(MirrorError::Unsupported { operation: "copy" }),
+            ErrorKind::Invalid
+        );
+        assert_eq!(
+            mirror_error_kind(MirrorError::InvalidConfig {
+                message: "download_concurrency must be greater than zero".to_string(),
+            }),
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn mirror_write_committed_through_io_error_maps_to_data() {
+        // `BufWriter` wraps object-store errors from multipart uploads in
+        // `io::Error`.
+        let err = SlateDBError::from(std::io::Error::other(object_store::Error::from(
+            MirrorError::WriteCommitted {
+                path: Path::from("compacted/01K.sst"),
+                source: Box::new(std::io::Error::other("rename failed")),
+            },
+        )));
+
+        let SlateDBError::MirrorError(inner) = &err else {
+            panic!("expected SlateDBError::MirrorError, got {err:?}");
+        };
+        assert!(matches!(
+            MirrorError::find(inner.as_ref()),
+            Some(MirrorError::WriteCommitted { .. })
+        ));
+        assert_eq!(Error::from(err).kind(), ErrorKind::Data);
+    }
+
+    #[test]
+    fn mirror_error_behind_shared_io_error_maps_to_mirror_variant() {
+        // A shared `Arc` can't be unwrapped, so the `io::Error` stays in the
+        // source chain.
+        let io_err = Arc::new(std::io::Error::other(object_store::Error::from(
+            MirrorError::NotLocal {
+                path: Path::from("compacted/01K.sst"),
+            },
+        )));
+        let err = SlateDBError::from(Arc::clone(&io_err));
+
+        assert!(matches!(err, SlateDBError::MirrorError(_)));
+        assert_eq!(Error::from(err).kind(), ErrorKind::Data);
+    }
+
+    #[test]
+    fn non_mirror_errors_keep_their_variants() {
+        let err = SlateDBError::from(std::io::Error::other("disk full"));
+        assert!(matches!(err, SlateDBError::IoError(_)));
+
+        let err = SlateDBError::from(object_store::Error::NotFound {
+            path: "a".to_string(),
+            source: Box::new(std::io::Error::other("missing")),
+        });
+        assert!(matches!(err, SlateDBError::ObjectStoreError(_)));
+    }
+
+    #[test]
+    fn mirror_local_read_error_is_a_validation_retry() {
+        let retry_reason = |err: MirrorError| {
+            SlateDBError::from(object_store::Error::from(err)).maybe_validation_retry_reason()
+        };
+        let path = Path::from("compacted/01K.sst");
+
+        assert_eq!(
+            retry_reason(MirrorError::Local {
+                source: std::io::Error::other("bad sector"),
+            }),
+            Some(RetryReason::LocalReadError)
+        );
+        assert_eq!(
+            retry_reason(MirrorError::NotLocal { path: path.clone() }),
+            None
+        );
+        assert_eq!(
+            retry_reason(MirrorError::WriteCommitted {
+                path,
+                source: Box::new(std::io::Error::other("disk full")),
+            }),
+            None
+        );
+        assert_eq!(
+            SlateDBError::from(std::io::Error::other("remote")).maybe_validation_retry_reason(),
+            None
+        );
     }
 }

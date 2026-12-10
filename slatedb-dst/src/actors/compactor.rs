@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use log::info;
-use rand::RngCore;
+use rand::Rng;
 use slatedb::compactor::stats::COMPACTOR_EPOCH;
 use slatedb::config::CompactorOptions;
 use slatedb::{CloseReason, CompactorBuilder, Error, ErrorKind};
@@ -124,7 +124,7 @@ impl CompactorActor {
     }
 
     fn compactor_builder(&self, ctx: &ActorCtx) -> CompactorBuilder<object_store::path::Path> {
-        let mut builder = CompactorBuilder::new(ctx.path().clone(), ctx.main_object_store())
+        let mut builder = CompactorBuilder::new(ctx.path().clone(), ctx.compactor_object_store())
             .with_options(self.actor_options.compactor_options.clone())
             .with_system_clock(ctx.system_clock())
             .with_seed(ctx.rand().rng().next_u64());

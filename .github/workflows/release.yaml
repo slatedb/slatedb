@@ -72,14 +72,23 @@ jobs:
           message: "Bump version to ${{ github.event.inputs.version }}"
           push: true
 
+      - name: Record release commit
+        id: release_commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       # Publish a git release that creates a new "vX.Y.Z" release tag and includes generated notes
       - name: Create Release
         uses: ncipollo/release-action@v1
         with:
           tag: v${{ github.event.inputs.version }}
+          commit: ${{ steps.release_commit.outputs.sha }}
           name: v${{ github.event.inputs.version }}
           generateReleaseNotes: true
           generateReleaseNotesPreviousTag: ${{ steps.previous_release.outputs.tag }}
+          # GitHub puts this body above the auto-generated notes.
+          body: |
+            > [!WARNING]
+            > **Storage compatibility:** SlateDB can read data written by the three previous minor releases. Data written by older releases may not be readable. Before you upgrade, make sure every database, including its checkpoints and clones, has been fully compacted on a release within that window. See [Upgrading Across a Support Window Boundary](https://slatedb.io/docs/operations/compatibility/#upgrading-across-a-support-window-boundary).
           token: ${{ secrets.GITHUB_TOKEN }}
 
       # Publish crate chain to crates.io in dependency order
@@ -100,6 +109,7 @@ jobs:
           }
 
           publish_if_missing "slatedb-common"
+          publish_if_missing "slatedb-mirror"
           publish_if_missing "slatedb-txn-obj"
           publish_if_missing "slatedb"
           publish_if_missing "slatedb-uniffi"

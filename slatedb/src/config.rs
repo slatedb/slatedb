@@ -69,12 +69,6 @@
 //! max_compaction_sources = "8"
 //! include_size_threshold = "4.0"
 //!
-//! [object_store_cache_options]
-//! root_folder = "/tmp/slatedb-cache"
-//! max_cache_size_bytes = 17179869184
-//! part_size_bytes = 4194304
-//! scan_interval = "3600s"
-//!
 //! [garbage_collector_options.manifest_options]
 //! interval = "300s"
 //! min_age = "86400s"
@@ -122,12 +116,6 @@
 //!    }
 //!  },
 //!  "compression_codec": null,
-//!  "object_store_cache_options": {
-//!    "root_folder": "/tmp/slatedb-cache",
-//!    "max_cache_size_bytes": 17179869184,
-//!    "part_size_bytes": 4194304,
-//!    "scan_interval": "3600s"
-//!  },
 //!  "garbage_collector_options": {
 //!    "manifest_options": {
 //!      "interval": "300s",
@@ -175,11 +163,6 @@
 //!     max_compaction_sources: "8"
 //!     include_size_threshold: "4.0"
 //! compression_codec: null
-//! object_store_cache_options:
-//!   root_folder: /tmp/slatedb-cache
-//!   max_cache_size_bytes: 17179869184
-//!   part_size_bytes: 4194304
-//!   scan_interval: '3600s'
 //! garbage_collector_options:
 //!   manifest_options:
 //!     interval: '300s'
@@ -215,15 +198,6 @@ use crate::garbage_collector::{DEFAULT_INTERVAL, DEFAULT_MIN_AGE};
 
 fn default_true() -> bool {
     true
-}
-
-/// Enum representing different levels of cache preloading on startup
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
-pub enum PreloadLevel {
-    /// Preload only L0 SSTs (most recently written files)
-    L0Sst,
-    /// Preload all SSTs (both L0 and compacted levels)
-    AllSst,
 }
 
 /// Enum representing valid SST block sizes
@@ -309,6 +283,19 @@ pub struct ReadOptions {
     /// Whether fetched data blocks should be cached. SST indexes, filters,
     /// and stats are cached independently of this setting.
     pub cache_blocks: bool,
+    /// Defines how many concurrent sources to read after the first.
+    /// The first source is read alone because it's the newest, so it's
+    /// most likely to hold the key (for recent writes).
+    /// We always read at least one source when looking for a key.
+    /// If that source doesn't contain the key, we can optimistically
+    /// read up to `max_concurrent_sources` in parallel to try and find
+    /// the key. This lowers time to first byte at the cost of more API
+    /// calls and bandwidth usage (since you might find the key in
+    /// source 2, but would fetch source 3, 4, and 5 if you had
+    /// concurrent sources set to 4).
+    ///
+    /// Defaults to 1--serial fetching. Zero is also treated as 1.
+    pub max_concurrent_sources: usize,
     /// Optional context forwarded to custom filter policies; ignored by
     /// built-in filters. See [`FilterContext`].
     pub filter_context: Option<FilterContext>,
@@ -322,6 +309,7 @@ impl Default for ReadOptions {
             durability_filter: DurabilityLevel::default(),
             dirty: false,
             cache_blocks: true,
+            max_concurrent_sources: 1,
             filter_context: None,
             tracing_options: None,
         }
@@ -347,6 +335,13 @@ impl ReadOptions {
     pub fn with_cache_blocks(self, cache_blocks: bool) -> Self {
         Self {
             cache_blocks,
+            ..self
+        }
+    }
+
+    pub fn with_max_concurrent_sources(self, max_concurrent_sources: usize) -> Self {
+        Self {
+            max_concurrent_sources,
             ..self
         }
     }
@@ -484,6 +479,32 @@ pub enum FlushType {
     /// immutable WAL entries (including the formerly active WAL) to the
     /// object store.
     Wal,
+}
+
+/// How a writer claims its epoch when it opens a database.
+///
+/// The writer with the highest epoch owns the database. A successful claim fences every
+/// writer with a lower epoch. A failed claim returns [`crate::CloseReason::Fenced`].
+///
+/// An open can fail after its claim succeeds. The stored epoch then has the claimed value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EpochClaim {
+    /// Claim the stored epoch plus one. If another writer claims an epoch first, read the
+    /// new stored epoch and try again.
+    #[default]
+    Increment,
+    /// Claim epoch `n + 1` for the given `n`. The claim fails if the stored epoch is not `n`.
+    /// `n` must be less than `u64::MAX`.
+    ExpectCurrent(u64),
+    /// Claim the given epoch. The claim fails if the stored epoch is greater than or equal
+    /// to the given epoch.
+    ///
+    /// Use this variant when an external coordinator issues increasing tokens and the writer
+    /// epoch must match the token.
+    ///
+    /// The epoch must be at least 1, because a new database stores epoch 0. Do not claim
+    /// `u64::MAX`. No greater epoch exists, so no later writer can open the database.
+    AssignIfGreater(u64),
 }
 
 #[derive(Clone)]
@@ -796,11 +817,12 @@ pub struct Settings {
     /// slot is treated conservatively as contributing to the peak at every point.
     pub l0_max_ssts_per_key: usize,
 
-    /// Number of parallel workers for flushing immutable memtables to L0 SSTs.
-    /// Higher values increase L0 flush throughput at the cost of more concurrent
-    /// object store uploads. Increasing parallelism may require a higher `l0_max_ssts`
-    /// to avoid backpressure from compaction not keeping up with the higher steady-state
-    /// flush rate.
+    /// Maximum number of unfinished L0 SST writers across all memtable flushes.
+    /// Each writer holds a slot from creation through upload completion, regardless
+    /// of its segment or memtable. This also limits the number of memtable workers.
+    /// Multipart requests within each SST use a separate concurrency limit.
+    /// Higher values allow more upload overlap and use more memory.
+    /// If compaction cannot keep up, writes can stall at `l0_max_ssts`.
     pub l0_flush_parallelism: usize,
 
     /// Defines the max number of unflushed key/value pair bytes that should reside in memory
@@ -816,16 +838,6 @@ pub struct Settings {
 
     /// The compression algorithm to use for SSTables.
     pub compression_codec: Option<CompressionCodec>,
-
-    /// The object store cache options. When `root_folder` is set, the database
-    /// wraps its main object store in a
-    /// [`CachedObjectStore`](crate::cached_object_store::CachedObjectStore)
-    /// built from these options. To construct and share the cache yourself,
-    /// build one with
-    /// [`CachedObjectStore::builder`](crate::cached_object_store::CachedObjectStore::builder)
-    /// and pass it to [`Db::builder`](crate::Db::builder) instead, leaving
-    /// these options unset.
-    pub object_store_cache_options: ObjectStoreCacheOptions,
 
     /// Configuration options for the garbage collector.
     pub garbage_collector_options: Option<GarbageCollectorOptions>,
@@ -886,10 +898,6 @@ impl std::fmt::Debug for Settings {
             .field("l0_flush_parallelism", &self.l0_flush_parallelism)
             .field("compactor_options", &self.compactor_options)
             .field("compression_codec", &self.compression_codec)
-            .field(
-                "object_store_cache_options",
-                &self.object_store_cache_options,
-            )
             .field("garbage_collector_options", &self.garbage_collector_options)
             .field("metric_level", &self.metric_level)
             .field("default_ttl_millis", &self.default_ttl_millis);
@@ -992,8 +1000,8 @@ impl Settings {
     ///
     /// For example, if the prefix is "SLATEDB_" and there's an environment variable named "SLATEDB_DB_FLUSH_INTERVAL",
     /// it would correspond to the `flush_interval` field within the `Settings` struct.
-    /// If there is an environment variable named "SLATEDB_OBJECT_STORE_CACHE_OPTIONS.ROOT_FOLDER",
-    /// it would correspond to the `root_folder` field within the `ObjectStoreCacheOptions` within `Settings`".
+    /// If there is an environment variable named "SLATEDB_COMPACTOR_OPTIONS.MAX_CONCURRENT_COMPACTIONS",
+    /// it would correspond to the `max_concurrent_compactions` field within the `CompactorOptions` within `Settings`".
     ///
     /// # Arguments
     ///
@@ -1030,8 +1038,8 @@ impl Settings {
     ///
     /// For example, if the prefix is "SLATEDB_" and there's an environment variable named "SLATEDB_DB_FLUSH_INTERVAL",
     /// it would correspond to the `flush_interval` field within the `Settings` struct.
-    /// If there is an environment variable named "SLATEDB_OBJECT_STORE_CACHE_OPTIONS.ROOT_FOLDER",
-    /// it would correspond to the `root_folder` field within the `ObjectStoreCacheOptions` within `Settings`".
+    /// If there is an environment variable named "SLATEDB_COMPACTOR_OPTIONS.MAX_CONCURRENT_COMPACTIONS",
+    /// it would correspond to the `max_concurrent_compactions` field within the `CompactorOptions` within `Settings`".
     ///
     /// # Arguments
     ///
@@ -1119,7 +1127,6 @@ impl Default for Settings {
             l0_flush_parallelism: 4,
             compactor_options: Some(CompactorOptions::default()),
             compression_codec: None,
-            object_store_cache_options: ObjectStoreCacheOptions::default(),
             garbage_collector_options: Some(GarbageCollectorOptions::default()),
             metric_level: MetricLevel::default(),
             default_ttl_millis: None,
@@ -1147,11 +1154,6 @@ pub struct DbReaderOptions {
     /// The max size of a single in-memory table used to buffer WAL entries
     /// Defaults to 64MB
     pub max_memtable_bytes: u64,
-
-    /// Options for the local disk cache. If `root_folder` is set, the reader
-    /// will wrap its object store in a `CachedObjectStore` backed by the
-    /// local filesystem, mirroring the behaviour of `Db`.
-    pub object_store_cache_options: ObjectStoreCacheOptions,
 
     /// When true, skip WAL replay entirely, in every reader mode. The reader reads no WAL
     /// when it opens or when it refreshes its state, so it only sees data that has been
@@ -1181,7 +1183,6 @@ impl Default for DbReaderOptions {
             manifest_poll_interval: Duration::from_secs(10),
             checkpoint_lifetime: Duration::from_secs(10 * 60),
             max_memtable_bytes: 64 * 1024 * 1024,
-            object_store_cache_options: ObjectStoreCacheOptions::default(),
             skip_wal_replay: false,
             metric_level: None,
             object_store_max_retries: None,
@@ -1280,6 +1281,26 @@ pub struct CompactorOptions {
     #[serde(serialize_with = "serialize_duration")]
     pub commit_compacted_interval: Duration,
 
+    /// Whether a running compaction publishes the output that it already wrote before
+    /// the compaction finishes. Defaults to false.
+    ///
+    /// This option is experimental. Incremental compaction is not stable yet, and a
+    /// later release can change or remove this option.
+    ///
+    /// When this option is false, readers use the input SSTs of a compaction until the
+    /// compaction finishes. When this option is true, the compactor publishes the
+    /// written output at most once a minute, and readers use that output for its keys.
+    /// During a long compaction, this frees storage earlier, and reads of those keys
+    /// search fewer SSTs.
+    ///
+    /// Garbage collection deletes an input SST only after readers need none of its
+    /// keys and the compactor checkpoint expires. See [`Self::checkpoint_lifetime`].
+    ///
+    /// This option applies to compactions that merge sorted runs. A compaction with L0
+    /// SSTs in its inputs publishes its output only when it finishes.
+    #[serde(default)]
+    pub enable_experimental_incremental_compaction: bool,
+
     /// How long the compactor checkpoint protects input SSTs while publishing a
     /// manifest that replaces them with compacted output.
     ///
@@ -1327,6 +1348,7 @@ impl Default for CompactorOptions {
             worker: Some(CompactionWorkerOptions::default()),
             metric_level: None,
             commit_compacted_interval: Duration::from_secs(1),
+            enable_experimental_incremental_compaction: false,
             checkpoint_lifetime: default_compactor_checkpoint_lifetime(),
             worker_heartbeat_timeout: Duration::from_secs(30),
             object_store_max_retries: None,
@@ -1349,6 +1371,10 @@ impl std::fmt::Debug for CompactorOptions {
             .field("worker", &self.worker)
             .field("metric_level", &self.metric_level)
             .field("commit_compacted_interval", &self.commit_compacted_interval)
+            .field(
+                "enable_experimental_incremental_compaction",
+                &self.enable_experimental_incremental_compaction,
+            )
             .field("checkpoint_lifetime", &self.checkpoint_lifetime)
             .field("worker_heartbeat_timeout", &self.worker_heartbeat_timeout)
             .field("object_store_max_retries", &self.object_store_max_retries)
@@ -1428,6 +1454,15 @@ pub struct CompactionWorkerOptions {
     /// Optional metrics reporting level for standalone compaction workers.
     /// Defaults to [`MetricLevel::default`] when unset.
     pub metric_level: Option<MetricLevel>,
+
+    /// Controls wrapper-level retries for standalone compaction workers'
+    /// object-store operations. Defaults to unbounded retries.
+    ///
+    /// Ignored for the embedded worker configured via
+    /// [`CompactorOptions::worker`], which reuses the object store (and retry
+    /// limit) of the compactor or DB hosting it.
+    #[serde(default)]
+    pub object_store_max_retries: Option<u32>,
 }
 
 /// Default options for the compaction worker.
@@ -1445,6 +1480,7 @@ impl Default for CompactionWorkerOptions {
             min_filter_keys: 1000,
             compression_codec: None,
             metric_level: None,
+            object_store_max_retries: None,
         }
     }
 }
@@ -1674,6 +1710,9 @@ pub struct GarbageCollectorOptions {
     /// Whether manifest and compactions boundary files are advanced before deletion.
     ///
     /// Disable this only for object stores that do not support conditional overwrites (`If-Match`).
+    /// For these stores, including `LocalFileSystem`, set this to `false`.
+    /// If a boundary update returns `NotImplemented`, GC logs a warning and skips deletion
+    /// for that resource.
     /// Without boundary advancement, a SlateDB client or compactor can begin updating a manifest or
     /// compactions file, stop making progress (for example, because its process or host is
     /// suspended), then resume after the garbage collector's `min_age`. It can then recreate a
@@ -1793,77 +1832,6 @@ impl Default for GarbageCollectorOptions {
     }
 }
 
-/// Options for the object store cache. This cache is not enabled unless an explicit cache
-/// root folder is set. The object store cache will split an object into align-sized parts
-/// in the local, and save them into the local cache storage.
-///
-/// The local cache default uses file system as storage, it can also be extended to use other
-/// like RocksDB, Redis, etc. in the future.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ObjectStoreCacheOptions {
-    /// The root folder where the cache files are stored. If not set, the cache will be
-    /// disabled.
-    pub root_folder: Option<std::path::PathBuf>,
-
-    /// The limit of the cache size in bytes, the default value is 16gb on 64 bit systems and
-    /// 4gb on 32 bit systems.
-    pub max_cache_size_bytes: Option<usize>,
-
-    /// The size of each part file, the part size is expected to be aligned with 1kb,
-    /// its default value is 4mb.
-    pub part_size_bytes: usize,
-
-    /// Whether to cache compacted SSTs produced by memtable flushes to the
-    /// local disk cache, for faster subsequent reads.
-    ///
-    /// Default is false.
-    pub cache_on_flush: bool,
-
-    /// Whether to cache compacted SSTs produced by compaction to the local
-    /// disk cache, for faster subsequent reads.
-    ///
-    /// Default is false.
-    pub cache_on_compaction: bool,
-
-    /// Whether to preload SST files into cache during database startup. When enabled,
-    /// the database will load SST files into the cache up to the cache size limit
-    /// to warm up the cache for faster access. Default is None (no preloading).
-    pub preload_disk_cache_on_startup: Option<PreloadLevel>,
-
-    /// Interval to scan the cache directory to rebuild the in-memory map for evictor.
-    /// The default value is 1 hour. If set to None, the cache directory will be only
-    /// scanned once on start up.
-    #[serde(deserialize_with = "deserialize_option_duration")]
-    #[serde(
-        serialize_with = "serialize_option_duration",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub scan_interval: Option<Duration>,
-
-    /// The maximum number of file handles to keep open in the file handle cache.
-    /// When the limit is reached, the least recently used handle is closed.
-    /// Default is 1000.
-    pub max_open_file_handles: usize,
-}
-
-impl Default for ObjectStoreCacheOptions {
-    fn default() -> Self {
-        Self {
-            root_folder: None,
-            #[cfg(target_pointer_width = "32")]
-            max_cache_size_bytes: Some(usize::MAX),
-            #[cfg(not(target_pointer_width = "32"))]
-            max_cache_size_bytes: Some(16 * 1024 * 1024 * 1024),
-            part_size_bytes: 4 * 1024 * 1024,
-            cache_on_flush: false,
-            cache_on_compaction: false,
-            preload_disk_cache_on_startup: None,
-            scan_interval: Some(Duration::from_secs(3600)),
-            max_open_file_handles: 1000,
-        }
-    }
-}
-
 // Custom serializer for Duration
 fn serialize_duration<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
 where
@@ -1899,23 +1867,22 @@ where
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::path::PathBuf;
 
     #[test]
     fn test_db_options_load_from_env() {
         figment::Jail::expect_with(|jail| {
             jail.set_env("SLATEDB_FLUSH_INTERVAL", "1s");
-            jail.set_env(
-                "SLATEDB_OBJECT_STORE_CACHE_OPTIONS.ROOT_FOLDER",
-                "/tmp/slatedb-root",
-            );
+            jail.set_env("SLATEDB_COMPACTOR_OPTIONS.MAX_CONCURRENT_COMPACTIONS", "12");
 
             let options =
                 Settings::from_env("SLATEDB_").expect("failed to load db options from environment");
             assert_eq!(Some(Duration::from_secs(1)), options.flush_interval);
             assert_eq!(
-                Some(PathBuf::from("/tmp/slatedb-root")),
-                options.object_store_cache_options.root_folder
+                12,
+                options
+                    .compactor_options
+                    .expect("compactor options")
+                    .max_concurrent_compactions
             );
             Ok(())
         });
@@ -1957,6 +1924,26 @@ mod tests {
     fn test_db_options_default_metric_level() {
         let options = Settings::default();
         assert_eq!(MetricLevel::default(), options.metric_level);
+    }
+
+    #[test]
+    fn test_compactor_enable_experimental_incremental_compaction_config() {
+        assert!(!CompactorOptions::default().enable_experimental_incremental_compaction);
+
+        let mut value = serde_json::to_value(CompactorOptions::default()).unwrap();
+        value.as_object_mut().unwrap().insert(
+            "enable_experimental_incremental_compaction".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        let configured: CompactorOptions = serde_json::from_value(value.clone()).unwrap();
+        assert!(configured.enable_experimental_incremental_compaction);
+
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("enable_experimental_incremental_compaction");
+        let omitted: CompactorOptions = serde_json::from_value(value).unwrap();
+        assert!(!omitted.enable_experimental_incremental_compaction);
     }
 
     #[test]
@@ -2007,8 +1994,8 @@ mod tests {
 {
     "flush_interval": "1s",
     "metric_level": "Debug",
-     "object_store_cache_options": {
-        "root_folder": "/tmp/slatedb-root"
+    "compactor_options": {
+        "max_concurrent_compactions": 12
     }
 }
 "#,
@@ -2020,8 +2007,11 @@ mod tests {
             assert_eq!(Some(Duration::from_secs(1)), options.flush_interval);
             assert_eq!(MetricLevel::Debug, options.metric_level);
             assert_eq!(
-                Some(PathBuf::from("/tmp/slatedb-root")),
-                options.object_store_cache_options.root_folder
+                12,
+                options
+                    .compactor_options
+                    .expect("compactor options")
+                    .max_concurrent_compactions
             );
             Ok(())
         });
@@ -2053,8 +2043,8 @@ mod tests {
                 r#"
 flush_interval = "1s"
 metric_level = "Debug"
-[object_store_cache_options]
-root_folder = "/tmp/slatedb-root"
+[compactor_options]
+max_concurrent_compactions = 12
 "#,
             )
             .expect("failed to create db options config file");
@@ -2064,8 +2054,11 @@ root_folder = "/tmp/slatedb-root"
             assert_eq!(Some(Duration::from_secs(1)), options.flush_interval);
             assert_eq!(MetricLevel::Debug, options.metric_level);
             assert_eq!(
-                Some(PathBuf::from("/tmp/slatedb-root")),
-                options.object_store_cache_options.root_folder
+                12,
+                options
+                    .compactor_options
+                    .expect("compactor options")
+                    .max_concurrent_compactions
             );
             Ok(())
         });
@@ -2079,8 +2072,8 @@ root_folder = "/tmp/slatedb-root"
                 r#"
 flush_interval: "1s"
 metric_level: Debug
-object_store_cache_options:
-    root_folder: "/tmp/slatedb-root"
+compactor_options:
+    max_concurrent_compactions: 12
 "#,
             )
             .expect("failed to create db options config file");
@@ -2090,8 +2083,11 @@ object_store_cache_options:
             assert_eq!(Some(Duration::from_secs(1)), options.flush_interval);
             assert_eq!(MetricLevel::Debug, options.metric_level);
             assert_eq!(
-                Some(PathBuf::from("/tmp/slatedb-root")),
-                options.object_store_cache_options.root_folder
+                12,
+                options
+                    .compactor_options
+                    .expect("compactor options")
+                    .max_concurrent_compactions
             );
             Ok(())
         });
@@ -2105,8 +2101,8 @@ object_store_cache_options:
             jail.create_file(
                 "SlateDb.yaml",
                 r#"
-object_store_cache_options:
-    root_folder: "/tmp/slatedb-root"
+compactor_options:
+    max_concurrent_compactions: 12
 "#,
             )
             .expect("failed to create db options config file");
@@ -2114,8 +2110,11 @@ object_store_cache_options:
             let options = Settings::load().expect("failed to load db options from environment");
             assert_eq!(Some(Duration::from_secs(1)), options.flush_interval);
             assert_eq!(
-                Some(PathBuf::from("/tmp/slatedb-root")),
-                options.object_store_cache_options.root_folder
+                12,
+                options
+                    .compactor_options
+                    .expect("compactor options")
+                    .max_concurrent_compactions
             );
             Ok(())
         });
@@ -2140,6 +2139,17 @@ object_store_cache_options:
     fn test_default_tracing_options_are_none() {
         assert!(ReadOptions::default().tracing_options.is_none());
         assert!(ScanOptions::default().tracing_options.is_none());
+    }
+
+    #[test]
+    fn test_read_options_max_concurrent_sources() {
+        assert_eq!(ReadOptions::default().max_concurrent_sources, 1);
+        assert_eq!(
+            ReadOptions::default()
+                .with_max_concurrent_sources(4)
+                .max_concurrent_sources,
+            4
+        );
     }
 
     #[test]

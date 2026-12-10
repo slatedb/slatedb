@@ -122,7 +122,7 @@ pub(crate) mod arbitrary {
             None
         } else {
             let (start, end) = min_and_max(a, b);
-            if bytes_range::is_prefix_increment(&start, &end) {
+            if bytes_range::is_next_key(&start, &end) {
                 None
             } else {
                 Some((start, end))
@@ -184,7 +184,7 @@ pub(crate) mod arbitrary {
 #[cfg(test)]
 pub(crate) mod rng {
     use proptest::test_runner::{RngAlgorithm, TestRng};
-    use rand::Rng;
+    use rand::RngExt;
 
     pub(crate) fn new_test_rng(seed: Option<[u8; 32]>) -> TestRng {
         let seed = seed.unwrap_or_else(|| {
@@ -212,7 +212,7 @@ pub(crate) mod sample {
     use proptest::test_runner::TestRng;
     use rand::distr::uniform::SampleRange;
     use rand::prelude::SliceRandom;
-    use rand::Rng;
+    use rand::RngExt;
     use std::cmp::max;
     use std::collections::BTreeMap;
     use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -416,7 +416,7 @@ pub(crate) mod sample {
                 let start = test_utils::bound_as_option(range.start_bound())
                     .cloned()
                     .unwrap_or_default();
-                if bytes_range::is_prefix_increment(&start, end) {
+                if bytes_range::is_next_key(&start, end) {
                     let mut tmp = Vec::new();
                     if matches!(range.start_bound(), Included(_) | Unbounded) {
                         tmp.push(start);

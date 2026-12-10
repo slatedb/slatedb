@@ -5,7 +5,7 @@ Official Go binding for SlateDB.
 ## Install
 
 ```bash
-go get slatedb.io/slatedb-go
+go get slatedb.io/slatedb-go/uniffi
 ```
 
 ## Runtime Requirements
@@ -16,12 +16,48 @@ build and run code that imports it you need:
 - Go 1.25 or newer
 - `CGO_ENABLED=1`
 - a working C toolchain
-- the `slatedb_uniffi` shared library on your platform loader path
+- the `slatedb_uniffi` shared library on the build-time linker path and the runtime loader path
 
-If you are working from this repository, that usually means building
-`slatedb-uniffi` and pointing `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` at
-`target/debug` or `target/release`. See [DEVELOPMENT.md](DEVELOPMENT.md) for
-more details.
+### Install the shared library
+
+Download the archive from the [SlateDB release](https://github.com/slatedb/slatedb/releases)
+whose tag matches your Go module version. Each archive contains the shared library for one target.
+The Linux builds use glibc from Ubuntu 22.04.
+
+| Platform | x86-64 target | ARM64 target |
+| --- | --- | --- |
+| Linux (glibc) | `x86_64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` |
+| macOS | `x86_64-apple-darwin` | `aarch64-apple-darwin` |
+| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` |
+
+On x86-64 Linux, run these commands in your Go module directory.
+
+```bash
+tag=$(go list -m -f '{{.Version}}' slatedb.io/slatedb-go)
+archive="slatedb-uniffi-${tag}-x86_64-unknown-linux-gnu.tar.gz"
+url="https://github.com/slatedb/slatedb/releases/download/${tag}"
+curl -fLO "$url/$archive"
+curl -fLO "$url/SHA256SUMS"
+mkdir -p lib
+awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c - && tar -xzf "$archive" -C lib
+
+export CGO_ENABLED=1
+export CGO_LDFLAGS="-L$PWD/lib${CGO_LDFLAGS:+ $CGO_LDFLAGS}"
+export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+On macOS, select the Darwin target and verify with `shasum -a 256 -c -`. Build with
+`CGO_LDFLAGS="-L<library-directory> -Wl,-rpath,<library-directory>"` so the binary finds the dylib
+at runtime, or set `DYLD_LIBRARY_PATH` to the extracted library directory. On Windows, compare
+`Get-FileHash -Algorithm SHA256 <archive>` with the archive's entry in `SHA256SUMS`. Build with
+`CGO_LDFLAGS=-L<library-directory>`, and add the extracted DLL directory to `PATH` or put the DLL
+beside your executable. The Windows archives include the DLL's import library twice:
+`libslatedb_uniffi.dll.a`, which the MinGW linkers that cgo uses find for `-lslatedb_uniffi`, and
+`slatedb_uniffi.dll.lib` for MSVC linkers.
+
+To build the native library from source, see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+### Runtime configuration
 
 Writable databases and readers enter a dedicated multi-threaded Tokio runtime
 while opening so SlateDB's long-lived background tasks capture a multi-threaded
@@ -90,6 +126,66 @@ func main() {
 - `Db.Begin(...)` opens a transaction at a chosen isolation level
 - handle types own Rust-side resources, so call `Shutdown()` on databases and
   readers and `Destroy()` on handles when you are done with them
+
+## Local Object Mirror
+
+`ObjectStoreMirrorBuilder` wraps an object store and keeps the compacted SSTs of one database on
+local disk. The database then reads those SSTs from local disk. WAL SSTs and manifests stay in the
+wrapped store only.
+
+```go
+remote, err := slatedb.ObjectStoreResolve("s3://my-bucket")
+if err != nil {
+	panic(err)
+}
+defer remote.Destroy()
+
+mirrorBuilder := slatedb.NewObjectStoreMirrorBuilder("/var/lib/slatedb/mirror", remote)
+defer mirrorBuilder.Destroy()
+mirror, err := mirrorBuilder.Build()
+if err != nil {
+	panic(err)
+}
+defer mirror.Destroy()
+
+builder := slatedb.NewDbBuilder("demo-db", mirror)
+defer builder.Destroy()
+```
+
+- Build one mirror for each database, and use it each time you open that database.
+- Each mirror locks its local directory. `build` fails with an `Unavailable` error if another
+  mirror holds the lock. The lock is released after the mirror store and all handles opened with
+  it are destroyed.
+- The local volume must hold the whole database. The mirror does not evict SSTs.
+- Create a clone with the wrapped store, not with a mirror. Then open the clone with its own
+  mirror.
+
+### Mirrored Segments
+
+By default, the mirror keeps all segments. Give it a `SegmentFilter` to keep only some segments.
+The database reads the other segments from the wrapped store.
+
+```go
+type hotSegments struct{}
+
+func (hotSegments) ShouldMirror(segment []byte) (bool, error) {
+	return string(segment) != "cold", nil
+}
+
+if err := mirrorBuilder.WithSegmentFilter(hotSegments{}); err != nil {
+	panic(err)
+}
+```
+
+- The mirror keeps one answer for each segment and manifest version. It asks again when the
+  database writes a new manifest, at a flush or a compaction.
+- The empty prefix is the root segment. A database without a segment extractor has only the root
+  segment, so `false` for it turns the mirror off.
+- A changed answer takes effect at the next manifest. Then the mirror downloads the SSTs of a
+  segment that it starts to keep, and removes the local copies of a segment that it stops keeping.
+- While those downloads run, reads of the segment can fail with a `Data` error.
+- An error from the filter counts as `false` for that manifest version. The mirror logs a warning.
+- The filter blocks a runtime thread that all databases share, so it must return quickly.
 
 ## Metrics
 

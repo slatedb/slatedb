@@ -140,19 +140,17 @@ Visit [slatedb.io](https://slatedb.io) to learn more.
 - [x] Change data capture (CDC) ([#249](https://github.com/slatedb/slatedb/issues/249))
 - [x] Database split/merge ([RFC](https://github.com/slatedb/slatedb/blob/main/rfcs/0004-checkpoints.md#manifest-projection-and-union))
 
-## Projects
-
-Check out [CONTRIBUTING.md](CONTRIBUTING.md) for fun (and useful) projects to work on.
-
 ## Release Schedule
 
-SlateDB follows Semantic Versioning. We release new versions approximately every 2 months at the end of each even month (February, April, and so on). We guarantee forward/backward compatibility for storage formats between adjacent versions, but we do not currently guarantee API compatibility at this time (we reserve the right to break compile-time API compatibility).
+SlateDB follows Semantic Versioning. We release new versions approximately every 2 months at the end of each even month (February, April, and so on). Each release can read storage formats written by the three previous minor releases (about six months), and by the next minor release so that upgrades can be rolled out and rolled back one process at a time. See [compatibility guide](https://slatedb.io/docs/operations/compatibility/) for upgrade instructions. We do not currently guarantee API compatibility at this time (we reserve the right to break compile-time API compatibility).
 
 ## Adopters
 
 See who's using SlateDB.
 
 - [4og.io](https://4og.io)
+- [Atomix](https://www.atomix.com)
+- [Cloudmersive](https://cloudmersive.com)
 - [Dropbox](https://www.dropbox.com)
 - [Embucket](https://www.embucket.com)
 - [Gadget](https://gadget.dev)
@@ -160,12 +158,15 @@ See who's using SlateDB.
 - [HelixDB](https://github.com/HelixDB/helix-db)
 - [Malstrom](https://github.com/MalstromDevelopers/malstrom)
 - [Massive](https://massive.com)
+- [Mav9](https://mav9.com)
 - [Merklemap](https://merklemap.com)
 - [OpenData](https://www.opendata.dev)
 - [Prisma](https://www.prisma.io)
 - [Responsive](https://responsive.dev)
+- [Rivet](https://rivet.dev)
 - [s2-lite](https://github.com/s2-streamstore/s2)
 - [Storrito](https://storrito.com)
+- [Supermetal](https://supermetal.io)
 - [Taquba](https://github.com/micllam/taquba)
 - [Tasklet](https://tasklet.ai)
 - [Tensorlake](https://www.tensorlake.ai)

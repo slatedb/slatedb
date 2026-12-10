@@ -263,7 +263,6 @@ impl CompactionWorkerHandler {
                 stats: stats.clone(),
                 worker_stats,
                 clock: system_clock.clone(),
-                manifest_store: manifest_store.clone(),
                 merge_operator: merge_operator.clone(),
                 #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: compaction_filter_supplier.clone(),
@@ -445,7 +444,7 @@ impl CompactionWorkerHandler {
             .spec()
             .destination()
             .ok_or(SlateDBError::InvalidCompaction)?;
-        let l0_sst_views = compaction.get_l0_sst_views(db_state);
+        let l0_sst_views = compaction.get_l0_sst_views(db_state)?;
         let sorted_runs = compaction.get_sorted_runs(db_state);
 
         // Reject drain specs (workers only execute tiered compactions; drain
@@ -1387,7 +1386,6 @@ mod tests {
                 },
                 worker_stats: WorkerStats::noop(),
                 clock: clock.clone(),
-                manifest_store: manifest_store.clone(),
                 merge_operator: None,
                 #[cfg(feature = "compaction_filters")]
                 compaction_filter_supplier: None,

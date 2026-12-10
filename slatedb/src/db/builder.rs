@@ -111,14 +111,13 @@ use log::info;
 use log::warn;
 use object_store::path::Path;
 use object_store::ObjectStore;
-use rand::RngCore;
+use rand::Rng;
 use tokio::runtime::Handle;
 
-use crate::admin::Admin;
+use crate::admin::{Admin, AdminWal};
 use crate::batch_write::WriteBatchEventHandler;
 use crate::batch_write::WRITE_BATCH_TASK_NAME;
 use crate::block_cache_policy::BlockCachePolicy;
-use crate::cached_object_store::CachedObjectStore;
 use crate::clone::{SegmentFilterFn, SegmentProjectionFn};
 #[cfg(feature = "compaction_filters")]
 use crate::compaction_filter::CompactionFilterSupplier;
@@ -135,7 +134,7 @@ use crate::compactor::{CompactionScheduler, CompactionSchedulerSupplier, Compact
 use crate::config::DbReaderOptions;
 use crate::config::GarbageCollectorOptions;
 use crate::config::{CompactionWorkerOptions, CompactorOptions};
-use crate::config::{Settings, SstBlockSize};
+use crate::config::{EpochClaim, Settings, SstBlockSize};
 use crate::db::Db;
 use crate::db::DbInner;
 use crate::db_cache::SplitCache;
@@ -146,7 +145,7 @@ use crate::dispatcher::MessageHandlerExecutor;
 use crate::error::SlateDBError;
 use crate::fence::{WriterFenceResult, WriterFencer};
 use crate::filter_policy::{BloomFilterPolicy, FilterPolicy};
-use crate::format::sst::{BlockTransformer, SsTableFormat};
+use crate::format::sst::{validate_block_alignment, BlockTransformer, SsTableFormat};
 use crate::garbage_collector::GC_TASK_NAME;
 use crate::garbage_collector::{GarbageCollector, GcFilter};
 use crate::instrumented_object_store::{InstrumentedObjectStore, ObjectStoreComponent};
@@ -199,15 +198,16 @@ pub struct DbBuilder<P: Into<Path>> {
     metrics_recorder: Arc<dyn MetricsRecorder>,
     segment_extractor: Option<Arc<dyn crate::prefix_extractor::PrefixExtractor>>,
     wal_writer_init: Option<Box<dyn wal::WriterInit>>,
+    epoch_claim: EpochClaim,
 }
 
 impl<P: Into<Path>> DbBuilder<P> {
     /// Creates a new builder for a database at the given path.
     ///
     /// `main_object_store` may be any [`ObjectStore`], including a wrapper
-    /// like
-    /// [`CachedObjectStore`](crate::cached_object_store::CachedObjectStore)
-    /// built over the raw backend to serve SST reads from a local disk cache.
+    /// like [`ObjectStoreMirror`](slatedb_mirror::ObjectStoreMirror) with a
+    /// [`SlateDbMirrorPolicy`](crate::SlateDbMirrorPolicy), built over the
+    /// raw backend to serve compacted SST reads from local disk.
     pub fn new(path: P, main_object_store: Arc<dyn ObjectStore>) -> Self {
         Self {
             path,
@@ -231,7 +231,17 @@ impl<P: Into<Path>> DbBuilder<P> {
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
             segment_extractor: None,
             wal_writer_init: None,
+            epoch_claim: EpochClaim::default(),
         }
+    }
+
+    /// Sets how the writer claims its epoch when it opens the database.
+    ///
+    /// The default is [`EpochClaim::Increment`]. If the claim fails, opening fails with
+    /// [`crate::CloseReason::Fenced`]. Compactor epoch changes do not cause a claim to fail.
+    pub fn with_epoch_claim(mut self, epoch_claim: EpochClaim) -> Self {
+        self.epoch_claim = epoch_claim;
+        self
     }
 
     /// Set the segment extractor (RFC-0024). When configured, every
@@ -486,12 +496,8 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// Builds and opens the database.
     pub async fn build(self) -> Result<Db, crate::Error> {
         self.settings.validate()?;
-        if self.sst_block_alignment && self.settings.compression_codec.is_some() {
-            return Err(SlateDBError::InvalidConfiguration(
-                "sst_block_alignment cannot be combined with compression_codec".into(),
-            )
-            .into());
-        }
+        validate_block_alignment(self.sst_block_alignment, self.settings.compression_codec)?;
+
         let path = self.path.into();
         let mut compactor_builder = self.compactor_builder.or_else(|| {
             self.settings.compactor_options.as_ref().map(|options| {
@@ -544,26 +550,8 @@ impl<P: Into<Path>> DbBuilder<P> {
                 max_retries,
             )
         };
-        // Set up the object store with optional caching from the settings,
-        // producing the same layering as a caller-built
-        // [`CachedObjectStore`] passed to [`DbBuilder::new`]: the cache sits
-        // under the retry and instrumentation layers, so the same cache
-        // instance can be shared with the WAL store, compactor, and GC.
-        let cached_object_store = CachedObjectStore::from_config(
-            self.main_object_store.clone(),
-            &self.settings.object_store_cache_options,
-            &recorder,
-            system_clock.clone(),
-            rand.clone(),
-        )
-        .await?;
-        let maybe_cached_main_object_store: Arc<dyn ObjectStore> = match &cached_object_store {
-            Some(cached_store) => cached_store.clone(),
-            None => self.main_object_store.clone(),
-        };
-
         let retrying_main_object_store = wrap_object_store(
-            maybe_cached_main_object_store,
+            self.main_object_store.clone(),
             ObjectStoreComponent::Db,
             ObjectStoreType::Main,
         );
@@ -715,7 +703,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             manifest,
             replay_iterator,
             mut wal_writer,
-        } = fencer.fence(stored_manifest).await?;
+        } = fencer.fence(stored_manifest, self.epoch_claim).await?;
         let (wal_writer, wal_observer) = if DbInner::wal_enabled_in_options(&self.settings) {
             let wal_observer = wal_writer.observer();
             (Some(wal_writer), wal_observer)
@@ -771,23 +759,6 @@ impl<P: Into<Path>> DbBuilder<P> {
             self.write_runtime.as_ref().unwrap_or(&tokio_handle),
         )?;
 
-        // Selects the store a background component (compactor, GC) reads and
-        // writes through, before the component wraps it in its own retry and
-        // instrumentation layer.
-        //
-        // When the component runs against the DB's own store (the auto from
-        // settings path, or a caller-supplied builder holding a clone of the
-        // DB's store) and object store caching is configured, the DB's cache
-        // instance is shared. A different caller-supplied store is used as
-        // given (e.g. a custom compaction reader takes effect instead of being
-        // silently ignored) and stays cacheless.
-        let background_component_store = |raw_store: Arc<dyn ObjectStore>| -> Arc<dyn ObjectStore> {
-            match &cached_object_store {
-                Some(cached) if Arc::ptr_eq(&raw_store, &self.main_object_store) => cached.clone(),
-                _ => raw_store,
-            }
-        };
-
         // The compactor reads/writes through the object store held by its
         // builder: the DB's own store on the auto from settings path, or the
         // store the caller passed to their own `CompactorBuilder`.
@@ -803,7 +774,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             builder = builder.with_fp_registry(self.fp_registry.clone());
 
             let compactor_main_object_store = wrap_object_store(
-                background_component_store(builder.main_object_store.clone()),
+                builder.main_object_store.clone(),
                 ObjectStoreComponent::Compactor,
                 ObjectStoreType::Main,
             );
@@ -839,8 +810,7 @@ impl<P: Into<Path>> DbBuilder<P> {
             }
         }
 
-        // Same store selection as the compactor above. Sharing the DB's cache
-        // also means an SST deleted by the GC has its cache entries evicted.
+        // Same store selection as the compactor above.
         let gc_builder = self.gc_builder.or_else(|| {
             self.settings
                 .garbage_collector_options
@@ -857,7 +827,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 .metric_level
                 .or(Some(self.settings.metric_level));
             let gc_object_store = wrap_object_store(
-                background_component_store(gc_builder.main_object_store.clone()),
+                gc_builder.main_object_store.clone(),
                 ObjectStoreComponent::Gc,
                 ObjectStoreType::Main,
             );
@@ -912,13 +882,6 @@ impl<P: Into<Path>> DbBuilder<P> {
         // Replay WAL
         inner.replay_wal(replay_iterator).await?;
 
-        // Preload cache if enabled
-        if let Some(cached_obj_store) = cached_object_store {
-            inner
-                .preload_cache(&cached_obj_store, &path_resolver)
-                .await?;
-        }
-
         // Create and return the Db instance
         Ok(Db {
             inner,
@@ -937,6 +900,7 @@ pub struct AdminBuilder<P: Into<Path>> {
     wal_admin: Option<Arc<dyn WalAdmin>>,
     system_clock: Arc<dyn SystemClock>,
     rand: Arc<DbRand>,
+    metrics_recorder: Arc<dyn MetricsRecorder>,
     object_store_max_retries: Option<u32>,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
@@ -954,12 +918,22 @@ impl<P: Into<Path>> AdminBuilder<P> {
             wal_admin: None,
             system_clock: Arc::new(DefaultSystemClock::new()),
             rand: Arc::new(DbRand::default()),
+            metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
             object_store_max_retries: None,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
             merge_operator: None,
             block_transformer: None,
         }
+    }
+
+    /// Sets the metrics recorder for admin requests and delegated maintenance tasks.
+    ///
+    /// Direct requests use the `admin` component label. GC and compactor requests
+    /// use their own component labels. The default recorder discards all metrics.
+    pub fn with_metrics_recorder(mut self, recorder: Arc<dyn MetricsRecorder>) -> Self {
+        self.metrics_recorder = recorder;
+        self
     }
 
     /// Sets the system clock to use for administrative functions.
@@ -991,6 +965,14 @@ impl<P: Into<Path>> AdminBuilder<P> {
         self
     }
 
+    /// Sets the maximum number of wrapper-level retries for each of this admin's
+    /// object-store operations, on top of the `object_store` client's own HTTP
+    /// retries. Without it, transient errors are retried indefinitely.
+    pub fn with_object_store_max_retries(mut self, max_retries: u32) -> Self {
+        self.object_store_max_retries = Some(max_retries);
+        self
+    }
+
     /// Sets the compaction filter supplier for the compactor run by this admin.
     ///
     /// When running a standalone compactor via [`Admin::run_compactor`], ensure it is
@@ -1019,36 +1001,46 @@ impl<P: Into<Path>> AdminBuilder<P> {
 
     /// Builds and returns an Admin instance.
     pub fn build(self) -> Admin {
-        // Store the raw object stores here. Admin wraps them in a
-        // `RetryingObjectStore` per-operation (see `Admin::retrying_store`)
-        // rather than at build time, because several admin operations delegate
-        // to sub-builders (compactor/GC) that add their own retry layer, and
-        // wrapping here would double-wrap them.
-        let main_object_store = self.main_object_store;
-        let wal_object_store = self
-            .wal_object_store
-            .clone()
-            .unwrap_or_else(|| main_object_store.clone());
-        let wal_admin = self.wal_admin.unwrap_or_else(|| {
-            let retrying_object_store = Arc::new(RetryingObjectStore::new(
-                wal_object_store.clone(),
+        // Keep raw stores for delegated tasks, which add their own wrappers.
+        let recorder =
+            MetricsRecorderHelper::new(self.metrics_recorder.clone(), Default::default());
+        let retrying_main_object_store = instrumented_retrying_object_store(
+            self.main_object_store.clone(),
+            &recorder,
+            ObjectStoreComponent::Admin,
+            ObjectStoreType::Main,
+            self.rand.clone(),
+            self.system_clock.clone(),
+            self.object_store_max_retries,
+        );
+        let wal = if let Some(admin) = self.wal_admin {
+            AdminWal::Custom(admin)
+        } else {
+            let store = instrumented_retrying_object_store(
+                self.wal_object_store
+                    .clone()
+                    .unwrap_or_else(|| self.main_object_store.clone()),
+                &recorder,
+                ObjectStoreComponent::Admin,
+                ObjectStoreType::Wal,
                 self.rand.clone(),
                 self.system_clock.clone(),
                 self.object_store_max_retries,
-            ));
-            Arc::new(SlateDbWalAdmin::new(
-                retrying_object_store,
+            );
+            AdminWal::BuiltIn(Arc::new(SlateDbWalAdmin::new(
+                store,
                 Arc::new(FailPointRegistry::new()),
-            ))
-        });
+            )))
+        };
         Admin {
             path: self.path.into(),
-            main_object_store,
+            main_object_store: self.main_object_store,
             wal_object_store: self.wal_object_store,
-            wal_admin,
+            wal,
+            retrying_main_object_store,
             system_clock: self.system_clock,
             rand: self.rand,
-            object_store_max_retries: self.object_store_max_retries,
+            metrics_recorder: self.metrics_recorder,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: self.compaction_filter_supplier,
             merge_operator: self.merge_operator,
@@ -1263,6 +1255,7 @@ pub struct CompactorBuilder<P: Into<Path>> {
     options: CompactorOptions,
     scheduler_supplier: Option<Arc<dyn CompactionSchedulerSupplier>>,
     scheduler: Option<Arc<dyn CompactionScheduler + Send + Sync>>,
+    expected_epoch: Option<u64>,
     rand: Arc<DbRand>,
     metrics_recorder: Arc<dyn MetricsRecorder>,
     system_clock: Arc<dyn SystemClock>,
@@ -1287,6 +1280,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             options: CompactorOptions::default(),
             scheduler_supplier: None,
             scheduler: None,
+            expected_epoch: None,
             rand: Arc::new(DbRand::default()),
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
             system_clock: Arc::new(DefaultSystemClock::default()),
@@ -1310,6 +1304,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             options: self.options,
             scheduler_supplier: self.scheduler_supplier,
             scheduler: self.scheduler,
+            expected_epoch: self.expected_epoch,
             rand: self.rand,
             metrics_recorder: self.metrics_recorder,
             system_clock: self.system_clock,
@@ -1335,6 +1330,17 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     /// Sets the options to use for the compactor.
     pub fn with_options(mut self, options: CompactorOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Attempts to claim compactor epoch `expected_epoch + 1`.
+    ///
+    /// If a different compactor epoch is observed, startup fails with
+    /// [`crate::CloseReason::Fenced`]. Writer epoch changes are tolerated.
+    /// Without this option, startup retries claims against newer compactors.
+    /// `expected_epoch` must be less than `u64::MAX`.
+    pub fn with_expected_epoch(mut self, expected_epoch: u64) -> Self {
+        self.expected_epoch = Some(expected_epoch);
         self
     }
 
@@ -1471,14 +1477,6 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             block_alignment: self.sst_block_alignment,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
-            retrying_main_object_store,
-            sst_format,
-            path,
-            None,
-            TableStoreKind::Compactor,
-            BlockCachePolicy::default(),
-        ));
 
         let scheduler_supplier = self
             .scheduler_supplier
@@ -1487,9 +1485,12 @@ impl<P: Into<Path>> CompactorBuilder<P> {
         Compactor::new(
             manifest_store,
             compactions_store,
-            table_store,
+            retrying_main_object_store,
+            sst_format,
+            path,
             self.options,
             scheduler_supplier,
+            self.expected_epoch,
             self.compaction_runtime,
             self.rand,
             &recorder,
@@ -1536,6 +1537,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             stats.clone(),
             self.system_clock.clone(),
             recorder.clone(),
+            self.expected_epoch,
         )
         .await?;
         let worker = options.worker.clone().map(|worker_options| {
@@ -1691,18 +1693,43 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
     }
 
     pub async fn build(self) -> Result<CompactionWorker, crate::Error> {
-        if self.sst_block_alignment && self.options.compression_codec.is_some() {
-            return Err(SlateDBError::InvalidConfiguration(
-                "sst_block_alignment cannot be combined with compression_codec".into(),
-            )
-            .into());
-        }
+        validate_block_alignment(self.sst_block_alignment, self.options.compression_codec)?;
         let path: Path = self.path.into();
-        let manifest_store = Arc::new(ManifestStore::new(&path, self.main_object_store.clone()));
-        let compactions_store =
-            Arc::new(CompactionsStore::new(&path, self.main_object_store.clone()));
-        let table_store = Arc::new(TableStore::new(
+        let recorder = MetricsRecorderHelper::new(
+            self.metrics_recorder,
+            self.options.metric_level.unwrap_or_default(),
+        );
+        let retrying_main_object_store = instrumented_retrying_object_store(
             self.main_object_store,
+            &recorder,
+            ObjectStoreComponent::Compactor,
+            ObjectStoreType::Main,
+            self.rand.clone(),
+            self.system_clock.clone(),
+            self.options.object_store_max_retries,
+        );
+        let manifest_store = Arc::new(ManifestStore::new(
+            &path,
+            retrying_main_object_store.clone(),
+        ));
+        let compactions_store = Arc::new(CompactionsStore::new(
+            &path,
+            retrying_main_object_store.clone(),
+        ));
+        // Resolve SSTs borrowed from other databases (clones/unions). The
+        // external_dbs list is only written when the clone or union manifest is
+        // created and only shrinks afterwards, so a snapshot taken at startup
+        // covers every SST a later compaction job can reference.
+        let external_ssts =
+            match StoredManifest::try_load(manifest_store.clone(), self.system_clock.clone())
+                .await?
+            {
+                Some(manifest) => manifest.manifest().external_ssts(),
+                None => HashMap::new(),
+            };
+        let path_resolver = PathResolver::new_with_external_ssts(path, external_ssts);
+        let table_store = Arc::new(TableStore::new_with_fp_registry(
+            retrying_main_object_store,
             SsTableFormat {
                 filter_policies: self.filter_policies.clone(),
                 block_transformer: self.block_transformer.clone(),
@@ -1712,15 +1739,12 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
                 block_alignment: self.sst_block_alignment,
                 ..SsTableFormat::default()
             },
-            path,
+            path_resolver,
+            self.fp_registry.clone(),
             None,
             TableStoreKind::Compactor,
             BlockCachePolicy::default(),
         ));
-        let recorder = MetricsRecorderHelper::new(
-            self.metrics_recorder,
-            self.options.metric_level.unwrap_or_default(),
-        );
         let stats = Arc::new(CompactionStats::new(&recorder));
         let worker_runtime = self.worker_runtime.unwrap_or_else(Handle::current);
         let options = Arc::new(self.options);
@@ -1982,24 +2006,8 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
         );
         // TODO: proper URI generation, for now it works just as a flag
         let wal_object_store_uri = self.wal_object_store.as_ref().map(|_| String::new());
-        // Set up the object store with optional caching from the reader
-        // options, with the cache under the retry and instrumentation layers,
-        // matching a caller-built [`CachedObjectStore`] passed to the reader.
-        let maybe_cached = CachedObjectStore::from_config(
-            self.object_store.clone(),
-            &self.options.object_store_cache_options,
-            &recorder,
-            self.system_clock.clone(),
-            self.rand.clone(),
-        )
-        .await?;
-        let maybe_cached_object_store: Arc<dyn ObjectStore> = match &maybe_cached {
-            Some(cached) => Arc::clone(cached) as Arc<dyn ObjectStore>,
-            None => self.object_store.clone(),
-        };
-
         let retrying_object_store = instrumented_retrying_object_store(
-            maybe_cached_object_store,
+            self.object_store,
             &recorder,
             ObjectStoreComponent::Reader,
             ObjectStoreType::Main,
@@ -2067,7 +2075,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             block_transformer: self.block_transformer,
             ..SsTableFormat::default()
         };
-        let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
+        let path_resolver = PathResolver::new_with_external_ssts(path, external_ssts);
         let fp_registry = Arc::new(FailPointRegistry::new());
         let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_object_store,
@@ -2086,7 +2094,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             TableStoreKind::Reader,
         ));
 
-        let reader = DbReader::open_internal(
+        DbReader::open_internal(
             manifest_store,
             table_store,
             wal_store,
@@ -2100,13 +2108,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             recorder,
         )
         .await
-        .map_err(crate::Error::from)?;
-
-        if let Some(cached) = &maybe_cached {
-            reader.preload_cache(cached, path).await?;
-        }
-
-        Ok(reader)
+        .map_err(crate::Error::from)
     }
 }
 
@@ -2387,18 +2389,20 @@ pub(crate) fn default_meta_cache() -> Option<Arc<dyn DbCache>> {
 
 #[cfg(test)]
 mod tests {
-    use crate::cached_object_store::CachedObjectStore;
-    use crate::compactions_store::{CompactionsStore, StoredCompactions};
-    use crate::config::{CompactorOptions, GarbageCollectorOptions, MetricLevel, Settings};
+    use crate::config::{
+        CompactionWorkerOptions, CompactorOptions, EpochClaim, GarbageCollectorOptions,
+        MetricLevel, Settings,
+    };
     use crate::error::ErrorKind;
     use crate::garbage_collector::stats::GC_COUNT;
     use crate::instrumented_object_store::stats::REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT;
     use crate::manifest::store::{ManifestStore, StoredManifest};
-    use crate::manifest::ManifestCore;
+    use crate::test_utils::FlakyObjectStore;
     use crate::wal::test_utils::FakeWalWriter;
     use crate::wal::{
         WalError, WalIterator, WalRows, WriterInit, WriterInitResult, WriterManifest,
     };
+    use crate::CompactionWorkerBuilder;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::ObjectStore;
@@ -2462,6 +2466,110 @@ mod tests {
         let counter = helper.counter(name).level(MetricLevel::Debug).register();
         counter.increment(1);
         assert_eq!(lookup_metric(recorder, name), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_expected_writer_epoch_returns_closed_fenced() {
+        let result = crate::Db::builder("epoch-mismatch", Arc::new(InMemory::new()))
+            .with_epoch_claim(EpochClaim::ExpectCurrent(1))
+            .build()
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == ErrorKind::Closed(crate::CloseReason::Fenced)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_assigned_writer_epoch_fences_writers_with_lower_epochs() {
+        let path = "test_assigned_writer_epoch_fences_writers_with_lower_epochs";
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
+        let open = |epoch: u64| {
+            crate::Db::builder(path, object_store.clone())
+                .with_epoch_claim(EpochClaim::AssignIfGreater(epoch))
+                .build()
+        };
+
+        // The assigned epoch can skip values.
+        let db1 = open(7).await.unwrap();
+        let manifest = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(manifest.writer_epoch(), 7);
+        db1.put(b"k1", b"v1")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+
+        // A claim fails if the epoch is not greater than the stored epoch.
+        for epoch in [3, 7] {
+            let result = open(epoch).await;
+            assert!(matches!(
+                result,
+                Err(error) if error.kind() == ErrorKind::Closed(crate::CloseReason::Fenced)
+            ));
+        }
+        db1.put(b"k2", b"v2")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+
+        // A greater epoch fences the current writer.
+        let db2 = open(9).await.unwrap();
+        let manifest = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(manifest.writer_epoch(), 9);
+        let result = match db1.put(b"k3", b"v3").await {
+            Ok(handle) => handle.await_durable().await,
+            Err(error) => Err(error),
+        };
+        assert_eq!(
+            result.unwrap_err().kind(),
+            ErrorKind::Closed(crate::CloseReason::Fenced)
+        );
+        assert_eq!(db2.get(b"k1").await.unwrap().as_deref(), Some(&b"v1"[..]));
+        assert_eq!(db2.get(b"k2").await.unwrap().as_deref(), Some(&b"v2"[..]));
+        db2.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_failed_writer_epoch_claim_does_not_init_wal_writer() {
+        let path = "test_failed_writer_epoch_claim_does_not_init_wal_writer";
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = crate::Db::builder(path, object_store.clone())
+            .with_epoch_claim(EpochClaim::AssignIfGreater(7))
+            .build()
+            .await
+            .unwrap();
+
+        // A writer that does not own the epoch must not fence the WAL.
+        for epoch in [0, 3, 7] {
+            let called = Arc::new(AtomicBool::new(false));
+            let result = crate::Db::builder(path, object_store.clone())
+                .with_epoch_claim(EpochClaim::AssignIfGreater(epoch))
+                .with_wal_writer(Box::new(RecordingWriterInit {
+                    called: Arc::clone(&called),
+                }))
+                .build()
+                .await;
+            assert!(matches!(
+                result,
+                Err(error) if error.kind() == ErrorKind::Closed(crate::CloseReason::Fenced)
+            ));
+            assert!(!called.load(Ordering::Relaxed));
+        }
+
+        // The failed claims do not fence the current writer.
+        db.put(b"k1", b"v1")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        db.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -2839,106 +2947,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_object_store_cache_does_not_cache_metadata_store_reads() {
-        let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
-        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = Path::from("test_object_store_cache_does_not_cache_metadata_store_reads");
-        let manifest_store = Arc::new(ManifestStore::new(&path, object_store.clone()));
-        StoredManifest::create_new_db(
-            manifest_store,
-            ManifestCore::new(),
-            Arc::new(DefaultSystemClock::new()),
-        )
-        .await
-        .expect("failed to seed manifest");
-        let compactions_store = Arc::new(CompactionsStore::new(&path, object_store.clone()));
-        StoredCompactions::create(compactions_store, 0)
-            .await
-            .expect("failed to seed compactions");
-
-        let cache_dir = tempfile::Builder::new()
-            .prefix("metadata_store_cache_test_")
-            .tempdir()
-            .expect("failed to create cache dir");
-        let cache_path = cache_dir.path().to_path_buf();
-        let settings = Settings {
-            garbage_collector_options: None,
-            ..Settings::default()
-        };
-        let cached_store = CachedObjectStore::builder(cache_path.clone(), object_store)
-            .with_part_size_bytes(1024)
-            .build()
-            .await
-            .expect("failed to build cached store");
-
-        let db = crate::Db::builder(path.clone(), cached_store)
-            .with_settings(settings)
-            .with_metrics_recorder(metrics_recorder.clone())
-            .build()
-            .await
-            .expect("failed to build db");
-
-        let cached_db_path = cache_path.join(path.as_ref());
-        assert!(!cached_db_path.join("manifest").exists());
-        assert!(!cached_db_path.join("compactions").exists());
-        assert!(!cached_db_path.join("gc").exists());
-
-        db.close().await.expect("failed to close db");
-    }
-
-    #[tokio::test]
-    async fn test_settings_configured_object_store_cache() {
-        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = Path::from("test_settings_configured_object_store_cache");
-
-        // Seed an L0 SST without any cache configured.
-        let db = crate::Db::builder(path.clone(), object_store.clone())
+    async fn test_compaction_worker_builder_uses_instrumented_retrying_object_store() {
+        // given: an initialized database, and a worker store whose first two
+        // `list` calls fail transiently
+        let path = "test_compaction_worker_builder_uses_instrumented_retrying_object_store";
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = crate::Db::builder(path, inner.clone())
             .with_settings(Settings {
+                compactor_options: None,
                 garbage_collector_options: None,
                 ..Settings::default()
             })
             .build()
             .await
             .expect("failed to build db");
-        db.put(b"k1", b"v1").await.expect("failed to put");
-        db.flush().await.expect("failed to flush");
         db.close().await.expect("failed to close db");
+        let flaky = Arc::new(FlakyObjectStore::new(inner.clone(), 0).with_list_failures(2, 0));
 
-        // Reopen with the cache configured through Settings and preload on.
-        let cache_dir = tempfile::Builder::new()
-            .prefix("settings_cache_test_")
-            .tempdir()
-            .expect("failed to create cache dir");
-        let cache_path = cache_dir.path().to_path_buf();
-        let mut settings = Settings {
-            garbage_collector_options: None,
-            ..Settings::default()
-        };
-        settings.object_store_cache_options.root_folder = Some(cache_path.clone());
-        settings.object_store_cache_options.part_size_bytes = 1024;
-        settings
-            .object_store_cache_options
-            .preload_disk_cache_on_startup = Some(crate::config::PreloadLevel::AllSst);
+        // when: a worker with a retry bound of 1 loads the manifest
+        let bounded = CompactionWorkerBuilder::new(path, flaky.clone())
+            .with_options(CompactionWorkerOptions {
+                object_store_max_retries: Some(1),
+                ..CompactionWorkerOptions::default()
+            })
+            .build()
+            .await;
 
-        let db = crate::Db::builder(path.clone(), object_store)
-            .with_settings(settings)
+        // then: it gives up after one retry
+        assert!(bounded.is_err(), "bounded worker build should fail");
+        assert_eq!(flaky.list_attempts(), 2);
+
+        // when: a worker with default (unbounded) retries loads the manifest
+        let flaky = Arc::new(FlakyObjectStore::new(inner, 0).with_list_failures(2, 0));
+        let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
+        let _worker = CompactionWorkerBuilder::new(path, flaky.clone())
+            .with_metrics_recorder(metrics_recorder.clone())
             .build()
             .await
-            .expect("failed to build db");
+            .expect("unbounded worker build should retry past transient failures");
 
-        // The preload populated the cache with the compacted SST's parts.
-        let cached_db_path = cache_path.join(path.as_ref());
-        let cached_compacted = std::fs::read_dir(cached_db_path.join("compacted"))
-            .expect("expected cached compacted dir")
-            .count();
-        assert!(cached_compacted > 0);
-        assert!(!cached_db_path.join("manifest").exists());
-
-        assert_eq!(
-            db.get(b"k1").await.expect("failed to get").as_deref(),
-            Some(b"v1".as_ref())
-        );
-        db.close().await.expect("failed to close db");
+        // then: it retries past both failures and records the I/O under the
+        // compactor's object-store metric labels
+        assert_eq!(flaky.list_attempts(), 3);
+        assert!(lookup_metric_with_labels(
+            &metrics_recorder,
+            OBJECT_STORE_REQUEST_COUNT,
+            &object_store_labels("compactor", "main", "get", "list"),
+        )
+        .is_some_and(|count| count > 0));
     }
 
     // Not a `#[tokio::test]`: the caller has to own both runtimes.
@@ -3015,5 +3071,187 @@ mod tests {
         let worker = admin.compaction_worker_builder(CompactionWorkerOptions::default());
         assert!(worker.merge_operator.is_some());
         assert!(worker.block_transformer.is_some());
+    }
+
+    /// Paths of the clone chain A -> B -> C built by [`build_clone_chain`].
+    const CHAIN_A: &str = "clone_chain/a";
+    const CHAIN_B: &str = "clone_chain/b";
+    const CHAIN_C: &str = "clone_chain/c";
+
+    fn no_background_tasks() -> Settings {
+        Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            ..Settings::default()
+        }
+    }
+
+    async fn put_and_flush_l0(db: &crate::Db, key: &[u8]) {
+        db.put(key, key).await.expect("failed to put");
+        db.flush_with_options(crate::config::FlushOptions {
+            flush_type: crate::config::FlushType::MemTable,
+        })
+        .await
+        .expect("failed to flush memtable");
+    }
+
+    async fn write_l0(path: &str, object_store: Arc<dyn ObjectStore>, key: &[u8]) {
+        let db = crate::Db::builder(path, object_store)
+            .with_settings(no_background_tasks())
+            .build()
+            .await
+            .expect("failed to build db");
+        put_and_flush_l0(&db, key).await;
+        db.close().await.expect("failed to close db");
+    }
+
+    async fn clone_db(parent: &str, child: &str, object_store: Arc<dyn ObjectStore>) {
+        super::CloneBuilder::new(
+            Path::from(child),
+            crate::CloneSourceSpec::new(Path::from(parent)),
+            object_store,
+        )
+        .build()
+        .await
+        .expect("failed to clone db");
+    }
+
+    /// Builds the clone chain A -> B -> C, leaving C with one L0 owned by A
+    /// and one owned by B, both borrowed.
+    async fn build_clone_chain(object_store: Arc<dyn ObjectStore>) {
+        write_l0(CHAIN_A, object_store.clone(), b"a").await;
+        clone_db(CHAIN_A, CHAIN_B, object_store.clone()).await;
+        write_l0(CHAIN_B, object_store.clone(), b"b").await;
+        clone_db(CHAIN_B, CHAIN_C, object_store).await;
+    }
+
+    /// Compacts once C holds its own L0 plus the two it borrows.
+    fn compact_all_three_l0s() -> Arc<crate::test_utils::OnDemandCompactionSchedulerSupplier> {
+        Arc::new(crate::test_utils::OnDemandCompactionSchedulerSupplier::new(
+            Arc::new(|state| state.manifest().core().tree.l0.len() >= 3),
+        ))
+    }
+
+    async fn await_l0_compacted(path: &str, object_store: Arc<dyn ObjectStore>, context: &str) {
+        let manifest_store = Arc::new(ManifestStore::new(&Path::from(path), object_store));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let manifest = StoredManifest::load(
+                    manifest_store.clone(),
+                    Arc::new(DefaultSystemClock::new()),
+                )
+                .await
+                .expect("failed to load manifest");
+                let tree = &manifest.manifest().core.tree;
+                if tree.l0.is_empty() && !tree.compacted.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{context} did not compact the borrowed L0s"));
+    }
+
+    async fn assert_chain_keys_readable(db: &crate::Db) {
+        for key in [b"a", b"b", b"c"] {
+            assert_eq!(
+                db.get(key).await.expect("failed to get").as_deref(),
+                Some(key.as_ref())
+            );
+        }
+    }
+
+    /// A standalone worker built by `CompactionWorkerBuilder` must resolve SSTs
+    /// that a clone borrows from its ancestors. The chain A -> B -> C leaves C
+    /// with L0s owned by A, B and C, so compacting C reads from all three.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_compaction_worker_builder_resolves_ssts_borrowed_through_clone_chain() {
+        use crate::config::CompactionWorkerOptions;
+        use crate::{CompactionWorkerBuilder, CompactorBuilder};
+        use std::time::Duration;
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        build_clone_chain(object_store.clone()).await;
+
+        // The worker snapshots C's external SST mapping when it is built.
+        let worker = CompactionWorkerBuilder::new(CHAIN_C, object_store.clone())
+            .with_options(CompactionWorkerOptions {
+                compactions_poll_interval: Duration::from_millis(50),
+                ..CompactionWorkerOptions::default()
+            })
+            .build()
+            .await
+            .expect("failed to build compaction worker");
+        worker.start().expect("failed to start compaction worker");
+
+        // C's coordinator has no embedded worker, so every job runs on the
+        // standalone worker.
+        let coordinator = CompactorBuilder::new(CHAIN_C, object_store.clone())
+            .with_options(CompactorOptions {
+                poll_interval: Duration::from_millis(50),
+                worker: None,
+                ..CompactorOptions::default()
+            })
+            .with_scheduler_supplier(compact_all_three_l0s());
+        let db = crate::Db::builder(CHAIN_C, object_store.clone())
+            .with_settings(Settings {
+                garbage_collector_options: None,
+                ..Settings::default()
+            })
+            .with_compactor_builder(coordinator)
+            .build()
+            .await
+            .expect("failed to build db");
+        put_and_flush_l0(&db, b"c").await;
+
+        await_l0_compacted(CHAIN_C, object_store, "standalone worker").await;
+        assert_chain_keys_readable(&db).await;
+
+        worker
+            .stop()
+            .await
+            .expect("failed to stop compaction worker");
+        db.close().await.expect("failed to close db");
+    }
+
+    /// A standalone `Compactor` built by `CompactorBuilder` runs its jobs on
+    /// an in-process worker, whose table store must also resolve SSTs the
+    /// clone borrows from its ancestors.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_compactor_builder_resolves_ssts_borrowed_through_clone_chain() {
+        use crate::config::CompactionWorkerOptions;
+        use crate::CompactorBuilder;
+        use std::time::Duration;
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        build_clone_chain(object_store.clone()).await;
+
+        let db = crate::Db::builder(CHAIN_C, object_store.clone())
+            .with_settings(no_background_tasks())
+            .build()
+            .await
+            .expect("failed to build db");
+        put_and_flush_l0(&db, b"c").await;
+
+        // The compactor snapshots C's external SST mapping when it starts.
+        let compactor = CompactorBuilder::new(CHAIN_C, object_store.clone())
+            .with_options(CompactorOptions {
+                poll_interval: Duration::from_millis(50),
+                worker: Some(CompactionWorkerOptions {
+                    compactions_poll_interval: Duration::from_millis(50),
+                    ..CompactionWorkerOptions::default()
+                }),
+                ..CompactorOptions::default()
+            })
+            .with_scheduler_supplier(compact_all_three_l0s())
+            .build();
+        compactor.start().await.expect("failed to start compactor");
+
+        await_l0_compacted(CHAIN_C, object_store, "standalone compactor").await;
+        assert_chain_keys_readable(&db).await;
+
+        compactor.stop().await.expect("failed to stop compactor");
+        db.close().await.expect("failed to close db");
     }
 }

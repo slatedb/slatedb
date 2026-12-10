@@ -367,6 +367,7 @@ func init() {
 	FfiConverterMergeOperatorINSTANCE.register()
 	FfiConverterMetricsRecorderINSTANCE.register()
 	FfiConverterPrefixExtractorINSTANCE.register()
+	FfiConverterSegmentFilterINSTANCE.register()
 	FfiConverterUpDownCounterINSTANCE.register()
 	uniffiCheckChecksums()
 }
@@ -1176,6 +1177,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_db_subscribe()
+		})
+		if checksum != 46380 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_db_subscribe: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_db_warm_sst()
 		})
 		if checksum != 54684 {
@@ -1311,6 +1321,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_dbreader_subscribe()
+		})
+		if checksum != 15162 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbreader_subscribe: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_dbreader_warm_sst()
 		})
 		if checksum != 4708 {
@@ -1388,6 +1407,24 @@ func uniffiCheckChecksums() {
 		if checksum != 63293 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbsnapshot_scan_with_options: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_dbstatussubscription_status()
+		})
+		if checksum != 62016 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbstatussubscription_status: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_dbstatussubscription_wait_for_change()
+		})
+		if checksum != 43939 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbstatussubscription_wait_for_change: UniFFI API checksum mismatch")
 		}
 	}
 	{
@@ -1806,9 +1843,81 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_build()
+		})
+		if checksum != 57296 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_build: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_compactions_poll_interval_ms()
+		})
+		if checksum != 4026 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_compactions_poll_interval_ms: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_download_concurrency()
+		})
+		if checksum != 45688 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_download_concurrency: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_max_retries()
+		})
+		if checksum != 23222 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_max_retries: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_remote_scan_interval_ms()
+		})
+		if checksum != 61264 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_remote_scan_interval_ms: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_segment_filter()
+		})
+		if checksum != 32830 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_segment_filter: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_system_clock()
+		})
+		if checksum != 48371 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_objectstoremirrorbuilder_with_system_clock: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_segmentfilter_should_mirror()
+		})
+		if checksum != 28417 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_segmentfilter_should_mirror: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_settings_set()
 		})
-		if checksum != 16989 {
+		if checksum != 6264 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_settings_set: UniFFI API checksum mismatch")
 		}
@@ -1856,6 +1965,15 @@ func uniffiCheckChecksums() {
 		if checksum != 58549 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_writebatch_delete: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_writebatch_extend()
+		})
+		if checksum != 14172 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_writebatch_extend: UniFFI API checksum mismatch")
 		}
 	}
 	{
@@ -2049,6 +2167,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_constructor_objectstore_resolve_with_options()
+		})
+		if checksum != 20386 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_constructor_objectstore_resolve_with_options: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_constructor_objectstorebuilder_from_env()
 		})
 		if checksum != 25402 {
@@ -2072,6 +2199,15 @@ func uniffiCheckChecksums() {
 		if checksum != 39759 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_constructor_objectstorebuilder_new: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_constructor_objectstoremirrorbuilder_new()
+		})
+		if checksum != 51934 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_constructor_objectstoremirrorbuilder_new: UniFFI API checksum mismatch")
 		}
 	}
 	{
@@ -4147,6 +4283,8 @@ type DbInterface interface {
 	// Returns the latest database status snapshot, including the segment
 	// prefixes (RFC-0024) live as of the snapshot (see [`DbStatus::segments`]).
 	Status() DbStatus
+	// Subscribes to durability and lifecycle changes.
+	Subscribe() *DbStatusSubscription
 	// Warms selected cache content for one SST.
 	//
 	// Returns `Err` on the first failing target. If no block cache is
@@ -4941,6 +5079,16 @@ func (_self *Db) Status() DbStatus {
 			inner: C.uniffi_slatedb_uniffi_fn_method_db_status(
 				_pointer, _uniffiStatus),
 		}
+	}))
+}
+
+// Subscribes to durability and lifecycle changes.
+func (_self *Db) Subscribe() *DbStatusSubscription {
+	_pointer := _self.ffiObject.incrementPointer("*Db")
+	defer _self.ffiObject.decrementPointer()
+	return FfiConverterDbStatusSubscriptionINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint64_t {
+		return C.uniffi_slatedb_uniffi_fn_method_db_subscribe(
+			_pointer, _uniffiStatus)
 	}))
 }
 
@@ -5776,6 +5924,8 @@ type DbReaderInterface interface {
 	Shutdown() error
 	// Returns the latest reader status snapshot.
 	Status() DbStatus
+	// Subscribes to durability and lifecycle changes.
+	Subscribe() *DbStatusSubscription
 	// Warms selected cache content for one SST.
 	//
 	// Returns `Err` on the first failing target. If no block cache is
@@ -6190,6 +6340,16 @@ func (_self *DbReader) Status() DbStatus {
 			inner: C.uniffi_slatedb_uniffi_fn_method_dbreader_status(
 				_pointer, _uniffiStatus),
 		}
+	}))
+}
+
+// Subscribes to durability and lifecycle changes.
+func (_self *DbReader) Subscribe() *DbStatusSubscription {
+	_pointer := _self.ffiObject.incrementPointer("*DbReader")
+	defer _self.ffiObject.decrementPointer()
+	return FfiConverterDbStatusSubscriptionINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint64_t {
+		return C.uniffi_slatedb_uniffi_fn_method_dbreader_subscribe(
+			_pointer, _uniffiStatus)
 	}))
 }
 
@@ -6934,6 +7094,124 @@ func LowerToExternalDbSnapshot(value *DbSnapshot) uint64 {
 type FfiDestroyerDbSnapshot struct{}
 
 func (_ FfiDestroyerDbSnapshot) Destroy(value *DbSnapshot) {
+	value.Destroy()
+}
+
+// A subscription to database status changes.
+type DbStatusSubscriptionInterface interface {
+	// Returns the current status.
+	Status() DbStatus
+	// Waits for durability to advance or for the database to close.
+	// Returns None when the timeout expires.
+	WaitForChange(durableSeq uint64, timeoutMs uint32) (*DbStatus, error)
+}
+
+// A subscription to database status changes.
+type DbStatusSubscription struct {
+	ffiObject FfiObject
+}
+
+// Returns the current status.
+func (_self *DbStatusSubscription) Status() DbStatus {
+	_pointer := _self.ffiObject.incrementPointer("*DbStatusSubscription")
+	defer _self.ffiObject.decrementPointer()
+	return FfiConverterDbStatusINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) RustBufferI {
+		return GoRustBuffer{
+			inner: C.uniffi_slatedb_uniffi_fn_method_dbstatussubscription_status(
+				_pointer, _uniffiStatus),
+		}
+	}))
+}
+
+// Waits for durability to advance or for the database to close.
+// Returns None when the timeout expires.
+func (_self *DbStatusSubscription) WaitForChange(durableSeq uint64, timeoutMs uint32) (*DbStatus, error) {
+	_pointer := _self.ffiObject.incrementPointer("*DbStatusSubscription")
+	defer _self.ffiObject.decrementPointer()
+	res, err := uniffiRustCallAsync[*Error](
+		FfiConverterErrorINSTANCE,
+		// completeFn
+		func(handle C.uint64_t, status *C.RustCallStatus) RustBufferI {
+			res := C.ffi_slatedb_uniffi_rust_future_complete_rust_buffer(handle, status)
+			return GoRustBuffer{
+				inner: res,
+			}
+		},
+		// liftFn
+		func(ffi RustBufferI) *DbStatus {
+			return FfiConverterOptionalDbStatusINSTANCE.Lift(ffi)
+		},
+		C.uniffi_slatedb_uniffi_fn_method_dbstatussubscription_wait_for_change(
+			_pointer, FfiConverterUint64INSTANCE.Lower(durableSeq), FfiConverterUint32INSTANCE.Lower(timeoutMs)),
+		// pollFn
+		func(handle C.uint64_t, continuation C.UniffiRustFutureContinuationCallback, data C.uint64_t) {
+			C.ffi_slatedb_uniffi_rust_future_poll_rust_buffer(handle, continuation, data)
+		},
+		// freeFn
+		func(handle C.uint64_t) {
+			C.ffi_slatedb_uniffi_rust_future_free_rust_buffer(handle)
+		},
+	)
+
+	if err == nil {
+		return res, nil
+	}
+
+	return res, err
+}
+func (object *DbStatusSubscription) Destroy() {
+	runtime.SetFinalizer(object, nil)
+	object.ffiObject.destroy()
+}
+
+type FfiConverterDbStatusSubscription struct{}
+
+var FfiConverterDbStatusSubscriptionINSTANCE = FfiConverterDbStatusSubscription{}
+
+func (c FfiConverterDbStatusSubscription) Lift(handle C.uint64_t) *DbStatusSubscription {
+	result := &DbStatusSubscription{
+		newFfiObject(
+			handle,
+			func(handle C.uint64_t, status *C.RustCallStatus) C.uint64_t {
+				return C.uniffi_slatedb_uniffi_fn_clone_dbstatussubscription(handle, status)
+			},
+			func(handle C.uint64_t, status *C.RustCallStatus) {
+				C.uniffi_slatedb_uniffi_fn_free_dbstatussubscription(handle, status)
+			},
+		),
+	}
+	runtime.SetFinalizer(result, (*DbStatusSubscription).Destroy)
+	return result
+}
+
+func (c FfiConverterDbStatusSubscription) Read(reader io.Reader) *DbStatusSubscription {
+	return c.Lift(C.uint64_t(readUint64(reader)))
+}
+
+func (c FfiConverterDbStatusSubscription) Lower(value *DbStatusSubscription) C.uint64_t {
+	// TODO: this is bad - all synchronization from ObjectRuntime.go is discarded here,
+	// because the handle will be decremented immediately after this function returns,
+	// and someone will be left holding onto a non-locked handle.
+	handle := value.ffiObject.incrementPointer("*DbStatusSubscription")
+	defer value.ffiObject.decrementPointer()
+	return handle
+}
+
+func (c FfiConverterDbStatusSubscription) Write(writer io.Writer, value *DbStatusSubscription) {
+	writeUint64(writer, uint64(c.Lower(value)))
+}
+
+func LiftFromExternalDbStatusSubscription(handle uint64) *DbStatusSubscription {
+	return FfiConverterDbStatusSubscriptionINSTANCE.Lift(C.uint64_t(handle))
+}
+
+func LowerToExternalDbStatusSubscription(value *DbStatusSubscription) uint64 {
+	return uint64(FfiConverterDbStatusSubscriptionINSTANCE.Lower(value))
+}
+
+type FfiDestroyerDbStatusSubscription struct{}
+
+func (_ FfiDestroyerDbStatusSubscription) Destroy(value *DbStatusSubscription) {
 	value.Destroy()
 }
 
@@ -8831,6 +9109,29 @@ func ObjectStoreResolve(url string) (*ObjectStore, error) {
 	}
 }
 
+// Resolves an object store from a URL, like `resolve`, and applies
+// `options` to it.
+//
+// Option keys are the `object_store` crate's config keys, for example
+// `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, and
+// `aws_region` for S3. Keys are case-insensitive. An option overrides an
+// environment variable with the same key. The options apply only to this
+// store. They do not change the process environment.
+//
+// Returns an error if a key is not a valid config key for an S3, Azure,
+// or GCS URL. Options for other URLs are ignored.
+func ObjectStoreResolveWithOptions(url string, options map[string]string) (*ObjectStore, error) {
+	_uniffiRV, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) C.uint64_t {
+		return C.uniffi_slatedb_uniffi_fn_constructor_objectstore_resolve_with_options(FfiConverterStringINSTANCE.Lower(url), FfiConverterMapStringStringINSTANCE.Lower(options), _uniffiStatus)
+	})
+	if _uniffiErr != nil {
+		var _uniffiDefaultValue *ObjectStore
+		return _uniffiDefaultValue, _uniffiErr
+	} else {
+		return FfiConverterObjectStoreINSTANCE.Lift(_uniffiRV), nil
+	}
+}
+
 func (object *ObjectStore) Destroy() {
 	runtime.SetFinalizer(object, nil)
 	object.ffiObject.destroy()
@@ -9062,6 +9363,270 @@ func (_ FfiDestroyerObjectStoreBuilder) Destroy(value *ObjectStoreBuilder) {
 	value.Destroy()
 }
 
+// Builds an [`ObjectStore`] that keeps a local copy of the compacted SSTs of
+// one database, so that the database reads them from local disk. WAL SSTs,
+// manifests, and all other objects stay in the wrapped store only.
+//
+// Give the built store to `DbBuilder`, `DbReaderBuilder`, or `AdminBuilder`
+// in place of the wrapped store.
+//
+// One mirror serves one database. Build it once, and use the same store each
+// time you open that database. Each mirror locks its own local directory. The
+// lock stays until the store and all handles opened with it are released.
+// The mirror does not remove SSTs to free disk space, so the local volume
+// must hold the whole database.
+//
+// Create a clone with the wrapped store, not with a mirror. Then open the
+// clone with its own mirror.
+//
+// Builders are single-use: calling [`ObjectStoreMirrorBuilder::build`]
+// consumes the builder.
+type ObjectStoreMirrorBuilderInterface interface {
+	// Creates the local directory if necessary, locks it, and loads the local
+	// copies that it holds. Consumes this builder.
+	//
+	// Fails with `Error::Unavailable` if the directory is locked by another
+	// mirror, or if local I/O fails.
+	Build() (*ObjectStore, error)
+	// Sets how often the mirror reads the compaction state, to download the
+	// output of active compactions before a manifest adds it. `None` disables
+	// these reads. Then a manifest downloads the whole output of a compaction
+	// before the caller gets the manifest. The default is 5000 (5 seconds).
+	WithCompactionsPollIntervalMs(intervalMs *uint64) error
+	// Sets the maximum number of concurrent SST downloads. The value must be
+	// greater than zero. The default is 8.
+	WithDownloadConcurrency(concurrency uint64) error
+	// Sets how many times the mirror retries a transient error of a download
+	// or a scan listing. The default, `None`, retries without a limit.
+	WithMaxRetries(maxRetries *uint32) error
+	// Sets the interval of the scan that removes local copies of SSTs that
+	// are no longer in the wrapped store. For example, a garbage collector in
+	// another process can delete them. The value must be greater than zero.
+	// `None` disables the scan. The default is 600000 (10 minutes).
+	//
+	// The scan needs strongly consistent reads, writes, deletes, and listings
+	// from the wrapped store. If the store does not give them, disable the
+	// scan.
+	WithRemoteScanIntervalMs(intervalMs *uint64) error
+	// Sets the filter that selects the segments to keep on local disk. See
+	// [`SegmentFilter`] for when the mirror asks it and what its answers do.
+	// Without a filter, the mirror keeps all segments.
+	WithSegmentFilter(filter SegmentFilter) error
+	// Sets the clock for retry backoff, the scan, the compaction state reads,
+	// and the last-modified time of mirrored writes.
+	WithSystemClock(clock *SystemClock) error
+}
+
+// Builds an [`ObjectStore`] that keeps a local copy of the compacted SSTs of
+// one database, so that the database reads them from local disk. WAL SSTs,
+// manifests, and all other objects stay in the wrapped store only.
+//
+// Give the built store to `DbBuilder`, `DbReaderBuilder`, or `AdminBuilder`
+// in place of the wrapped store.
+//
+// One mirror serves one database. Build it once, and use the same store each
+// time you open that database. Each mirror locks its own local directory. The
+// lock stays until the store and all handles opened with it are released.
+// The mirror does not remove SSTs to free disk space, so the local volume
+// must hold the whole database.
+//
+// Create a clone with the wrapped store, not with a mirror. Then open the
+// clone with its own mirror.
+//
+// Builders are single-use: calling [`ObjectStoreMirrorBuilder::build`]
+// consumes the builder.
+type ObjectStoreMirrorBuilder struct {
+	ffiObject FfiObject
+}
+
+// Creates a builder for a mirror of `object_store` in the local directory
+// `local_dir`.
+func NewObjectStoreMirrorBuilder(localDir string, objectStore *ObjectStore) *ObjectStoreMirrorBuilder {
+	return FfiConverterObjectStoreMirrorBuilderINSTANCE.Lift(rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint64_t {
+		return C.uniffi_slatedb_uniffi_fn_constructor_objectstoremirrorbuilder_new(FfiConverterStringINSTANCE.Lower(localDir), FfiConverterObjectStoreINSTANCE.Lower(objectStore), _uniffiStatus)
+	}))
+}
+
+// Creates the local directory if necessary, locks it, and loads the local
+// copies that it holds. Consumes this builder.
+//
+// Fails with `Error::Unavailable` if the directory is locked by another
+// mirror, or if local I/O fails.
+func (_self *ObjectStoreMirrorBuilder) Build() (*ObjectStore, error) {
+	_pointer := _self.ffiObject.incrementPointer("*ObjectStoreMirrorBuilder")
+	defer _self.ffiObject.decrementPointer()
+	res, err := uniffiRustCallAsync[*Error](
+		FfiConverterErrorINSTANCE,
+		// completeFn
+		func(handle C.uint64_t, status *C.RustCallStatus) C.uint64_t {
+			res := C.ffi_slatedb_uniffi_rust_future_complete_u64(handle, status)
+			return res
+		},
+		// liftFn
+		func(ffi C.uint64_t) *ObjectStore {
+			return FfiConverterObjectStoreINSTANCE.Lift(ffi)
+		},
+		C.uniffi_slatedb_uniffi_fn_method_objectstoremirrorbuilder_build(
+			_pointer),
+		// pollFn
+		func(handle C.uint64_t, continuation C.UniffiRustFutureContinuationCallback, data C.uint64_t) {
+			C.ffi_slatedb_uniffi_rust_future_poll_u64(handle, continuation, data)
+		},
+		// freeFn
+		func(handle C.uint64_t) {
+			C.ffi_slatedb_uniffi_rust_future_free_u64(handle)
+		},
+	)
+
+	if err == nil {
+		return res, nil
+	}
+
+	return res, err
+}
+
+// Sets how often the mirror reads the compaction state, to download the
+// output of active compactions before a manifest adds it. `None` disables
+// these reads. Then a manifest downloads the whole output of a compaction
+// before the caller gets the manifest. The default is 5000 (5 seconds).
+func (_self *ObjectStoreMirrorBuilder) WithCompactionsPollIntervalMs(intervalMs *uint64) error {
+	_pointer := _self.ffiObject.incrementPointer("*ObjectStoreMirrorBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_objectstoremirrorbuilder_with_compactions_poll_interval_ms(
+			_pointer, FfiConverterOptionalUint64INSTANCE.Lower(intervalMs), _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Sets the maximum number of concurrent SST downloads. The value must be
+// greater than zero. The default is 8.
+func (_self *ObjectStoreMirrorBuilder) WithDownloadConcurrency(concurrency uint64) error {
+	_pointer := _self.ffiObject.incrementPointer("*ObjectStoreMirrorBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_objectstoremirrorbuilder_with_download_concurrency(
+			_pointer, FfiConverterUint64INSTANCE.Lower(concurrency), _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Sets how many times the mirror retries a transient error of a download
+// or a scan listing. The default, `None`, retries without a limit.
+func (_self *ObjectStoreMirrorBuilder) WithMaxRetries(maxRetries *uint32) error {
+	_pointer := _self.ffiObject.incrementPointer("*ObjectStoreMirrorBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_objectstoremirrorbuilder_with_max_retries(
+			_pointer, FfiConverterOptionalUint32INSTANCE.Lower(maxRetries), _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Sets the interval of the scan that removes local copies of SSTs that
+// are no longer in the wrapped store. For example, a garbage collector in
+// another process can delete them. The value must be greater than zero.
+// `None` disables the scan. The default is 600000 (10 minutes).
+//
+// The scan needs strongly consistent reads, writes, deletes, and listings
+// from the wrapped store. If the store does not give them, disable the
+// scan.
+func (_self *ObjectStoreMirrorBuilder) WithRemoteScanIntervalMs(intervalMs *uint64) error {
+	_pointer := _self.ffiObject.incrementPointer("*ObjectStoreMirrorBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_objectstoremirrorbuilder_with_remote_scan_interval_ms(
+			_pointer, FfiConverterOptionalUint64INSTANCE.Lower(intervalMs), _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Sets the filter that selects the segments to keep on local disk. See
+// [`SegmentFilter`] for when the mirror asks it and what its answers do.
+// Without a filter, the mirror keeps all segments.
+func (_self *ObjectStoreMirrorBuilder) WithSegmentFilter(filter SegmentFilter) error {
+	_pointer := _self.ffiObject.incrementPointer("*ObjectStoreMirrorBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_objectstoremirrorbuilder_with_segment_filter(
+			_pointer, FfiConverterSegmentFilterINSTANCE.Lower(filter), _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Sets the clock for retry backoff, the scan, the compaction state reads,
+// and the last-modified time of mirrored writes.
+func (_self *ObjectStoreMirrorBuilder) WithSystemClock(clock *SystemClock) error {
+	_pointer := _self.ffiObject.incrementPointer("*ObjectStoreMirrorBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_objectstoremirrorbuilder_with_system_clock(
+			_pointer, FfiConverterSystemClockINSTANCE.Lower(clock), _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+func (object *ObjectStoreMirrorBuilder) Destroy() {
+	runtime.SetFinalizer(object, nil)
+	object.ffiObject.destroy()
+}
+
+type FfiConverterObjectStoreMirrorBuilder struct{}
+
+var FfiConverterObjectStoreMirrorBuilderINSTANCE = FfiConverterObjectStoreMirrorBuilder{}
+
+func (c FfiConverterObjectStoreMirrorBuilder) Lift(handle C.uint64_t) *ObjectStoreMirrorBuilder {
+	result := &ObjectStoreMirrorBuilder{
+		newFfiObject(
+			handle,
+			func(handle C.uint64_t, status *C.RustCallStatus) C.uint64_t {
+				return C.uniffi_slatedb_uniffi_fn_clone_objectstoremirrorbuilder(handle, status)
+			},
+			func(handle C.uint64_t, status *C.RustCallStatus) {
+				C.uniffi_slatedb_uniffi_fn_free_objectstoremirrorbuilder(handle, status)
+			},
+		),
+	}
+	runtime.SetFinalizer(result, (*ObjectStoreMirrorBuilder).Destroy)
+	return result
+}
+
+func (c FfiConverterObjectStoreMirrorBuilder) Read(reader io.Reader) *ObjectStoreMirrorBuilder {
+	return c.Lift(C.uint64_t(readUint64(reader)))
+}
+
+func (c FfiConverterObjectStoreMirrorBuilder) Lower(value *ObjectStoreMirrorBuilder) C.uint64_t {
+	// TODO: this is bad - all synchronization from ObjectRuntime.go is discarded here,
+	// because the handle will be decremented immediately after this function returns,
+	// and someone will be left holding onto a non-locked handle.
+	handle := value.ffiObject.incrementPointer("*ObjectStoreMirrorBuilder")
+	defer value.ffiObject.decrementPointer()
+	return handle
+}
+
+func (c FfiConverterObjectStoreMirrorBuilder) Write(writer io.Writer, value *ObjectStoreMirrorBuilder) {
+	writeUint64(writer, uint64(c.Lower(value)))
+}
+
+func LiftFromExternalObjectStoreMirrorBuilder(handle uint64) *ObjectStoreMirrorBuilder {
+	return FfiConverterObjectStoreMirrorBuilderINSTANCE.Lift(C.uint64_t(handle))
+}
+
+func LowerToExternalObjectStoreMirrorBuilder(value *ObjectStoreMirrorBuilder) uint64 {
+	return uint64(FfiConverterObjectStoreMirrorBuilderINSTANCE.Lower(value))
+}
+
+type FfiDestroyerObjectStoreMirrorBuilder struct{}
+
+func (_ FfiDestroyerObjectStoreMirrorBuilder) Destroy(value *ObjectStoreMirrorBuilder) {
+	value.Destroy()
+}
+
 // Application-provided prefix extractor used to configure prefix-based
 // bloom filters and segmented compaction.
 type PrefixExtractor interface {
@@ -9242,13 +9807,210 @@ func (c FfiConverterPrefixExtractor) register() {
 	C.uniffi_slatedb_uniffi_fn_init_callback_vtable_prefixextractor(&UniffiVTableCallbackInterfacePrefixExtractorINSTANCE)
 }
 
+// Selects the segments whose compacted SSTs a mirror keeps on local disk.
+// The database reads the SSTs of all other segments from the wrapped store.
+//
+// The mirror keeps one answer for each segment and manifest version. It asks
+// again when the database writes a new manifest, at a flush or a compaction.
+//
+// - The empty prefix is the root segment. A database without a segment
+// extractor has only the root segment, so `false` for it turns the mirror
+// off.
+// - A changed answer takes effect at the next manifest. Then the mirror
+// downloads the SSTs of a segment that it starts to keep, and removes the
+// local copies of a segment that it stops keeping.
+// - While those downloads run, reads of the segment can fail with
+// `Error::Data`.
+// - An error from `should_mirror` counts as `false` for that manifest version.
+// The mirror logs a warning.
+// - `should_mirror` blocks a runtime thread that all databases share, so it
+// must return quickly.
+type SegmentFilter interface {
+	// Returns true if the mirror keeps the compacted SSTs of the segment with
+	// prefix `segment` on local disk.
+	ShouldMirror(segment []byte) (bool, error)
+}
+
+// Selects the segments whose compacted SSTs a mirror keeps on local disk.
+// The database reads the SSTs of all other segments from the wrapped store.
+//
+// The mirror keeps one answer for each segment and manifest version. It asks
+// again when the database writes a new manifest, at a flush or a compaction.
+//
+// - The empty prefix is the root segment. A database without a segment
+// extractor has only the root segment, so `false` for it turns the mirror
+// off.
+// - A changed answer takes effect at the next manifest. Then the mirror
+// downloads the SSTs of a segment that it starts to keep, and removes the
+// local copies of a segment that it stops keeping.
+// - While those downloads run, reads of the segment can fail with
+// `Error::Data`.
+// - An error from `should_mirror` counts as `false` for that manifest version.
+// The mirror logs a warning.
+// - `should_mirror` blocks a runtime thread that all databases share, so it
+// must return quickly.
+type SegmentFilterImpl struct {
+	ffiObject FfiObject
+}
+
+// Returns true if the mirror keeps the compacted SSTs of the segment with
+// prefix `segment` on local disk.
+func (_self *SegmentFilterImpl) ShouldMirror(segment []byte) (bool, error) {
+	_pointer := _self.ffiObject.incrementPointer("SegmentFilter")
+	defer _self.ffiObject.decrementPointer()
+	_uniffiRV, _uniffiErr := rustCallWithError[*SegmentFilterCallbackError](FfiConverterSegmentFilterCallbackError{}, func(_uniffiStatus *C.RustCallStatus) C.int8_t {
+		return C.uniffi_slatedb_uniffi_fn_method_segmentfilter_should_mirror(
+			_pointer, FfiConverterBytesINSTANCE.Lower(segment), _uniffiStatus)
+	})
+	if _uniffiErr != nil {
+		var _uniffiDefaultValue bool
+		return _uniffiDefaultValue, _uniffiErr
+	} else {
+		return FfiConverterBoolINSTANCE.Lift(_uniffiRV), nil
+	}
+}
+func (object *SegmentFilterImpl) Destroy() {
+	runtime.SetFinalizer(object, nil)
+	object.ffiObject.destroy()
+}
+
+type FfiConverterSegmentFilter struct {
+	handleMap *concurrentHandleMap[SegmentFilter]
+}
+
+var FfiConverterSegmentFilterINSTANCE = FfiConverterSegmentFilter{
+	handleMap: newConcurrentHandleMap[SegmentFilter](),
+}
+
+func (c FfiConverterSegmentFilter) Lift(handle C.uint64_t) SegmentFilter {
+	if uint64(handle)&1 == 0 {
+		// Rust-generated handle (even), construct a new object wrapping the handle
+		result := &SegmentFilterImpl{
+			newFfiObject(
+				handle,
+				func(handle C.uint64_t, status *C.RustCallStatus) C.uint64_t {
+					return C.uniffi_slatedb_uniffi_fn_clone_segmentfilter(handle, status)
+				},
+				func(handle C.uint64_t, status *C.RustCallStatus) {
+					C.uniffi_slatedb_uniffi_fn_free_segmentfilter(handle, status)
+				},
+			),
+		}
+		runtime.SetFinalizer(result, (*SegmentFilterImpl).Destroy)
+		return result
+	} else {
+		// Go-generated handle (odd), retrieve from the handle map
+		val, ok := c.handleMap.tryGet(uint64(handle))
+		if !ok {
+			panic(fmt.Errorf("no callback in handle map: %d", handle))
+		}
+		c.handleMap.remove(uint64(handle))
+		return val
+	}
+}
+
+func (c FfiConverterSegmentFilter) Read(reader io.Reader) SegmentFilter {
+	return c.Lift(C.uint64_t(readUint64(reader)))
+}
+
+func (c FfiConverterSegmentFilter) Lower(value SegmentFilter) C.uint64_t {
+	// TODO: this is bad - all synchronization from ObjectRuntime.go is discarded here,
+	// because the handle will be decremented immediately after this function returns,
+	// and someone will be left holding onto a non-locked handle.
+	if val, ok := value.(*SegmentFilterImpl); ok {
+		// Rust-backed object, clone the handle
+		handle := val.ffiObject.incrementPointer("SegmentFilter")
+		defer val.ffiObject.decrementPointer()
+		return handle
+	} else {
+		// Go-backed object, insert into handle map
+		return C.uint64_t(c.handleMap.insert(value))
+	}
+}
+
+func (c FfiConverterSegmentFilter) Write(writer io.Writer, value SegmentFilter) {
+	writeUint64(writer, uint64(c.Lower(value)))
+}
+
+func LiftFromExternalSegmentFilter(handle uint64) SegmentFilter {
+	return FfiConverterSegmentFilterINSTANCE.Lift(C.uint64_t(handle))
+}
+
+func LowerToExternalSegmentFilter(value SegmentFilter) uint64 {
+	return uint64(FfiConverterSegmentFilterINSTANCE.Lower(value))
+}
+
+type FfiDestroyerSegmentFilter struct{}
+
+func (_ FfiDestroyerSegmentFilter) Destroy(value SegmentFilter) {
+	if val, ok := value.(*SegmentFilterImpl); ok {
+		val.Destroy()
+	}
+}
+
+//export slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterMethod0
+func slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterMethod0(uniffiHandle C.uint64_t, segment C.RustBuffer, uniffiOutReturn *C.int8_t, callStatus *C.RustCallStatus) {
+	handle := uint64(uniffiHandle)
+	uniffiObj, ok := FfiConverterSegmentFilterINSTANCE.handleMap.tryGet(handle)
+	if !ok {
+		panic(fmt.Errorf("no callback in handle map: %d", handle))
+	}
+
+	res, err :=
+		uniffiObj.ShouldMirror(
+			FfiConverterBytesINSTANCE.Lift(GoRustBuffer{
+				inner: segment,
+			}),
+		)
+
+	if err != nil {
+		var actualError *SegmentFilterCallbackError
+		if errors.As(err, &actualError) {
+			*callStatus = C.RustCallStatus{
+				code:     C.int8_t(uniffiCallbackResultError),
+				errorBuf: FfiConverterSegmentFilterCallbackErrorINSTANCE.Lower(actualError),
+			}
+		} else {
+			*callStatus = C.RustCallStatus{
+				code: C.int8_t(uniffiCallbackUnexpectedResultError),
+			}
+		}
+		return
+	}
+
+	*uniffiOutReturn = FfiConverterBoolINSTANCE.Lower(res)
+}
+
+var UniffiVTableCallbackInterfaceSegmentFilterINSTANCE = C.UniffiVTableCallbackInterfaceSegmentFilter{
+	uniffiFree:   (C.UniffiCallbackInterfaceFree)(C.slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterFree),
+	uniffiClone:  (C.UniffiCallbackInterfaceClone)(C.slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterClone),
+	shouldMirror: (C.UniffiCallbackInterfaceSegmentFilterMethod0)(C.slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterMethod0),
+}
+
+//export slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterFree
+func slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterFree(handle C.uint64_t) {
+	FfiConverterSegmentFilterINSTANCE.handleMap.remove(uint64(handle))
+}
+
+//export slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterClone
+func slatedb_uniffi_object_store_mirror_cgo_dispatchCallbackInterfaceSegmentFilterClone(handle C.uint64_t) C.uint64_t {
+	val, ok := FfiConverterSegmentFilterINSTANCE.handleMap.tryGet(uint64(handle))
+	if !ok {
+		panic(fmt.Errorf("no callback in handle map: %d", handle))
+	}
+	return C.uint64_t(FfiConverterSegmentFilterINSTANCE.handleMap.insert(val))
+}
+
+func (c FfiConverterSegmentFilter) register() {
+	C.uniffi_slatedb_uniffi_fn_init_callback_vtable_segmentfilter(&UniffiVTableCallbackInterfaceSegmentFilterINSTANCE)
+}
+
 // Mutable database settings object used to configure a [`crate::DbBuilder`].
 type SettingsInterface interface {
 	// Sets a settings field by dotted path using a JSON literal value.
 	//
 	// `key` identifies the field to update. Use `.` to address nested objects,
-	// for example `compactor_options.max_sst_size` or
-	// `object_store_cache_options.root_folder`.
+	// for example `compactor_options.max_sst_size`.
 	//
 	// `value_json` must be a valid JSON literal matching the target field's
 	// expected type. That means strings must be quoted JSON strings, numbers
@@ -9266,7 +10028,6 @@ type SettingsInterface interface {
 	// - `set("default_ttl_millis", "42")`
 	// - `set("default_ttl_millis", "null")`
 	// - `set("compactor_options.max_sst_size", "33554432")`
-	// - `set("object_store_cache_options.root_folder", "\"/tmp/slatedb-cache\"")`
 	Set(key string, valueJson string) error
 	// Serializes the current settings value to a JSON string.
 	ToJsonString() (string, error)
@@ -9352,8 +10113,7 @@ func SettingsLoad() (*Settings, error) {
 // Sets a settings field by dotted path using a JSON literal value.
 //
 // `key` identifies the field to update. Use `.` to address nested objects,
-// for example `compactor_options.max_sst_size` or
-// `object_store_cache_options.root_folder`.
+// for example `compactor_options.max_sst_size`.
 //
 // `value_json` must be a valid JSON literal matching the target field's
 // expected type. That means strings must be quoted JSON strings, numbers
@@ -9371,7 +10131,6 @@ func SettingsLoad() (*Settings, error) {
 // - `set("default_ttl_millis", "42")`
 // - `set("default_ttl_millis", "null")`
 // - `set("compactor_options.max_sst_size", "33554432")`
-// - `set("object_store_cache_options.root_folder", "\"/tmp/slatedb-cache\"")`
 func (_self *Settings) Set(key string, valueJson string) error {
 	_pointer := _self.ffiObject.incrementPointer("*Settings")
 	defer _self.ffiObject.decrementPointer()
@@ -10072,6 +10831,10 @@ func (c FfiConverterUpDownCounter) register() {
 type WriteBatchInterface interface {
 	// Appends a delete operation to the batch.
 	Delete(key []byte) error
+	// Appends each operation, in order.
+	//
+	// Every operation is validated first. If any operation is invalid, the batch is left unchanged.
+	Extend(ops []WriteOp) error
 	// Appends a merge operation to the batch.
 	Merge(key []byte, operand []byte) error
 	// Appends a merge operation with custom merge options.
@@ -10103,6 +10866,20 @@ func (_self *WriteBatch) Delete(key []byte) error {
 	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
 		C.uniffi_slatedb_uniffi_fn_method_writebatch_delete(
 			_pointer, FfiConverterBytesINSTANCE.Lower(key), _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Appends each operation, in order.
+//
+// Every operation is validated first. If any operation is invalid, the batch is left unchanged.
+func (_self *WriteBatch) Extend(ops []WriteOp) error {
+	_pointer := _self.ffiObject.incrementPointer("*WriteBatch")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_writebatch_extend(
+			_pointer, FfiConverterSequenceWriteOpINSTANCE.Lower(ops), _uniffiStatus)
 		return false
 	})
 	return _uniffiErr.AsError()
@@ -11940,95 +12717,6 @@ func (_ FfiDestroyerObjectMetadata) Destroy(value ObjectMetadata) {
 	value.Destroy()
 }
 
-// The on-disk object-store cache of one reader. Every default is the
-// engine's; `root_folder` `None` disables the cache.
-type ObjectStoreCacheOptions struct {
-	// Directory the cached parts are written under. `None` disables the
-	// cache and every other field is ignored.
-	RootFolder *string
-	// Bytes the cache may hold before its evictor removes the least
-	// recently used parts. `None` runs no evictor, so the cache grows
-	// without limit. Default 16 GiB, or `usize::MAX` on a 32-bit target
-	// where 16 GiB does not fit, as the engine's.
-	MaxCacheSizeBytes *uint64
-	// Size of one cached part file: a non-zero multiple of 1024 bytes, or
-	// the reader refuses to build. Default 4 MiB.
-	PartSizeBytes uint64
-	// Whether SSTs written by memtable flushes are added to the cache.
-	// Default false.
-	CacheOnFlush bool
-	// Whether SSTs written by compactions are added to the cache. Default
-	// false.
-	CacheOnCompaction bool
-	// Which SSTs to load into the cache when the reader starts, up to
-	// `max_cache_size_bytes`. `None` preloads nothing.
-	PreloadDiskCacheOnStartup *PreloadLevel
-	// Milliseconds between rescans of the cache directory that rebuild the
-	// evictor's map; greater than zero. `None` scans once at startup only.
-	// Default one hour.
-	ScanIntervalMs *uint64
-	// Part files kept open in a least-recently-used cache; greater than
-	// zero. Default 1000.
-	MaxOpenFileHandles uint64
-}
-
-func (r *ObjectStoreCacheOptions) Destroy() {
-	FfiDestroyerOptionalString{}.Destroy(r.RootFolder)
-	FfiDestroyerOptionalUint64{}.Destroy(r.MaxCacheSizeBytes)
-	FfiDestroyerUint64{}.Destroy(r.PartSizeBytes)
-	FfiDestroyerBool{}.Destroy(r.CacheOnFlush)
-	FfiDestroyerBool{}.Destroy(r.CacheOnCompaction)
-	FfiDestroyerOptionalPreloadLevel{}.Destroy(r.PreloadDiskCacheOnStartup)
-	FfiDestroyerOptionalUint64{}.Destroy(r.ScanIntervalMs)
-	FfiDestroyerUint64{}.Destroy(r.MaxOpenFileHandles)
-}
-
-type FfiConverterObjectStoreCacheOptions struct{}
-
-var FfiConverterObjectStoreCacheOptionsINSTANCE = FfiConverterObjectStoreCacheOptions{}
-
-func (c FfiConverterObjectStoreCacheOptions) Lift(rb RustBufferI) ObjectStoreCacheOptions {
-	return LiftFromRustBuffer[ObjectStoreCacheOptions](c, rb)
-}
-
-func (c FfiConverterObjectStoreCacheOptions) Read(reader io.Reader) ObjectStoreCacheOptions {
-	return ObjectStoreCacheOptions{
-		FfiConverterOptionalStringINSTANCE.Read(reader),
-		FfiConverterOptionalUint64INSTANCE.Read(reader),
-		FfiConverterUint64INSTANCE.Read(reader),
-		FfiConverterBoolINSTANCE.Read(reader),
-		FfiConverterBoolINSTANCE.Read(reader),
-		FfiConverterOptionalPreloadLevelINSTANCE.Read(reader),
-		FfiConverterOptionalUint64INSTANCE.Read(reader),
-		FfiConverterUint64INSTANCE.Read(reader),
-	}
-}
-
-func (c FfiConverterObjectStoreCacheOptions) Lower(value ObjectStoreCacheOptions) C.RustBuffer {
-	return LowerIntoRustBuffer[ObjectStoreCacheOptions](c, value)
-}
-
-func (c FfiConverterObjectStoreCacheOptions) LowerExternal(value ObjectStoreCacheOptions) ExternalCRustBuffer {
-	return RustBufferFromC(LowerIntoRustBuffer[ObjectStoreCacheOptions](c, value))
-}
-
-func (c FfiConverterObjectStoreCacheOptions) Write(writer io.Writer, value ObjectStoreCacheOptions) {
-	FfiConverterOptionalStringINSTANCE.Write(writer, value.RootFolder)
-	FfiConverterOptionalUint64INSTANCE.Write(writer, value.MaxCacheSizeBytes)
-	FfiConverterUint64INSTANCE.Write(writer, value.PartSizeBytes)
-	FfiConverterBoolINSTANCE.Write(writer, value.CacheOnFlush)
-	FfiConverterBoolINSTANCE.Write(writer, value.CacheOnCompaction)
-	FfiConverterOptionalPreloadLevelINSTANCE.Write(writer, value.PreloadDiskCacheOnStartup)
-	FfiConverterOptionalUint64INSTANCE.Write(writer, value.ScanIntervalMs)
-	FfiConverterUint64INSTANCE.Write(writer, value.MaxOpenFileHandles)
-}
-
-type FfiDestroyerObjectStoreCacheOptions struct{}
-
-func (_ FfiDestroyerObjectStoreCacheOptions) Destroy(value ObjectStoreCacheOptions) {
-	value.Destroy()
-}
-
 // Options applied to a put operation.
 type PutOptions struct {
 	// TTL policy for the inserted value.
@@ -12080,6 +12768,11 @@ type ReadOptions struct {
 	// Whether fetched data blocks should be inserted into the block cache.
 	// SST metadata is cached independently.
 	CacheBlocks bool
+	// How many SSTs or sorted runs a lookup reads at the same time once the
+	// key is not in the newest one. 1 reads them one after another; higher
+	// values lower latency at the cost of extra reads on a hit. 0 is treated
+	// as 1.
+	MaxConcurrentSources uint32
 	// Optional context forwarded to custom filter policies; ignored by
 	// built-in filters.
 	FilterContext *FilterContext
@@ -12091,6 +12784,7 @@ func (r *ReadOptions) Destroy() {
 	FfiDestroyerDurabilityLevel{}.Destroy(r.DurabilityFilter)
 	FfiDestroyerBool{}.Destroy(r.Dirty)
 	FfiDestroyerBool{}.Destroy(r.CacheBlocks)
+	FfiDestroyerUint32{}.Destroy(r.MaxConcurrentSources)
 	FfiDestroyerOptionalFilterContext{}.Destroy(r.FilterContext)
 	FfiDestroyerOptionalTracingOptions{}.Destroy(r.TracingOptions)
 }
@@ -12108,6 +12802,7 @@ func (c FfiConverterReadOptions) Read(reader io.Reader) ReadOptions {
 		FfiConverterDurabilityLevelINSTANCE.Read(reader),
 		FfiConverterBoolINSTANCE.Read(reader),
 		FfiConverterBoolINSTANCE.Read(reader),
+		FfiConverterUint32INSTANCE.Read(reader),
 		FfiConverterOptionalFilterContextINSTANCE.Read(reader),
 		FfiConverterOptionalTracingOptionsINSTANCE.Read(reader),
 	}
@@ -12125,6 +12820,7 @@ func (c FfiConverterReadOptions) Write(writer io.Writer, value ReadOptions) {
 	FfiConverterDurabilityLevelINSTANCE.Write(writer, value.DurabilityFilter)
 	FfiConverterBoolINSTANCE.Write(writer, value.Dirty)
 	FfiConverterBoolINSTANCE.Write(writer, value.CacheBlocks)
+	FfiConverterUint32INSTANCE.Write(writer, value.MaxConcurrentSources)
 	FfiConverterOptionalFilterContextINSTANCE.Write(writer, value.FilterContext)
 	FfiConverterOptionalTracingOptionsINSTANCE.Write(writer, value.TracingOptions)
 }
@@ -12150,8 +12846,6 @@ type ReaderOptions struct {
 	// `None` (default) retries transient errors indefinitely; `Some(n)` gives
 	// up after `n` retries and surfaces the underlying error.
 	ObjectStoreMaxRetries *uint32
-	// The reader's object-store cache. `None` is the engine's default.
-	ObjectStoreCacheOptions *ObjectStoreCacheOptions
 }
 
 func (r *ReaderOptions) Destroy() {
@@ -12160,7 +12854,6 @@ func (r *ReaderOptions) Destroy() {
 	FfiDestroyerUint64{}.Destroy(r.MaxMemtableBytes)
 	FfiDestroyerBool{}.Destroy(r.SkipWalReplay)
 	FfiDestroyerOptionalUint32{}.Destroy(r.ObjectStoreMaxRetries)
-	FfiDestroyerOptionalObjectStoreCacheOptions{}.Destroy(r.ObjectStoreCacheOptions)
 }
 
 type FfiConverterReaderOptions struct{}
@@ -12178,7 +12871,6 @@ func (c FfiConverterReaderOptions) Read(reader io.Reader) ReaderOptions {
 		FfiConverterUint64INSTANCE.Read(reader),
 		FfiConverterBoolINSTANCE.Read(reader),
 		FfiConverterOptionalUint32INSTANCE.Read(reader),
-		FfiConverterOptionalObjectStoreCacheOptionsINSTANCE.Read(reader),
 	}
 }
 
@@ -12196,7 +12888,6 @@ func (c FfiConverterReaderOptions) Write(writer io.Writer, value ReaderOptions) 
 	FfiConverterUint64INSTANCE.Write(writer, value.MaxMemtableBytes)
 	FfiConverterBoolINSTANCE.Write(writer, value.SkipWalReplay)
 	FfiConverterOptionalUint32INSTANCE.Write(writer, value.ObjectStoreMaxRetries)
-	FfiConverterOptionalObjectStoreCacheOptionsINSTANCE.Write(writer, value.ObjectStoreCacheOptions)
 }
 
 type FfiDestroyerReaderOptions struct{}
@@ -13109,7 +13800,7 @@ type BlockTransformerCallbackError struct {
 	err error
 }
 
-// Convience method to turn *BlockTransformerCallbackError into error
+// Convenience method to turn *BlockTransformerCallbackError into error
 // Avoiding treating nil pointer as non nil error interface
 func (err *BlockTransformerCallbackError) AsError() error {
 	if err == nil {
@@ -13561,7 +14252,7 @@ type Error struct {
 	err error
 }
 
-// Convience method to turn *Error into error
+// Convenience method to turn *Error into error
 // Avoiding treating nil pointer as non nil error interface
 func (err *Error) AsError() error {
 	if err == nil {
@@ -14141,7 +14832,7 @@ type MergeOperatorCallbackError struct {
 	err error
 }
 
-// Convience method to turn *MergeOperatorCallbackError into error
+// Convenience method to turn *MergeOperatorCallbackError into error
 // Avoiding treating nil pointer as non nil error interface
 func (err *MergeOperatorCallbackError) AsError() error {
 	if err == nil {
@@ -14471,46 +15162,6 @@ func (_ FfiDestroyerPrefixTarget) Destroy(value PrefixTarget) {
 	value.Destroy()
 }
 
-// Which SSTs a reader loads into its disk cache at startup, up to
-// `max_cache_size_bytes`.
-type PreloadLevel uint
-
-const (
-	// The L0 SSTs only, the most recently written.
-	PreloadLevelL0Sst PreloadLevel = 1
-	// Every SST, L0 and compacted levels alike.
-	PreloadLevelAllSst PreloadLevel = 2
-)
-
-type FfiConverterPreloadLevel struct{}
-
-var FfiConverterPreloadLevelINSTANCE = FfiConverterPreloadLevel{}
-
-func (c FfiConverterPreloadLevel) Lift(rb RustBufferI) PreloadLevel {
-	return LiftFromRustBuffer[PreloadLevel](c, rb)
-}
-
-func (c FfiConverterPreloadLevel) Lower(value PreloadLevel) C.RustBuffer {
-	return LowerIntoRustBuffer[PreloadLevel](c, value)
-}
-
-func (c FfiConverterPreloadLevel) LowerExternal(value PreloadLevel) ExternalCRustBuffer {
-	return RustBufferFromC(LowerIntoRustBuffer[PreloadLevel](c, value))
-}
-func (FfiConverterPreloadLevel) Read(reader io.Reader) PreloadLevel {
-	id := readInt32(reader)
-	return PreloadLevel(id)
-}
-
-func (FfiConverterPreloadLevel) Write(writer io.Writer, value PreloadLevel) {
-	writeInt32(writer, int32(value))
-}
-
-type FfiDestroyerPreloadLevel struct{}
-
-func (_ FfiDestroyerPreloadLevel) Destroy(value PreloadLevel) {
-}
-
 // Determines how a [`crate::DbReader`] chooses and refreshes database state.
 type ReaderMode interface {
 	Destroy()
@@ -14630,6 +15281,116 @@ func (FfiConverterRowEntryKind) Write(writer io.Writer, value RowEntryKind) {
 type FfiDestroyerRowEntryKind struct{}
 
 func (_ FfiDestroyerRowEntryKind) Destroy(value RowEntryKind) {
+}
+
+// Error returned by a foreign [`crate::SegmentFilter`] implementation.
+// Any other error or exception the foreign method raises becomes `Failed`.
+type SegmentFilterCallbackError struct {
+	err error
+}
+
+// Convenience method to turn *SegmentFilterCallbackError into error
+// Avoiding treating nil pointer as non nil error interface
+func (err *SegmentFilterCallbackError) AsError() error {
+	if err == nil {
+		return nil
+	} else {
+		return err
+	}
+}
+
+func (err SegmentFilterCallbackError) Error() string {
+	return fmt.Sprintf("SegmentFilterCallbackError: %s", err.err.Error())
+}
+
+func (err SegmentFilterCallbackError) Unwrap() error {
+	return err.err
+}
+
+// Err* are used for checking error type with `errors.Is`
+var ErrSegmentFilterCallbackErrorFailed = fmt.Errorf("SegmentFilterCallbackErrorFailed")
+
+// Variant structs
+// The filter failed with an application-defined message.
+type SegmentFilterCallbackErrorFailed struct {
+	Message string
+}
+
+// The filter failed with an application-defined message.
+func NewSegmentFilterCallbackErrorFailed(
+	message string,
+) *SegmentFilterCallbackError {
+	return &SegmentFilterCallbackError{err: &SegmentFilterCallbackErrorFailed{
+		Message: message}}
+}
+
+func (e SegmentFilterCallbackErrorFailed) destroy() {
+	FfiDestroyerString{}.Destroy(e.Message)
+}
+
+func (err SegmentFilterCallbackErrorFailed) Error() string {
+	return fmt.Sprint("Failed",
+		": ",
+
+		"Message=",
+		err.Message,
+	)
+}
+
+func (self SegmentFilterCallbackErrorFailed) Is(target error) bool {
+	return target == ErrSegmentFilterCallbackErrorFailed
+}
+
+type FfiConverterSegmentFilterCallbackError struct{}
+
+var FfiConverterSegmentFilterCallbackErrorINSTANCE = FfiConverterSegmentFilterCallbackError{}
+
+func (c FfiConverterSegmentFilterCallbackError) Lift(eb RustBufferI) *SegmentFilterCallbackError {
+	return LiftFromRustBuffer[*SegmentFilterCallbackError](c, eb)
+}
+
+func (c FfiConverterSegmentFilterCallbackError) Lower(value *SegmentFilterCallbackError) C.RustBuffer {
+	return LowerIntoRustBuffer[*SegmentFilterCallbackError](c, value)
+}
+
+func (c FfiConverterSegmentFilterCallbackError) LowerExternal(value *SegmentFilterCallbackError) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[*SegmentFilterCallbackError](c, value))
+}
+
+func (c FfiConverterSegmentFilterCallbackError) Read(reader io.Reader) *SegmentFilterCallbackError {
+	errorID := readUint32(reader)
+
+	switch errorID {
+	case 1:
+		return &SegmentFilterCallbackError{&SegmentFilterCallbackErrorFailed{
+			Message: FfiConverterStringINSTANCE.Read(reader),
+		}}
+	default:
+		panic(fmt.Sprintf("Unknown error code %d in FfiConverterSegmentFilterCallbackError.Read()", errorID))
+	}
+}
+
+func (c FfiConverterSegmentFilterCallbackError) Write(writer io.Writer, value *SegmentFilterCallbackError) {
+	switch variantValue := value.err.(type) {
+	case *SegmentFilterCallbackErrorFailed:
+		writeInt32(writer, 1)
+		FfiConverterStringINSTANCE.Write(writer, variantValue.Message)
+	default:
+		_ = variantValue
+		panic(fmt.Sprintf("invalid error value `%v` in FfiConverterSegmentFilterCallbackError.Write", value))
+	}
+}
+
+type FfiDestroyerSegmentFilterCallbackError struct{}
+
+func (_ FfiDestroyerSegmentFilterCallbackError) Destroy(value *SegmentFilterCallbackError) {
+	switch variantValue := value.err.(type) {
+	case SegmentFilterCallbackErrorFailed:
+		variantValue.destroy()
+	default:
+		_ = variantValue
+		panic(fmt.Sprintf("invalid error value `%v` in FfiDestroyerSegmentFilterCallbackError.Destroy", value))
+	}
 }
 
 // Compaction input source identifier.
@@ -14885,6 +15646,115 @@ func (FfiConverterTtl) Write(writer io.Writer, value Ttl) {
 type FfiDestroyerTtl struct{}
 
 func (_ FfiDestroyerTtl) Destroy(value Ttl) {
+	value.Destroy()
+}
+
+// One operation applied by [`crate::WriteBatch::extend`].
+type WriteOp interface {
+	Destroy()
+}
+
+// Inserts or overwrites `key` with `val`.
+//
+// The field is not named `value` because uniffi-bindgen-java 0.4.1 then generates Java that
+// does not compile.
+type WriteOpPut struct {
+	Key     []byte
+	Val     []byte
+	Options *PutOptions
+}
+
+func (e WriteOpPut) Destroy() {
+	FfiDestroyerBytes{}.Destroy(e.Key)
+	FfiDestroyerBytes{}.Destroy(e.Val)
+	FfiDestroyerOptionalPutOptions{}.Destroy(e.Options)
+}
+
+// Deletes `key`.
+type WriteOpDelete struct {
+	Key []byte
+}
+
+func (e WriteOpDelete) Destroy() {
+	FfiDestroyerBytes{}.Destroy(e.Key)
+}
+
+// Appends a merge operand for `key`.
+type WriteOpMerge struct {
+	Key     []byte
+	Operand []byte
+	Options *MergeOptions
+}
+
+func (e WriteOpMerge) Destroy() {
+	FfiDestroyerBytes{}.Destroy(e.Key)
+	FfiDestroyerBytes{}.Destroy(e.Operand)
+	FfiDestroyerOptionalMergeOptions{}.Destroy(e.Options)
+}
+
+type FfiConverterWriteOp struct{}
+
+var FfiConverterWriteOpINSTANCE = FfiConverterWriteOp{}
+
+func (c FfiConverterWriteOp) Lift(rb RustBufferI) WriteOp {
+	return LiftFromRustBuffer[WriteOp](c, rb)
+}
+
+func (c FfiConverterWriteOp) Lower(value WriteOp) C.RustBuffer {
+	return LowerIntoRustBuffer[WriteOp](c, value)
+}
+
+func (c FfiConverterWriteOp) LowerExternal(value WriteOp) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[WriteOp](c, value))
+}
+func (FfiConverterWriteOp) Read(reader io.Reader) WriteOp {
+	id := readInt32(reader)
+	switch id {
+	case 1:
+		return WriteOpPut{
+			FfiConverterBytesINSTANCE.Read(reader),
+			FfiConverterBytesINSTANCE.Read(reader),
+			FfiConverterOptionalPutOptionsINSTANCE.Read(reader),
+		}
+	case 2:
+		return WriteOpDelete{
+			FfiConverterBytesINSTANCE.Read(reader),
+		}
+	case 3:
+		return WriteOpMerge{
+			FfiConverterBytesINSTANCE.Read(reader),
+			FfiConverterBytesINSTANCE.Read(reader),
+			FfiConverterOptionalMergeOptionsINSTANCE.Read(reader),
+		}
+	default:
+		panic(fmt.Sprintf("invalid enum value %v in FfiConverterWriteOp.Read()", id))
+	}
+}
+
+func (FfiConverterWriteOp) Write(writer io.Writer, value WriteOp) {
+	switch variant_value := value.(type) {
+	case WriteOpPut:
+		writeInt32(writer, 1)
+		FfiConverterBytesINSTANCE.Write(writer, variant_value.Key)
+		FfiConverterBytesINSTANCE.Write(writer, variant_value.Val)
+		FfiConverterOptionalPutOptionsINSTANCE.Write(writer, variant_value.Options)
+	case WriteOpDelete:
+		writeInt32(writer, 2)
+		FfiConverterBytesINSTANCE.Write(writer, variant_value.Key)
+	case WriteOpMerge:
+		writeInt32(writer, 3)
+		FfiConverterBytesINSTANCE.Write(writer, variant_value.Key)
+		FfiConverterBytesINSTANCE.Write(writer, variant_value.Operand)
+		FfiConverterOptionalMergeOptionsINSTANCE.Write(writer, variant_value.Options)
+	default:
+		_ = variant_value
+		panic(fmt.Sprintf("invalid enum value `%v` in FfiConverterWriteOp.Write", value))
+	}
+}
+
+type FfiDestroyerWriteOp struct{}
+
+func (_ FfiDestroyerWriteOp) Destroy(value WriteOp) {
 	value.Destroy()
 }
 
@@ -15339,6 +16209,47 @@ func (_ FfiDestroyerOptionalCompactorOptions) Destroy(value *CompactorOptions) {
 	}
 }
 
+type FfiConverterOptionalDbStatus struct{}
+
+var FfiConverterOptionalDbStatusINSTANCE = FfiConverterOptionalDbStatus{}
+
+func (c FfiConverterOptionalDbStatus) Lift(rb RustBufferI) *DbStatus {
+	return LiftFromRustBuffer[*DbStatus](c, rb)
+}
+
+func (_ FfiConverterOptionalDbStatus) Read(reader io.Reader) *DbStatus {
+	if readInt8(reader) == 0 {
+		return nil
+	}
+	temp := FfiConverterDbStatusINSTANCE.Read(reader)
+	return &temp
+}
+
+func (c FfiConverterOptionalDbStatus) Lower(value *DbStatus) C.RustBuffer {
+	return LowerIntoRustBuffer[*DbStatus](c, value)
+}
+
+func (c FfiConverterOptionalDbStatus) LowerExternal(value *DbStatus) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[*DbStatus](c, value))
+}
+
+func (_ FfiConverterOptionalDbStatus) Write(writer io.Writer, value *DbStatus) {
+	if value == nil {
+		writeInt8(writer, 0)
+	} else {
+		writeInt8(writer, 1)
+		FfiConverterDbStatusINSTANCE.Write(writer, *value)
+	}
+}
+
+type FfiDestroyerOptionalDbStatus struct{}
+
+func (_ FfiDestroyerOptionalDbStatus) Destroy(value *DbStatus) {
+	if value != nil {
+		FfiDestroyerDbStatus{}.Destroy(*value)
+	}
+}
+
 type FfiConverterOptionalGarbageCollectorDirectoryOptions struct{}
 
 var FfiConverterOptionalGarbageCollectorDirectoryOptionsINSTANCE = FfiConverterOptionalGarbageCollectorDirectoryOptions{}
@@ -15544,6 +16455,47 @@ func (_ FfiDestroyerOptionalKeyValue) Destroy(value *KeyValue) {
 	}
 }
 
+type FfiConverterOptionalMergeOptions struct{}
+
+var FfiConverterOptionalMergeOptionsINSTANCE = FfiConverterOptionalMergeOptions{}
+
+func (c FfiConverterOptionalMergeOptions) Lift(rb RustBufferI) *MergeOptions {
+	return LiftFromRustBuffer[*MergeOptions](c, rb)
+}
+
+func (_ FfiConverterOptionalMergeOptions) Read(reader io.Reader) *MergeOptions {
+	if readInt8(reader) == 0 {
+		return nil
+	}
+	temp := FfiConverterMergeOptionsINSTANCE.Read(reader)
+	return &temp
+}
+
+func (c FfiConverterOptionalMergeOptions) Lower(value *MergeOptions) C.RustBuffer {
+	return LowerIntoRustBuffer[*MergeOptions](c, value)
+}
+
+func (c FfiConverterOptionalMergeOptions) LowerExternal(value *MergeOptions) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[*MergeOptions](c, value))
+}
+
+func (_ FfiConverterOptionalMergeOptions) Write(writer io.Writer, value *MergeOptions) {
+	if value == nil {
+		writeInt8(writer, 0)
+	} else {
+		writeInt8(writer, 1)
+		FfiConverterMergeOptionsINSTANCE.Write(writer, *value)
+	}
+}
+
+type FfiDestroyerOptionalMergeOptions struct{}
+
+func (_ FfiDestroyerOptionalMergeOptions) Destroy(value *MergeOptions) {
+	if value != nil {
+		FfiDestroyerMergeOptions{}.Destroy(*value)
+	}
+}
+
 type FfiConverterOptionalMetric struct{}
 
 var FfiConverterOptionalMetricINSTANCE = FfiConverterOptionalMetric{}
@@ -15585,44 +16537,44 @@ func (_ FfiDestroyerOptionalMetric) Destroy(value *Metric) {
 	}
 }
 
-type FfiConverterOptionalObjectStoreCacheOptions struct{}
+type FfiConverterOptionalPutOptions struct{}
 
-var FfiConverterOptionalObjectStoreCacheOptionsINSTANCE = FfiConverterOptionalObjectStoreCacheOptions{}
+var FfiConverterOptionalPutOptionsINSTANCE = FfiConverterOptionalPutOptions{}
 
-func (c FfiConverterOptionalObjectStoreCacheOptions) Lift(rb RustBufferI) *ObjectStoreCacheOptions {
-	return LiftFromRustBuffer[*ObjectStoreCacheOptions](c, rb)
+func (c FfiConverterOptionalPutOptions) Lift(rb RustBufferI) *PutOptions {
+	return LiftFromRustBuffer[*PutOptions](c, rb)
 }
 
-func (_ FfiConverterOptionalObjectStoreCacheOptions) Read(reader io.Reader) *ObjectStoreCacheOptions {
+func (_ FfiConverterOptionalPutOptions) Read(reader io.Reader) *PutOptions {
 	if readInt8(reader) == 0 {
 		return nil
 	}
-	temp := FfiConverterObjectStoreCacheOptionsINSTANCE.Read(reader)
+	temp := FfiConverterPutOptionsINSTANCE.Read(reader)
 	return &temp
 }
 
-func (c FfiConverterOptionalObjectStoreCacheOptions) Lower(value *ObjectStoreCacheOptions) C.RustBuffer {
-	return LowerIntoRustBuffer[*ObjectStoreCacheOptions](c, value)
+func (c FfiConverterOptionalPutOptions) Lower(value *PutOptions) C.RustBuffer {
+	return LowerIntoRustBuffer[*PutOptions](c, value)
 }
 
-func (c FfiConverterOptionalObjectStoreCacheOptions) LowerExternal(value *ObjectStoreCacheOptions) ExternalCRustBuffer {
-	return RustBufferFromC(LowerIntoRustBuffer[*ObjectStoreCacheOptions](c, value))
+func (c FfiConverterOptionalPutOptions) LowerExternal(value *PutOptions) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[*PutOptions](c, value))
 }
 
-func (_ FfiConverterOptionalObjectStoreCacheOptions) Write(writer io.Writer, value *ObjectStoreCacheOptions) {
+func (_ FfiConverterOptionalPutOptions) Write(writer io.Writer, value *PutOptions) {
 	if value == nil {
 		writeInt8(writer, 0)
 	} else {
 		writeInt8(writer, 1)
-		FfiConverterObjectStoreCacheOptionsINSTANCE.Write(writer, *value)
+		FfiConverterPutOptionsINSTANCE.Write(writer, *value)
 	}
 }
 
-type FfiDestroyerOptionalObjectStoreCacheOptions struct{}
+type FfiDestroyerOptionalPutOptions struct{}
 
-func (_ FfiDestroyerOptionalObjectStoreCacheOptions) Destroy(value *ObjectStoreCacheOptions) {
+func (_ FfiDestroyerOptionalPutOptions) Destroy(value *PutOptions) {
 	if value != nil {
-		FfiDestroyerObjectStoreCacheOptions{}.Destroy(*value)
+		FfiDestroyerPutOptions{}.Destroy(*value)
 	}
 }
 
@@ -15992,47 +16944,6 @@ type FfiDestroyerOptionalIterationOrder struct{}
 func (_ FfiDestroyerOptionalIterationOrder) Destroy(value *IterationOrder) {
 	if value != nil {
 		FfiDestroyerIterationOrder{}.Destroy(*value)
-	}
-}
-
-type FfiConverterOptionalPreloadLevel struct{}
-
-var FfiConverterOptionalPreloadLevelINSTANCE = FfiConverterOptionalPreloadLevel{}
-
-func (c FfiConverterOptionalPreloadLevel) Lift(rb RustBufferI) *PreloadLevel {
-	return LiftFromRustBuffer[*PreloadLevel](c, rb)
-}
-
-func (_ FfiConverterOptionalPreloadLevel) Read(reader io.Reader) *PreloadLevel {
-	if readInt8(reader) == 0 {
-		return nil
-	}
-	temp := FfiConverterPreloadLevelINSTANCE.Read(reader)
-	return &temp
-}
-
-func (c FfiConverterOptionalPreloadLevel) Lower(value *PreloadLevel) C.RustBuffer {
-	return LowerIntoRustBuffer[*PreloadLevel](c, value)
-}
-
-func (c FfiConverterOptionalPreloadLevel) LowerExternal(value *PreloadLevel) ExternalCRustBuffer {
-	return RustBufferFromC(LowerIntoRustBuffer[*PreloadLevel](c, value))
-}
-
-func (_ FfiConverterOptionalPreloadLevel) Write(writer io.Writer, value *PreloadLevel) {
-	if value == nil {
-		writeInt8(writer, 0)
-	} else {
-		writeInt8(writer, 1)
-		FfiConverterPreloadLevelINSTANCE.Write(writer, *value)
-	}
-}
-
-type FfiDestroyerOptionalPreloadLevel struct{}
-
-func (_ FfiDestroyerOptionalPreloadLevel) Destroy(value *PreloadLevel) {
-	if value != nil {
-		FfiDestroyerPreloadLevel{}.Destroy(*value)
 	}
 }
 
@@ -17067,6 +17978,53 @@ type FfiDestroyerSequenceSourceId struct{}
 func (FfiDestroyerSequenceSourceId) Destroy(sequence []SourceId) {
 	for _, value := range sequence {
 		FfiDestroyerSourceId{}.Destroy(value)
+	}
+}
+
+type FfiConverterSequenceWriteOp struct{}
+
+var FfiConverterSequenceWriteOpINSTANCE = FfiConverterSequenceWriteOp{}
+
+func (c FfiConverterSequenceWriteOp) Lift(rb RustBufferI) []WriteOp {
+	return LiftFromRustBuffer[[]WriteOp](c, rb)
+}
+
+func (c FfiConverterSequenceWriteOp) Read(reader io.Reader) []WriteOp {
+	length := readInt32(reader)
+	if length == 0 {
+		return nil
+	}
+	result := make([]WriteOp, 0, length)
+	for i := int32(0); i < length; i++ {
+		result = append(result, FfiConverterWriteOpINSTANCE.Read(reader))
+	}
+	return result
+}
+
+func (c FfiConverterSequenceWriteOp) Lower(value []WriteOp) C.RustBuffer {
+	return LowerIntoRustBuffer[[]WriteOp](c, value)
+}
+
+func (c FfiConverterSequenceWriteOp) LowerExternal(value []WriteOp) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[[]WriteOp](c, value))
+}
+
+func (c FfiConverterSequenceWriteOp) Write(writer io.Writer, value []WriteOp) {
+	if len(value) > math.MaxInt32 {
+		panic("[]WriteOp is too large to fit into Int32")
+	}
+
+	writeInt32(writer, int32(len(value)))
+	for _, item := range value {
+		FfiConverterWriteOpINSTANCE.Write(writer, item)
+	}
+}
+
+type FfiDestroyerSequenceWriteOp struct{}
+
+func (FfiDestroyerSequenceWriteOp) Destroy(sequence []WriteOp) {
+	for _, value := range sequence {
+		FfiDestroyerWriteOp{}.Destroy(value)
 	}
 }
 

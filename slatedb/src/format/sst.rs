@@ -287,6 +287,24 @@ pub(crate) fn block_capacity(
     }
 }
 
+/// Rejects an SST writer configuration that pads blocks to the block size
+/// ([`SsTableFormat::block_alignment`]) while also compressing them.
+///
+/// Every builder that writes SSTs calls this on its own settings before doing
+/// any I/O: `DbBuilder::build`, `CompactionWorkerBuilder::build`, and
+/// `Compactor::start` for its in-process worker.
+pub(crate) fn validate_block_alignment(
+    block_alignment: bool,
+    compression_codec: Option<CompressionCodec>,
+) -> Result<(), SlateDBError> {
+    if block_alignment && compression_codec.is_some() {
+        return Err(SlateDBError::InvalidConfiguration(
+            "sst_block_alignment cannot be combined with compression_codec".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Builder for encoding a single SST block with compression and transformation.
 pub(crate) struct EncodedSsTableBlockBuilder {
     /// builder for data blocks
@@ -728,8 +746,16 @@ impl SsTableFormat {
         obj: &impl ReadOnlyBlob,
     ) -> Result<LengthOffsetAndVersion, SlateDBError> {
         let obj_len = obj.len().await?;
-        if obj_len <= NUM_FOOTER_BYTES_LONG {
+        // A WAL fence is a zero-byte object. Every other SST has metadata before its
+        // footer, so an object that is not longer than the footer is corrupt.
+        if obj_len == 0 {
             return Err(SlateDBError::EmptySSTable);
+        }
+        if obj_len <= NUM_FOOTER_BYTES_LONG {
+            return Err(SlateDBError::TruncatedSSTable {
+                path: None,
+                len: obj_len,
+            });
         }
         let header = obj
             .read_range((obj_len - NUM_FOOTER_BYTES_LONG)..obj_len)
@@ -1064,7 +1090,7 @@ impl SsTableFormat {
         Ok(VecDeque::from(decoded_blocks))
     }
 
-    async fn decode_block(
+    pub(crate) async fn decode_block(
         &self,
         bytes: Bytes,
         compression_codec: Option<CompressionCodec>,
@@ -1321,6 +1347,18 @@ mod tests {
         assert!(matches!(
             encoded_len_for_index(over_u32, over_u32 + 4096),
             Err(SlateDBError::InvalidDBState)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "zstd")]
+    fn test_validate_block_alignment_rejects_alignment_with_compression() {
+        assert!(validate_block_alignment(false, None).is_ok());
+        assert!(validate_block_alignment(true, None).is_ok());
+        assert!(validate_block_alignment(false, Some(CompressionCodec::Zstd)).is_ok());
+        assert!(matches!(
+            validate_block_alignment(true, Some(CompressionCodec::Zstd)),
+            Err(SlateDBError::InvalidConfiguration(_))
         ));
     }
 

@@ -8,7 +8,7 @@ use futures::StreamExt;
 use log::{error, info};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use rand::RngCore;
+use rand::Rng;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use ulid::Ulid;
@@ -353,7 +353,6 @@ impl CompactionExecuteBench {
             stats: stats.clone(),
             worker_stats: WorkerStats::new(&recorder, "bench"),
             clock: self.system_clock.clone(),
-            manifest_store: manifest_store.clone(),
             merge_operator: None,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
