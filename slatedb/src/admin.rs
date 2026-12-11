@@ -1365,6 +1365,13 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path =
             Path::from("/tmp/test_admin_run_compaction_worker_with_options_stops_on_cancellation");
+        StoredManifest::create_new_db(
+            Arc::new(ManifestStore::new(&path, object_store.clone())),
+            ManifestCore::new(),
+            Arc::new(DefaultSystemClock::new()),
+        )
+        .await
+        .unwrap();
         let admin = AdminBuilder::new(path, object_store).build();
         let cancellation_token = CancellationToken::new();
         cancellation_token.cancel();

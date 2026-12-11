@@ -83,7 +83,7 @@ use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, MessageTickerDef
 use crate::error::{Error, SlateDBError};
 use crate::format::sst::{validate_block_alignment, SsTableFormat};
 use crate::incremental_progress::IncrementalProgress;
-use crate::manifest::store::ManifestStore;
+use crate::manifest::store::{ManifestStore, StoredManifest};
 use crate::manifest::{LsmTreeState, ManifestCore};
 use crate::merge_operator::MergeOperatorType;
 use crate::paths::PathResolver;
@@ -412,8 +412,15 @@ impl Compactor {
         }
         let (_tx, rx) = async_channel::unbounded::<CompactorMessage>();
         let scheduler = Arc::from(self.scheduler_supplier.compaction_scheduler(&self.options));
+        let manifest =
+            StoredManifest::load(self.manifest_store.clone(), self.system_clock.clone()).await?;
+        let worker = self
+            .options
+            .worker
+            .as_ref()
+            .map(|opts| (opts, manifest.clone()));
         let handler = CompactorEventHandler::new(
-            self.manifest_store.clone(),
+            manifest,
             self.compactions_store.clone(),
             self.options.clone(),
             scheduler,
@@ -427,17 +434,14 @@ impl Compactor {
 
         // Spawn an in-process worker if configured. The worker runs under its
         // own cancellation token; Compactor::stop and run() are responsible for
-        // shutting it down alongside the coordinator. Handlers only start in
-        // monitor_on, so registering the worker before the coordinator does not
-        // change startup order; it lets the worker read the handler's manifest
-        // before the handler moves into the executor.
-        if let Some(worker_options) = &self.options.worker {
+        // shutting it down alongside the coordinator.
+        if let Some((worker_options, worker_manifest)) = worker {
             // Resolve SSTs the database borrows from others (clones/unions)
-            // using the manifest the handler just loaded. The external_dbs list
+            // using the worker's startup manifest. The external_dbs list
             // is only written when the clone or union manifest is created and
             // only shrinks afterwards, so this snapshot covers every SST a
             // later job can reference.
-            let external_ssts = handler.state().manifest().value.external_ssts();
+            let external_ssts = worker_manifest.manifest().external_ssts();
             // Match the format CompactionWorkerBuilder::build gives a
             // standalone worker.
             let sst_format = SsTableFormat {
@@ -455,7 +459,7 @@ impl Compactor {
                 BlockCachePolicy::default(),
             ));
             let (worker_handler, worker_rx) = CompactionWorkerHandler::build_worker_handler(
-                self.manifest_store.clone(),
+                worker_manifest,
                 self.compactions_store.clone(),
                 table_store,
                 Arc::new(worker_options.clone()),
@@ -669,7 +673,7 @@ impl MessageHandler<CompactorMessage> for CompactorEventHandler {
 
 impl CompactorEventHandler {
     pub(crate) async fn new(
-        manifest_store: Arc<ManifestStore>,
+        manifest: StoredManifest,
         compactions_store: Arc<CompactionsStore>,
         options: Arc<CompactorOptions>,
         scheduler: Arc<dyn CompactionScheduler + Send + Sync>,
@@ -680,7 +684,7 @@ impl CompactorEventHandler {
         expected_epoch: Option<u64>,
     ) -> Result<Self, SlateDBError> {
         let state_writer = CompactorStateWriter::new(
-            manifest_store,
+            manifest,
             compactions_store,
             system_clock.clone(),
             options.as_ref(),
@@ -5436,7 +5440,9 @@ mod tests {
                 },
             ));
             let handler = CompactorEventHandler::new(
-                manifest_store.clone(),
+                StoredManifest::load(manifest_store.clone(), system_clock.clone())
+                    .await
+                    .unwrap(),
                 compactions_store.clone(),
                 compactor_options.clone(),
                 scheduler.clone(),
@@ -5507,7 +5513,9 @@ mod tests {
                 },
             ));
             let handler = CompactorEventHandler::new(
-                manifest_store.clone(),
+                StoredManifest::load(manifest_store.clone(), system_clock.clone())
+                    .await
+                    .unwrap(),
                 compactions_store.clone(),
                 compactor_options.clone(),
                 scheduler.clone(),
@@ -6369,7 +6377,7 @@ mod tests {
         let recorder = MetricsRecorderHelper::noop();
         let compactor_stats = Arc::new(CompactionStats::new(&recorder));
         let mut handler = CompactorEventHandler::new(
-            manifest_store,
+            stored_manifest,
             compactions_store.clone(),
             compactor_options,
             scheduler,
@@ -7633,7 +7641,12 @@ mod tests {
             .await
             .unwrap();
         fixture.handler.state_writer = CompactorStateWriter::new(
-            fixture.manifest_store.clone(),
+            StoredManifest::load(
+                fixture.manifest_store.clone(),
+                fixture.handler.system_clock.clone(),
+            )
+            .await
+            .unwrap(),
             fixture.compactions_store.clone(),
             fixture.handler.system_clock.clone(),
             &fixture.handler.options,
