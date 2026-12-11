@@ -126,7 +126,7 @@ In the isolated test, a binary search over heads is 2.0× to 2.3× faster than a
 
 The tree holds the heads. A B+ tree keeps one value for each block in its leaf level, and its upper levels only guide the search.
 
-Each node has 128 bytes and is aligned to 128 bytes. This is one cache line on CPUs with 128-byte lines, such as Apple M-series CPUs. On x86 and AWS Graviton, which have 64-byte lines, a node is two adjacent lines, and these CPUs usually fetch the two lines together. A node of one 64-byte line holds only 7 values, so the tree needs one more level (section Alternatives). Each node holds one group of keys from the previous section. The boundary keys of a node are its first index key and the first index key of the next node on the same level.
+Each node has 128 bytes and is aligned to 128 bytes. This is one cache line on CPUs with 128-byte lines, such as Apple M-series CPUs. On x86 and AWS Graviton, which have 64-byte lines, a node is two adjacent lines, and these CPUs usually fetch the two lines together. A node of one 64-byte line holds only 7 values, so the tree needs one more level (section Alternatives). Each node holds one group of keys from the previous section. The boundary keys of a node are its first index key and the first index key of the next node on the same level. The first and last node of a level are special, as described after the struct.
 
 ```rust
 #[repr(C, align(128))]
@@ -135,6 +135,8 @@ struct Node {
     heads: [u64; 15],   // head of the index key of each child or block
 }
 ```
+
+A node that is not full pads its heads with `u64::MAX`, so the padding sorts after every real head. The count then compares all 15 heads with no check of the node length, and the search limits the count to the real heads.
 
 The tree also stores copies of two keys. `low_key` is the first non-empty index key: the key of block 1 in a data SST, and of block 0 in a WAL SST. `high_key` is the last index key. The first node of each level uses `low_key` as its lower boundary key, and the last node uses `high_key` as its upper boundary key.
 
@@ -199,6 +201,8 @@ partitions_covering_key(key):
 ```
 
 The index builds the tree when it has at least one block. For an empty index, `DecodedIndex::tree` is `None`, and the search finds no blocks.
+
+WAL SSTs use the same index type, so their indexes also get the tree. The WAL code reads the blocks in order and never searches the index, so it does not use the tree. The tree costs at least one node and the fixed cost of about 200 bytes for each WAL index that is loaded. A later change can skip the tree for WAL indexes.
 
 ### API changes inside the crate
 
@@ -267,7 +271,7 @@ A scan searches the index two times: one time for the start bound and one time f
 
 The second full search is cheap. It takes the same tree path as the first search until the two keys go to different children, so most of its nodes are already in the CPU cache. It compares only heads, so its time changes little with the range.
 
-Bounded, Step, Gallop, and Peek compare index keys, which are stored apart from the nodes. Each compare can read a new cache line. In the CPU cache, Gallop is faster than Full for every range up to 64 blocks, but gets slower as the number blocks to scan increases. Out of the CPU cache, the forward searches are about 10% faster for 1 or 2 blocks, but they are slower from 4 blocks on.
+Bounded, Step, Gallop, and Peek compare index keys, which are stored apart from the nodes. Each compare can read a new cache line. In the CPU cache, Gallop is faster than Full for every range up to 64 blocks, but it gets slower as the number of blocks to scan increases. Out of the CPU cache, Step, Gallop, and Peek are about 10% faster for 1 or 2 blocks, but they are slower from 4 blocks on. Bounded is slower than Full for every range.
 
 Leaf compares only the heads of a leaf that the first search just read. It is faster than Full for ranges of 1 to 8 blocks, by 8% to 27% in the CPU cache and by 1% to 9% out of it. For longer ranges, it falls back to a second search, and it is at most 8% slower than Full. Since the index search cost is relatively more significant for short scans, this optimization might be worth doing.
 
