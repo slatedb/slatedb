@@ -24,15 +24,15 @@ Authors:
 ## Summary
 
 This RFC adds a standalone SST writer and reader, and a bulk-load client called
-`Lsm`. For a bulk load, the application closes `Db` and opens `Lsm`. `Lsm`
+`LsmBulkLoader`. For a bulk load, the application closes `Db` and opens `LsmBulkLoader`. `LsmBulkLoader`
 assigns each file a path, an ID, and a sequence number. The application supplies
 sorted rows, and the writer stores that sequence number in every row.
 
-`Lsm` publishes a batch of completed files in one manifest update. Each file is
+`LsmBulkLoader` publishes a batch of completed files in one manifest update. Each file is
 built at its final path, so nothing is copied. The SST and manifest formats stay
-the same. `Lsm` has no reads and starts no compactor. Applications can read
+the same. `LsmBulkLoader` has no reads and starts no compactor. Applications can read
 published files through `DbReader` during the load. After the load, the
-application closes `Lsm` and reopens `Db` for ordinary writes. Only one of them
+application closes `LsmBulkLoader` and reopens `Db` for ordinary writes. Only one of them
 writes to a database at a time.
 
 ## Motivation
@@ -71,7 +71,7 @@ a SlateDB ingestion protocol.
 
 ## Non-Goals
 
-- Add ingestion to `Db` or run `Db` and `Lsm` writers concurrently on one database.
+- Add ingestion to `Db` or run `Db` and `LsmBulkLoader` writers concurrently on one database.
 - Define custom KV provider traits or coordinate their unpublished memory reads.
 - Add a general external sorter, foreign formats, or custom comparators.
 - Import source database histories.
@@ -81,17 +81,17 @@ a SlateDB ingestion protocol.
 
 ### Component Boundary
 
-`Db` handles ordinary KV operations, memtables, transactions, and the WAL. `Lsm`
+`Db` handles ordinary KV operations, memtables, transactions, and the WAL. `LsmBulkLoader`
 handles file allocation and publication. It has no reads, and it starts no
-compactor or garbage collector. `Db` and `Lsm` publish to the same manifest and
+compactor or garbage collector. `Db` and `LsmBulkLoader` publish to the same manifest and
 follow the same writer fencing protocol.
 
-Applications read published data through `DbReader`, also while `Lsm` runs.
-While `Lsm` runs, a compactor and a garbage collector can run as separate
+Applications read published data through `DbReader`, also while `LsmBulkLoader` runs.
+While `LsmBulkLoader` runs, a compactor and a garbage collector can run as separate
 processes, through `CompactorBuilder` and `GarbageCollectorBuilder`, or through
 `Admin::run_compactor` and `Admin::run_gc`.
 
-`Db`, `Lsm`, and `Compactor` share the code that reads and writes SST files.
+`Db`, `LsmBulkLoader`, and `Compactor` share the code that reads and writes SST files.
 Today, the `Db` memtable flush and the compactor build files with the same
 internal writer, `TableStore::table_writer`. `SstWriter` is the public form of
 that writer. `Db` and the compactor also use internal writer operations that the
@@ -109,7 +109,7 @@ recovery for data it hasn't published.
 flowchart LR
     W[Pluggable WAL] <--> D[Db: ordinary KV operations]
     P[Application: scan and sort] --> S[Shared SST writer]
-    L[Lsm: allocation and ingestion] -->|Final path, file ID, and sequence| S
+    L[LsmBulkLoader: allocation and ingestion] -->|Final path, file ID, and sequence| S
     S -->|Completed file| L
     D --> M[Manifest publication]
     L --> M
@@ -151,15 +151,15 @@ impl SstWriter {
 
     pub async fn add(&mut self, entry: RowEntry) -> Result<(), Error>;
     pub async fn close(self) -> Result<SstArtifact, Error>;
+    pub async fn abort(self) -> Result<(), Error>;
 }
 
-impl SstReader {
-    pub fn new_with_options(
+impl SstFile {
+    pub async fn open_at(
         store: Arc<dyn ObjectStore>,
+        path: Path,
         options: SstReaderOptions,
-    ) -> Self;
-
-    pub async fn open_at(&self, path: Path) -> Result<SstFile, Error>;
+    ) -> Result<Self, Error>;
 }
 ```
 
@@ -178,7 +178,9 @@ When `close()` succeeds, the file is uploaded and the caller gets an
 `SstArtifact` with the fields shown above. Its handle includes the file ID, key
 bounds, and format metadata. `sequences` holds the lowest and highest sequence
 in the file. If upload fails, the writer attempts to abort it and returns no
-artifact.
+artifact. A caller can cancel an unfinished upload with `writer.abort().await`.
+For a loader-created writer, abort marks the file abandoned even if upload
+cleanup fails. Later files can then proceed in order.
 
 The artifact can stay in memory. An application can save its metadata if a
 standalone tool needs it, but the API doesn't require a JSON file or a
@@ -187,17 +189,17 @@ records whether it was published.
 
 Standalone tools can use `SstWriter::new` with an explicit path and physical ID.
 The caller owns the upload and cleanup and must keep the completed file
-immutable. For ingestion into `Lsm`, the application uses `Lsm::new_sst_writer`,
+immutable. For ingestion into `LsmBulkLoader`, the application uses `LsmBulkLoader::new_sst_writer`,
 which supplies the path, ID, sequence, and configuration.
 
-A standalone reader opens an SST with `SstReader::open_at(path)`, where `path`
-is the full path of the `.sst` object, so it does not need a database root. If
-the file name is `{ULID}.sst`, the reader uses that ULID as the file ID, which
-the cache also uses. For other names, it uses a fresh ID. The public
-`SstReader::new`, `open(id)`, and `open_with_handle` stay unchanged.
+`SstFile::open_at(store, path, options)` opens the object at its full path.
+The returned file uses that path for index and block reads. If the filename
+is `{ULID}.sst`, the file uses that ULID as its ID for caching. Otherwise it
+uses a fresh ID for that open. `SstReaderOptions` supplies the block
+transformer and optional block cache.
 
-A standalone reader takes the block transformer that wrote the file through
-`SstReaderOptions`, and an optional block cache.
+`SstReader` takes a database root. Its `open(id)` and `open_with_handle`
+methods return the same `SstFile` type.
 
 Readers sharing a cache scope need to agree on which file each ID refers to and
 how to decode it. Writes use the final file ID when caching is enabled.
@@ -207,20 +209,20 @@ how to decode it. Writes use the final file ID when caching is enabled.
 The application sorts its input before it adds rows to `SstWriter`, and it owns
 any temporary storage for the sort.
 
-A file for `Lsm::ingest` holds at most one entry per key. If files overlap,
+A file for `LsmBulkLoader::ingest` holds at most one entry per key. If files overlap,
 publication order decides which put or delete a reader sees. A merge operand in
 an ingested file combines with older values, the same as a merge from `Db`. To
 keep several merge operands for one key, the application writes them to separate
-files and publishes those files in order. `Lsm` takes no merge operator, so the
+files and publishes those files in order. `LsmBulkLoader` takes no merge operator, so the
 application must configure the same merge operator on every reader, compactor,
 and later `Db` that processes those rows. Without it, reads and compaction of
 those keys fail.
 
-### Lsm API
+### LsmBulkLoader API
 
 ```rust
-impl Lsm {
-    pub fn builder(path: Path, store: Arc<dyn ObjectStore>) -> LsmBuilder;
+impl LsmBulkLoader {
+    pub fn builder(path: Path, store: Arc<dyn ObjectStore>) -> LsmBulkLoaderBuilder;
 
     pub async fn new_sst_writer(
         &self,
@@ -234,25 +236,25 @@ impl Lsm {
 ```
 
 Configure the object store, block transformer, file format, segment extractor,
-WAL, and system clock on the `Lsm` builder. The builder takes no block cache,
-merge operator, or compaction settings, because `Lsm` does not read or compact.
+WAL, and system clock on the `LsmBulkLoader` builder. The builder takes no block cache,
+merge operator, or compaction settings, because `LsmBulkLoader` does not read or compact.
 Files use the builder's store, transformer, and format settings. If an explicit
-file option conflicts with those settings, `Lsm::new_sst_writer` returns an error.
+file option conflicts with those settings, `LsmBulkLoader::new_sst_writer` returns an error.
 
 The WAL configuration selects the WAL store or custom `WriterInit` used for
 fencing and recovery checks when switching from `Db`. Imports don't append WAL
 records.
 
-`Lsm::new_sst_writer` returns an `SstWriter` with the final path, file ID, and
+`LsmBulkLoader::new_sst_writer` returns an `SstWriter` with the final path, file ID, and
 one sequence for every row in the file. The application adds sorted records, closes
 the writer, and passes the artifact to `ingest`, alone or in a batch with other
 artifacts. It requests writers in publication order. Files can build and upload
 in parallel.
 
-`Lsm` follows `WriteOptions::seqnum`. If `seqnum` is zero, `Lsm` assigns the
+`LsmBulkLoader` follows `WriteOptions::seqnum`. If `seqnum` is zero, `LsmBulkLoader` assigns the
 next sequence. A nonzero value must exceed the highest reserved or published
 sequence. The caller keeps explicit values ordered across imports
-and later `Db` writes. `Lsm` reserves the sequence when it creates the writer,
+and later `Db` writes. `LsmBulkLoader` reserves the sequence when it creates the writer,
 so sequences rise in allocation order, and publication order decides which
 record wins when files overlap. If the application drops a writer, its sequence
 stays unused. That gap is safe, because `WriteOptions::seqnum` can also skip
@@ -262,8 +264,8 @@ can replace and collect the object it identifies.
 Rows keep the `create_ts` and `expire_ts` that the application sets in each
 `RowEntry`. A row without `expire_ts` does not expire, even if the database has
 a default TTL. `Db` applies the default TTL only when it writes a row.
-A writer from `Lsm` rejects a row with a `create_ts` above the current time of
-the `Lsm` clock. `Db` starts its clock at `last_l0_clock_tick`, so a future
+A writer from `LsmBulkLoader` rejects a row with a `create_ts` above the current time of
+the `LsmBulkLoader` clock. `Db` starts its clock at `last_l0_clock_tick`, so a future
 value can make `Db` writes fail after the handoff. Compaction also uses
 `last_l0_clock_tick` as its clock, so a future value can expire rows too early.
 Filters must handle missing timestamps, and `KeyValue` continues to return zero
@@ -275,8 +277,8 @@ for a missing creation time.
 its final path. We rely on upload success and supported transport checksums
 instead of reading the whole file back.
 
-`ingest` takes a batch of one or more artifacts. Each writer from `Lsm` holds a
-private, one-use token, and `close` moves it into the artifact. `Lsm` also
+`ingest` takes a batch of one or more artifacts. Each writer from `LsmBulkLoader` holds a
+private, one-use token, and `close` moves it into the artifact. `LsmBulkLoader` also
 records the handle of the completed file. `ingest` checks the tokens before
 anything else, then publishes the recorded handles. It rejects an artifact
 without a token, such as one from a standalone writer. This holds even when its
@@ -284,17 +286,17 @@ ID, path, sequence, and format match a pending file. That rejection changes no
 state, so the real artifact can still publish. There is no copy or second record
 scan.
 
-`ingest` does not wait for L0 space, because `Db` is closed and `Lsm` starts no
+`ingest` does not wait for L0 space, because `Db` is closed and `LsmBulkLoader` starts no
 compactor, so a wait can block forever. L0 can grow past `l0_max_ssts`, which
 adds manifest views and L0 reads for `DbReader`. A reader can avoid those reads
 with a checkpoint from before the load.
 
-`Lsm` follows [RFC 0029](0029-gc-safe-sst-ulid-timestamps.md): it allocates each
+`LsmBulkLoader` follows [RFC 0029](0029-gc-safe-sst-ulid-timestamps.md): it allocates each
 final SST ID before construction, and the physical ID and initial view ID match.
 Their timestamps must meet the current L0 cutoff and never go backwards in
 allocation order. Equal timestamp milliseconds are allowed.
 
-`Lsm` publishes files in allocation order, even when uploads finish out of
+`LsmBulkLoader` publishes files in allocation order, even when uploads finish out of
 order. Suppose that it allocates A, B, and C. A batch that contains B and C
 waits until A publishes or the application abandons A. A batch that contains A
 and C skips B, so `ingest` rejects it unless the application already abandoned
@@ -303,14 +305,14 @@ from garbage collection without recording pending imports in the manifest.
 
 One manifest update publishes the views of all files in the batch, or none of
 them. Within each tree, the file with the highest sequence goes to the front of
-L0, where readers look first. `Lsm` adds the files in allocation order, the same
+L0, where readers look first. `LsmBulkLoader` adds the files in allocation order, the same
 way that a flush adds its files. It advances `last_l0_seq` to the highest
 sequence in the batch. It advances `last_l0_clock_tick` to the current time of
-the `Lsm` clock, which is not below any `create_ts` in the batch. It records the
+the `LsmBulkLoader` clock, which is not below any `create_ts` in the batch. It records the
 sequence/time sample, and sets `recent_snapshot_min_seq` to the new
 `last_l0_seq`. A `Db` flush does the same when it has no active snapshots, and
-`Lsm` has no snapshots. Imports leave the WAL replay position where it was when
-`Lsm` opened. Imports advance committed and durable progress after the manifest
+`LsmBulkLoader` has no snapshots. Imports leave the WAL replay position where it was when
+`LsmBulkLoader` opened. Imports advance committed and durable progress after the manifest
 update succeeds, without advancing WAL progress or waiting for a nonexistent WAL
 record. Success means that the files and their publication are durable.
 
@@ -326,16 +328,16 @@ the records again. It rejects missing bounds, mixed prefixes, or conflicting
 prefixes, then publishes valid files into the segment's L0 tree using the
 existing prefix-conflict checks. An unsegmented database uses its root tree.
 
-### Switching Between Lsm and Db
+### Switching Between LsmBulkLoader and Db
 
 A handoff transfers exclusive writer ownership and preserves the published
 sequence and clock. Applications stop operations using the departing client and
 finish active transactions before closing it. `Db` must close with a successful
 `FlushType::MemTable` flush so the files cover its accepted writes. A WAL-only
-flush is insufficient. On a new path, there is no `Db` to close. `Lsm` creates
+flush is insufficient. On a new path, there is no `Db` to close. `LsmBulkLoader` creates
 the first manifest, the same as `Db` does, and records the segment extractor.
 
-Before it accepts imports, `Lsm` uses the existing `WriterFencer` and configured
+Before it accepts imports, `LsmBulkLoader` uses the existing `WriterFencer` and configured
 `WriterInit::fence_and_init` to fence both manifest and WAL writers. It consumes
 the returned bounded replay iterator, ignoring rows already covered by
 `last_l0_seq`. If any row has a higher sequence, opening fails and the
@@ -343,21 +345,21 @@ application must recover and flush through `Db` first. Otherwise, an import
 can advance the published sequence past WAL writes that still need replay.
 Iterator errors also abort startup.
 
-`Lsm` also runs the open checks of `Db`. It rejects a segment extractor that
+`LsmBulkLoader` also runs the open checks of `Db`. It rejects a segment extractor that
 does not match the manifest. It also rejects a WAL store URI that differs from
 the one in a version 1 manifest. A version 2 manifest does not record the WAL
-store, so the application must give `Lsm` the WAL configuration of the previous
+store, so the application must give `LsmBulkLoader` the WAL configuration of the previous
 writer. With another, empty WAL store, the replay check finds no rows, and an
 import can cover writes that were never flushed.
 
 Startup closes the returned WAL writer without appending imported rows,
 including when replay validation fails. If replay validation or WAL close fails,
-`Lsm` returns an error. Before it accepts imports, `Lsm` checks that it still
+`LsmBulkLoader` returns an error. Before it accepts imports, `LsmBulkLoader` checks that it still
 owns the manifest. The monotonic clock starts from `last_l0_clock_tick` using
 the configured system clock. This reuses the existing WAL recovery boundary
 without a separate handoff record.
 
-Before closing `Lsm`, the application stops producing records. `Lsm::close`
+Before closing `LsmBulkLoader`, the application stops producing records. `LsmBulkLoader::close`
 stops accepting work, cancels unfinished file work, and settles publication
 already in progress before releasing ownership. The next `Db` reads the latest
 manifest and starts above the last imported sequence. `Db` can reuse the
@@ -375,8 +377,8 @@ fence older writers and perform the recovery checks.
 
 ### Read Visibility
 
-`Lsm` appends no WAL records for imported rows, so while it runs, a `DbReader`
-only follows the manifest. The default WAL writes one empty WAL file when `Lsm`
+`LsmBulkLoader` appends no WAL records for imported rows, so while it runs, a `DbReader`
+only follows the manifest. The default WAL writes one empty WAL file when `LsmBulkLoader`
 fences the old writer. A reader sees an import after its next manifest poll.
 [#2186](https://github.com/slatedb/slatedb/pull/2186) proposes a refresh on
 demand, so that a reader can see an import as soon as `ingest` returns. A reader
@@ -384,7 +386,7 @@ pinned to an earlier checkpoint keeps its old manifest.
 
 One race remains after `Db` opens again. In each poll, a `DbReader` loads the
 latest manifest and then lists new WAL files. Suppose that the reader loads the
-manifest with write 100. Before it lists the WAL, `Lsm` publishes import 101 and
+manifest with write 100. Before it lists the WAL, `LsmBulkLoader` publishes import 101 and
 closes, and `Db` opens and writes 102. The reader then replays 102 on top of the
 manifest with 100. Until its next poll, it exposes 102 without 101. Sequence
 gaps cannot show the missing import, because ordinary writes can supply
@@ -403,11 +405,11 @@ replay that stops at a given WAL file.
 If construction or upload fails, nothing is published. Before publication
 starts, dropping the writer or an unused artifact abandons the file. If `ingest`
 rejects a batch for any reason other than a missing token, before publication
-starts, every file in the batch is abandoned. `Lsm` can then publish later
+starts, every file in the batch is abandoned. `LsmBulkLoader` can then publish later
 files, but it will reject an abandoned file. We try to abort unfinished uploads,
 and GC handles anything left behind under the existing age and cutoff rules.
 
-`Lsm` retains the highest sequence `s` of the batch, the file IDs, the writer
+`LsmBulkLoader` retains the highest sequence `s` of the batch, the file IDs, the writer
 epoch, and the exact candidate update for manifest version `m`. Later imports
 remain blocked until publication resolves. After a lost write response, it
 refreshes through the fenced manifest interface. If it still owns the epoch,
@@ -415,18 +417,18 @@ refreshes through the fenced manifest interface. If it still owns the epoch,
 previous frontier, and the batch publishes in one update.
 
 Each manifest version is a conditional create at the next ID. If the frontier
-remains below `s` and `m` is absent, `Lsm` retries the same update at `m`.
+remains below `s` and `m` is absent, `LsmBulkLoader` retries the same update at `m`.
 Once `m` exists, a delayed write cannot replace it. A refresh then distinguishes
-the import from a competing metadata update. If the competing update won, `Lsm`
+the import from a competing metadata update. If the competing update won, `LsmBulkLoader`
 reapplies the import to the latest manifest under the same writer epoch.
 All retries retain the metadata GC boundary checks that reject obsolete versions.
 
 If reads or writes remain uncertain, or another writer fences the client,
-`Lsm` stops accepting imports and reports unresolved publication. Cancelling
+`LsmBulkLoader` stops accepting imports and reports unresolved publication. Cancelling
 the call doesn't let later imports pass an unresolved publication.
 
 After a restart, published data comes from the manifest. The application owns
-its unpublished input, sorting scratch, and load progress. A new `Lsm` does not
+its unpublished input, sorting scratch, and load progress. A new `LsmBulkLoader` does not
 resume unfinished uploads or publish files that the old client left
 unreferenced.
 
@@ -439,7 +441,7 @@ Neither proves that an old, unreferenced file is safe to publish under the
 current GC cutoff.
 
 The application knows the sequences of its files before publication. After it
-opens a new `Lsm`, which fences the old one, it reads the latest manifest with
+opens a new `LsmBulkLoader`, which fences the old one, it reads the latest manifest with
 `Admin::read_manifest`. `last_l0_seq` never decreases, so a value below the
 highest sequence of the batch shows that the batch did not publish. Suppose that
 the application controls every writer, and no other client wrote since the lost
@@ -457,7 +459,7 @@ that outcome stays unknown without other evidence.
 
 ### Consistency, Isolation, and Multi-Versioning
 
-- [x] Transactions - active `Db` operations finish before handoff to `Lsm`.
+- [x] Transactions - active `Db` operations finish before handoff to `LsmBulkLoader`.
 - [x] Snapshots
 - [x] Sequence numbers
 
@@ -476,7 +478,7 @@ that outcome stays unknown without other evidence.
 - [ ] Clones
 - [x] Garbage collection
 - [ ] Database splitting and merging
-- [x] Multi-writer - `Db` and `Lsm` share writer fencing.
+- [x] Multi-writer - `Db` and `LsmBulkLoader` share writer fencing.
 
 ### Compaction
 
@@ -510,7 +512,7 @@ realistic key bounds, segments, and retained checkpoints. Report encoded size,
 encode and decode time, decoded memory, and the traffic of repeated full
 manifest uploads.
 
-Building an SST of `S` bytes through `Lsm` uploads those bytes once. Ingestion
+Building an SST of `S` bytes through `LsmBulkLoader` uploads those bytes once. Ingestion
 then adds one successful manifest update for each batch, without downloading,
 uploading, or scanning the file again. That count excludes opening and fencing,
 concurrent compaction, multipart requests, and retries. Manifest reads and
@@ -557,7 +559,7 @@ such readers run.
 Block transformation must remain compatible across clients and compactors for
 the file's lifetime. Imported changes bypass WAL-based CDC, so consumers of that
 WAL need an application notification or resnapshot. Existing binding APIs remain
-unchanged. New writer and `Lsm` bindings are follow-up work.
+unchanged. New writer and `LsmBulkLoader` bindings are follow-up work.
 
 ## Testing
 
@@ -566,17 +568,17 @@ unchanged. New writer and `Lsm` bindings are follow-up work.
   transformers, stats, and sequence ranges. Check that invalid ordering,
   repeated keys in files with one sequence, and format violations are rejected before
   reaching the builder. Merge effects must survive ordered ingested files and
-  later `Db` writes. Reject a `create_ts` above the `Lsm` clock. Read and
+  later `Db` writes. Reject a `create_ts` above the `LsmBulkLoader` clock. Read and
   compact merge operands with and without the merge operator.
-- Direct construction: Check that `Lsm` assigns the final path, ID, and sequence
+- Direct construction: Check that `LsmBulkLoader` assigns the final path, ID, and sequence
   before writing and uploads each file once. Cover both zero and explicit
   `seqnum` values. Request a conflicting compression codec and verify that
   writer creation fails before upload. Finish uploads out of order and
-  verify that publication stays in allocation order. Abandon an earlier file
-  before ingestion and verify that later files can progress without publishing
-  the abandoned ID. Check that artifacts match the issued physical IDs and
-  file configuration. Reject an artifact from a standalone writer that copies
-  the ID, path, sequence, and format of a pending file. Submit it before the
+  verify that publication stays in allocation order. Abort an earlier writer
+  during upload. Even if cleanup fails, a later file must publish without the
+  abandoned ID. Also cover dropping an unused artifact. Check that artifacts
+  match the issued physical IDs and file configuration. Reject an artifact from a
+  standalone writer that copies the ID, path, sequence, and format of a pending file. Submit it before the
   real artifact, and the real artifact must still publish. Segment routing
   must use the completed key bounds without scanning records at publication
   time.
@@ -592,7 +594,7 @@ unchanged. New writer and `Lsm` bindings are follow-up work.
 - Publication and reads: Import 101 over earlier data while retaining an older
   checkpoint. Read through `DbReader` with get, scan, projections, and restart.
   Trivial moves and rewrites must keep the sequences of ingested rows.
-- Handoff: Close `Db` with write 100 published, import 101 through `Lsm`, then
+- Handoff: Close `Db` with write 100 published, import 101 through `LsmBulkLoader`, then
   reopen `Db` and write 102. Run the handoff at both points of a `DbReader`
   poll. If the WAL list comes before 102, the reader must not replay 102 in
   that poll. If the list includes 102, the manifest that the reader loads must
@@ -601,7 +603,7 @@ unchanged. New writer and `Lsm` bindings are follow-up work.
   sequence gaps.
 - Recovery and fencing: Test failed `Db` close, configured WAL stores and custom
   `WriterInit`, replay exhaustion and errors, WAL-writer close failures, and
-  competing clients. WAL rows beyond file coverage must prevent `Lsm` from
+  competing clients. WAL rows beyond file coverage must prevent `LsmBulkLoader` from
   opening, also when the WAL store is correct and holds an unflushed write.
   Reject a segment extractor that differs from the manifest. Start a first
   load on an empty path. Check that merge behavior and clocks remain
@@ -623,9 +625,9 @@ unchanged. New writer and `Lsm` bindings are follow-up work.
 - Compatibility: Test that older readers, compactors, and garbage collectors
   read a database after an import. Include imports without `expire_ts` under a
   configured default TTL, dropped writers that leave sequence gaps, optional
-  reader roots and caches, and unchanged public exports. Open files by full path
-  with a `{ULID}.sst` name and with another name, and keep `open(id)` working
-  with a database root.
+  caches, and unchanged public exports. Use `SstFile::open_at` to read the index
+  and a block outside the database root with both a `{ULID}.sst` name and another
+  name. Check that `SstReader::open(id)` still resolves files under its root.
 - Simulation and cost: Combine construction, ingestion, compaction, GC, fencing,
   and restart in the existing simulation framework. Run the metadata and
   end-to-end experiments described above.
@@ -635,7 +637,7 @@ unchanged. New writer and `Lsm` bindings are follow-up work.
 1. Measure manifest growth and establish a bulk-load baseline, including sorting and compaction.
 2. Expose the standalone SST writer and let the reader open files by path.
 3. Change `DbReader` to list the WAL before it loads the manifest. This ships before the first import.
-4. Add `Lsm` file allocation, direct SST construction, and ingestion, including exclusive fencing and handling of uncertain outcomes.
+4. Add `LsmBulkLoader` file allocation, direct SST construction, and ingestion, including exclusive fencing and handling of uncertain outcomes.
 5. Validate the `Db` handoff, the `DbReader` WAL order, and segment routing.
 
 The standalone interfaces can ship on their own.
@@ -655,13 +657,13 @@ write modes within one database.
 Normal batch writes keep the existing lifecycle and don't require the
 application to sort its input. They remain the performance baseline because
 externally built files still enter L0. A writer-only release helps standalone
-file tools, but applications still need `Lsm` to publish files into a
+file tools, but applications still need `LsmBulkLoader` to publish files into a
 database.
 
 ### Stage Files Before Handoff
 
 An application could build SSTs outside managed directories while `Db` keeps
-receiving writes, then switch to `Lsm` to import them. That can shorten the write
+receiving writes, then switch to `LsmBulkLoader` to import them. That can shorten the write
 pause, but it needs a way to validate and install those files safely under GC.
 Writes that `Db` takes while the files are built get lower sequences than the
 import, so the import overwrites them, even when they are newer.
@@ -670,7 +672,7 @@ shorter write pause.
 
 If a future staged mode copies files, a storage-side COPY could avoid sending
 the bytes through the client. Validation and copying must refer to the same
-source version. This RFC builds files directly under `Lsm`, so neither copy
+source version. This RFC builds files directly under `LsmBulkLoader`, so neither copy
 path is needed.
 
 ### Durable Request Tracking
@@ -686,13 +688,13 @@ uncertain outcomes without promising durable deduplication.
 [RFC #1146](https://github.com/slatedb/slatedb/pull/1146#discussion_r2649854164)
 proposes an offset in the manifest view. The file keeps its own sequences, and
 readers add the offset when they read. So a file does not depend on the
-database, and a tool can build it before `Lsm` opens. The cost is a new view
+database, and a tool can build it before `LsmBulkLoader` opens. The cost is a new view
 field, the offset in every read and compaction, and offsets that stay in sorted
 runs after trivial moves. Each release must read data from the next release
 ([#2289](https://github.com/slatedb/slatedb/pull/2289)). So a new manifest
 version needs one release that reads it before a release that writes it. This
-RFC builds every file under `Lsm`, so a sequence from `new_sst_writer` has no
-such cost. A later mode that ingests files built outside `Lsm` can add offsets.
+RFC builds every file under `LsmBulkLoader`, so a sequence from `new_sst_writer` has no
+such cost. A later mode that ingests files built outside `LsmBulkLoader` can add offsets.
 
 Rewriting each file during ingestion also puts the destination sequence into
 the rows, but it decodes and encodes every record.
@@ -706,8 +708,8 @@ the rows, but it decodes and encodes every record.
 
 - [Issue #1143](https://github.com/slatedb/slatedb/issues/1143) and [RFC #1146](https://github.com/slatedb/slatedb/pull/1146), by [KarinaMilet](https://github.com/KarinaMilet).
 - RFC #1146 requests for the [package boundary](https://github.com/slatedb/slatedb/pull/1146#discussion_r2649290355), [reader paths](https://github.com/slatedb/slatedb/pull/1146#discussion_r2649289303), [returned handle](https://github.com/slatedb/slatedb/pull/1146#discussion_r2674413603), and [SlateDB manifest representation](https://github.com/slatedb/slatedb/pull/1146#discussion_r2674447687).
-- RFC #2103 discussions of the [Lsm client](https://github.com/slatedb/slatedb/pull/2103#pullrequestreview-5286827487), [retry guarantees](https://github.com/slatedb/slatedb/pull/2103#discussion_r4078981105), [shared configuration](https://github.com/slatedb/slatedb/pull/2103#discussion_r4079040923), [building SSTs without copying](https://github.com/slatedb/slatedb/pull/2103#discussion_r4202127474), [sorting in the application](https://github.com/slatedb/slatedb/pull/2103#discussion_r4204482400), and [routing from key bounds](https://github.com/slatedb/slatedb/pull/2103#discussion_r4204648367).
-- RFC #2103 reviews of the [write-only Lsm](https://github.com/slatedb/slatedb/pull/2103#discussion_r4575091524), [sequences at ingestion](https://github.com/slatedb/slatedb/pull/2103#discussion_r4575091605), [batch ingestion](https://github.com/slatedb/slatedb/pull/2103#discussion_r4575091581), [L0 overrun and trivial moves](https://github.com/slatedb/slatedb/pull/2103#discussion_r4645403774), and [one entry per key](https://github.com/slatedb/slatedb/pull/2103#discussion_r4645441858).
+- RFC #2103 discussions of the [LsmBulkLoader client](https://github.com/slatedb/slatedb/pull/2103#pullrequestreview-5286827487), [retry guarantees](https://github.com/slatedb/slatedb/pull/2103#discussion_r4078981105), [shared configuration](https://github.com/slatedb/slatedb/pull/2103#discussion_r4079040923), [building SSTs without copying](https://github.com/slatedb/slatedb/pull/2103#discussion_r4202127474), [sorting in the application](https://github.com/slatedb/slatedb/pull/2103#discussion_r4204482400), and [routing from key bounds](https://github.com/slatedb/slatedb/pull/2103#discussion_r4204648367).
+- RFC #2103 reviews of the [write-only LsmBulkLoader](https://github.com/slatedb/slatedb/pull/2103#discussion_r4575091524), [sequences at ingestion](https://github.com/slatedb/slatedb/pull/2103#discussion_r4575091605), [batch ingestion](https://github.com/slatedb/slatedb/pull/2103#discussion_r4575091581), [L0 overrun and trivial moves](https://github.com/slatedb/slatedb/pull/2103#discussion_r4645403774), and [one entry per key](https://github.com/slatedb/slatedb/pull/2103#discussion_r4645441858).
 - [Issue #1105](https://github.com/slatedb/slatedb/issues/1105), including [read and freeze coordination](https://github.com/slatedb/slatedb/issues/1105#issuecomment-3666587872).
 - [Pluggable WAL](0030-pluggable-wal.md), [sequence tracking](0012-sequence-tracker.md), [checkpoints](0004-checkpoints.md), and [GC-safe SST identifiers](0029-gc-safe-sst-ulid-timestamps.md).
 - [Segment-oriented compaction](0024-segment-oriented-compaction.md) and [compaction filters](0017-compaction-filters.md).
