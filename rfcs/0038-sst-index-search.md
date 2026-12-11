@@ -56,7 +56,7 @@ Today the search works like this:
 
 1. The cache keeps the index as the FlatBuffer from the file (`SsTableIndexOwned`). The search reads it in place with `root_unchecked`.
 2. The search is a binary search over the `block_meta` vector. A compacted SST of 256 MiB (the default `max_sst_size`) has about 65K blocks of 4 KiB, so a search takes about 16 steps.
-3. Each step reads the index key of one block and compares it with the search key. The index key is a lower bound for the keys in the block. It is the shortest prefix of the first key of the block that is above the last key of the block before it. The first block always has an empty index key. The FlatBuffer stores the index key in the field `first_key`.
+3. Each step reads the index key of one block and compares it with the search key. The index key is a lower bound for the keys in the block. It is the shortest prefix of the first key of the block that is above the last key of the block before it. In a data SST, the first block always has an empty index key. The FlatBuffer stores the index key in the field `first_key`.
 4. After the search, `partitions_covering_key` compares at least one more index key, to find the blocks whose index key equals the search key. It compares one more index key for each such block. This one-search path for point keys came from [#2203](https://github.com/slatedb/slatedb/pull/2203).
 
 This approach has these costs:
@@ -89,11 +89,11 @@ A profile of point gets on AWS Graviton shows the size of this cost. In the test
 
 ```text
 SsTableIndexOwned
-  Arc<IndexArrays>
+  Arc<DecodedIndex>
 ```
 
 ```text
-IndexArrays
+DecodedIndex
   block_offsets [u64; n]          block offset
   encoded_lens  Option<[u32; n]>  block length (None when no block has padding)
   index_keys    [u8]              all index keys, one after the other
@@ -118,7 +118,7 @@ A shared prefix belongs to a range of keys, and its boundary keys define it. Tak
 
 The size of the group sets how well heads work. With one group for the whole SST, a single key in a different part of the key space shortens the shared prefix for all keys. With small groups, such a key affects only its own group. The next section uses groups of 15 keys, one for each node of the B+ tree. "B-Trees Are Back" takes the prefix of each B-tree node from its boundary keys in the same way, and RocksDB `format_version` 8 stores the common key prefix of each index block one time ([RocksDB PR 15117](https://github.com/facebook/rocksdb/pull/15117)).
 
-Smaller groups keep more heads distinct, but they cost more. Each group stores the location of its shared prefix. The search also computes the head of the key again for each group that it visits. Larger groups, such as one for the whole SST, store fewer prefix locations and compute fewer heads, but one unusual key or one large parent then makes more values equal, and each tie costs an index key compare. This RFC fixes the size at one node (see Open Questions).
+Smaller groups keep more heads distinct, but they cost more. Each group stores the length of its shared prefix. The search also computes the head of the key again for each group that it visits. Larger groups, such as one for the whole SST, store fewer prefix lengths and compute fewer heads, but one unusual key or one large parent then makes more values equal, and each tie costs an index key compare. This RFC fixes the size at one node (see Open Questions).
 
 In the isolated test, a binary search over heads is 2.0× to 2.3× faster than a binary search over the index keys in the flat arrays when the index is in the CPU cache (77 to 83 ns against 164 to 189 ns). It is 1.2× to 1.5× faster when the index is not in the CPU cache (413 to 532 ns against 598 to 747 ns). Both searches read the same arrays and use no tree.
 
@@ -131,13 +131,14 @@ Each node has 128 bytes and is aligned to 128 bytes. This is one cache line on C
 ```rust
 #[repr(C, align(128))]
 struct Node {
-    prefix_start: u32,  // start of the shared prefix in `index_keys`
-    prefix_len: u32,    // length of the shared prefix
+    prefix_len: u64,    // length of the shared prefix
     heads: [u64; 15],   // head of the index key of each child or block
 }
 ```
 
-The prefix is the start of the lower boundary key, so the node stores only its location. A search key usually starts with the prefix, because the parent sent it to the node, so the search skips the prefix without reading it. Only in the first and last node of a level can the key be outside the boundary keys. These two nodes compare the key with the prefix bytes first.
+The tree also stores copies of two keys. `low_key` is the first non-empty index key: the key of block 1 in a data SST, and of block 0 in a WAL SST. `high_key` is the last index key. The first node of each level uses `low_key` as its lower boundary key, and the last node uses `high_key` as its upper boundary key.
+
+Before the descent, the search compares the key with these two keys. A key above `high_key` is above every index key. A key below `low_key` can only be above an empty index key of block 0. Every other key is between the boundary keys of each node that it reaches. So the key starts with the shared prefix of the node, and the search skips the prefix without reading it.
 
 ```text
 StaticBTree   (5 levels for n = 65K)
@@ -173,6 +174,8 @@ The pseudocode for the search is:
 ```text
 candidates(key, cmp):    # cmp is <= for partition_point_le, < otherwise
     if the index is empty: return 0..0
+    if key > high_key: return n..n
+    if key < low_key: return 0..low_block            # low_block: the block of low_key
     node = root
     for each level from the root down to the leaves:
         v = head(key, node.prefix_len)
@@ -195,7 +198,7 @@ partitions_covering_key(key):
     return first_equal.saturating_sub(1)..end
 ```
 
-The index builds the tree when it has at least one block. For an empty index, `IndexArrays::tree` is `None`, and the search finds no blocks.
+The index builds the tree when it has at least one block. For an empty index, `DecodedIndex::tree` is `None`, and the search finds no blocks.
 
 ### API changes inside the crate
 
@@ -404,7 +407,7 @@ The isolated test times each step of the design on its own, on Graviton. It find
 
 - Should the size of the group for a shared prefix be tunable? Answer: no. It is fixed at one node. A later change can make it tunable if a workload needs it.
 - The head has 8 bytes. Is this the right size? A wider head keeps more values distinct, but a node then holds fewer values. Answer: 8 bytes is a good start, and it keeps the tree small.
-- Should the prefix location of a node be in a slot of the node, or in a separate array for each level? Answer: a slot. A separate array gives 16 heads in a node, so up to 65,536 blocks need 4 levels, not 5. But it removes only the root level, which is almost always in the CPU cache, and it adds one memory read for each level.
+- Should the prefix length of a node be in a slot of the node, or in a separate array for each level? Answer: a slot. A separate array gives 16 heads in a node, so up to 65,536 blocks need 4 levels, not 5. But it removes only the root level, which is almost always in the CPU cache, and it adds one memory read for each level.
 - Are evenly spaced keys, such as big-endian sequence numbers, common among SlateDB users? The answer decides whether the interpolation guess is worth its own phase.
 - How much faster is the node search with explicit SIMD, on x86 and on ARM?
 
@@ -426,3 +429,4 @@ The isolated test times each step of the design on its own, on Graviton. It find
 - 2026-11-09: first draft.
 - 2026-11-17: one shared prefix for each tree node, not for each SST. Updated the prototype and the performance numbers.
 - 2026-11-19: the disk cache stores the arrays, not the FlatBuffer.
+- 2026-12-10: a node stores only its prefix length. The search compares the key with the first non-empty and the last index key before the descent.
