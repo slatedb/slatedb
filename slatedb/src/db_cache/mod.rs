@@ -47,7 +47,7 @@ pub const DEFAULT_META_CACHE_CAPACITY: u64 = 128 * 1024 * 1024;
 
 /// A `FnOnce` returning a future that produces a [`CachedEntry`] on cache miss.
 ///
-/// Used by [`DbCache::fetch_block`] and friends to load an entry into the cache. The closure
+/// Used by [`DbCache::fetch`] to load an entry into the cache. The closure
 /// is invoked at most once per concurrent fetch group; subsequent callers for the same key
 /// receive the same result.
 pub type CacheLoader =
@@ -60,6 +60,31 @@ pub enum CacheLookup {
     Miss,
     /// The cache supplied the entry, including through a concurrent fetch.
     Hit,
+}
+
+/// The SST section that a cache entry holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheKind {
+    /// A data block.
+    Block,
+    /// An SST index.
+    Index,
+    /// The filters of an SST.
+    Filter,
+    /// The stats of an SST.
+    Stats,
+}
+
+impl CacheKind {
+    /// Returns the name used in error logs.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            CacheKind::Block => "block",
+            CacheKind::Index => "index",
+            CacheKind::Filter => "filter",
+            CacheKind::Stats => "stats",
+        }
+    }
 }
 
 /// A fetched entry and the result of its cache lookup.
@@ -100,7 +125,7 @@ impl CacheFetch {
 /// ```
 /// use async_trait::async_trait;
 /// use slatedb::{Db, Error};
-/// use slatedb::db_cache::{DbCache, CachedEntry, CachedKey};
+/// use slatedb::db_cache::{CacheKind, DbCache, CachedEntry, CachedKey};
 /// use slatedb::object_store::memory::InMemory;
 /// use std::collections::HashMap;
 /// use std::sync::{Arc, Mutex};
@@ -131,22 +156,11 @@ impl CacheFetch {
 ///
 /// #[async_trait]
 /// impl DbCache for MyCache {
-///     async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
-///         let guard = self.inner.lock().unwrap();
-///         Ok(guard.data.get(key).cloned())
-///     }
-///
-///     async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
-///         let guard = self.inner.lock().unwrap();
-///         Ok(guard.data.get(key).cloned())
-///     }
-///
-///     async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
-///         let guard = self.inner.lock().unwrap();
-///         Ok(guard.data.get(key).cloned())
-///     }
-///
-///     async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, Error> {
+///     async fn get(
+///         &self,
+///         _kind: CacheKind,
+///         key: &CachedKey,
+///     ) -> Result<Option<CachedEntry>, Error> {
 ///         let guard = self.inner.lock().unwrap();
 ///         Ok(guard.data.get(key).cloned())
 ///     }
@@ -184,10 +198,15 @@ impl CacheFetch {
 /// ```
 #[async_trait]
 pub trait DbCache: Send + Sync {
-    async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error>;
-    async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error>;
-    async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error>;
-    async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error>;
+    /// Returns the entry for `key`, or `None` on a miss. `kind` tells which SST section the
+    /// entry holds.
+    async fn get(
+        &self,
+        kind: CacheKind,
+        key: &CachedKey,
+    ) -> Result<Option<CachedEntry>, crate::Error>;
+    /// Inserts `value` for `key`. Use [`CachedEntry::kind`] to inspect which SST section
+    /// `value` holds.
     async fn insert(&self, key: CachedKey, value: CachedEntry);
     #[allow(dead_code)]
     async fn remove(&self, key: &CachedKey);
@@ -221,68 +240,26 @@ pub trait DbCache: Send + Sync {
         Ok(())
     }
 
-    /// Fetch a data-block entry, invoking `loader` on cache miss.
+    /// Fetch an entry, invoking `loader` on cache miss.
     ///
     /// Custom implementations must report the lookup result in [`CacheFetch::lookup`].
     /// Return [`CacheLookup::Miss`] when this fetch loads the entry from object storage.
     /// Return [`CacheLookup::Hit`] when memory, disk, or a concurrent fetch supplies the entry.
     /// The cache wrapper uses this result to update hit and miss counters.
     /// It does not track whether the supplied loader runs.
-    /// This contract also applies to [`Self::fetch_index`], [`Self::fetch_filter`], and [`Self::fetch_stats`].
     ///
     /// Implementations should deduplicate concurrent fetches: if multiple callers request the
     /// same key while it is being loaded, only one should run `loader` and the rest should
     /// share its result. The default implementation does **not** dedup; it simply does a
     /// get-miss-load-insert. Override in implementations whose backing cache exposes a
     /// dedup-aware fetch primitive (e.g. foyer's `Cache::fetch`).
-    async fn fetch_block(
+    async fn fetch(
         &self,
+        kind: CacheKind,
         key: CachedKey,
         loader: CacheLoader,
     ) -> Result<CacheFetch, crate::Error> {
-        if let Some(entry) = self.get_block(&key).await? {
-            return Ok(CacheFetch::hit(entry));
-        }
-        let entry = loader().await?;
-        self.insert(key, entry.clone()).await;
-        Ok(CacheFetch::miss(entry))
-    }
-
-    /// Fetch an index entry, invoking `loader` on cache miss. See [`Self::fetch_block`].
-    async fn fetch_index(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        if let Some(entry) = self.get_index(&key).await? {
-            return Ok(CacheFetch::hit(entry));
-        }
-        let entry = loader().await?;
-        self.insert(key, entry.clone()).await;
-        Ok(CacheFetch::miss(entry))
-    }
-
-    /// Fetch a filter entry, invoking `loader` on cache miss. See [`Self::fetch_block`].
-    async fn fetch_filter(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        if let Some(entry) = self.get_filter(&key).await? {
-            return Ok(CacheFetch::hit(entry));
-        }
-        let entry = loader().await?;
-        self.insert(key, entry.clone()).await;
-        Ok(CacheFetch::miss(entry))
-    }
-
-    /// Fetch a stats entry, invoking `loader` on cache miss. See [`Self::fetch_block`].
-    async fn fetch_stats(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        if let Some(entry) = self.get_stats(&key).await? {
+        if let Some(entry) = self.get(kind, &key).await? {
             return Ok(CacheFetch::hit(entry));
         }
         let entry = loader().await?;
@@ -500,6 +477,19 @@ impl CachedEntry {
         }
     }
 
+    /// Returns the SST section that this cached entry holds.
+    ///
+    /// This method is public to allow external cache implementations
+    /// to route or apply policies by entry kind on insert or admission.
+    pub fn kind(&self) -> CacheKind {
+        match &self.item {
+            CachedItem::Block(_) => CacheKind::Block,
+            CachedItem::SsTableIndex(_) => CacheKind::Index,
+            CachedItem::Filters(_) | CachedItem::EncodedFilters(_) => CacheKind::Filter,
+            CachedItem::SstStats(_) => CacheKind::Stats,
+        }
+    }
+
     /// Returns the size of the cached entry in bytes.
     ///
     /// This method is public to allow external cache implementations
@@ -561,35 +551,20 @@ impl Default for SplitCache {
 
 #[async_trait]
 impl DbCache for SplitCache {
-    async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        if let Some(cache) = &self.block_cache {
-            cache.get_block(key).await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        if let Some(cache) = &self.meta_cache {
-            cache.get_index(key).await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        if let Some(cache) = &self.meta_cache {
-            cache.get_filter(key).await
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        if let Some(cache) = &self.meta_cache {
-            cache.get_stats(key).await
-        } else {
-            Ok(None)
+    async fn get(
+        &self,
+        kind: CacheKind,
+        key: &CachedKey,
+    ) -> Result<Option<CachedEntry>, crate::Error> {
+        match kind {
+            CacheKind::Block => match &self.block_cache {
+                Some(cache) => cache.get(kind, key).await,
+                None => Ok(None),
+            },
+            CacheKind::Index | CacheKind::Filter | CacheKind::Stats => match &self.meta_cache {
+                Some(cache) => cache.get(kind, key).await,
+                None => Ok(None),
+            },
         }
     }
 
@@ -664,51 +639,21 @@ impl DbCache for SplitCache {
         block_result.and(meta_result)
     }
 
-    async fn fetch_block(
+    async fn fetch(
         &self,
+        kind: CacheKind,
         key: CachedKey,
         loader: CacheLoader,
     ) -> Result<CacheFetch, crate::Error> {
-        if let Some(cache) = &self.block_cache {
-            cache.fetch_block(key, loader).await
-        } else {
-            loader().await.map(CacheFetch::miss)
-        }
-    }
-
-    async fn fetch_index(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        if let Some(cache) = &self.meta_cache {
-            cache.fetch_index(key, loader).await
-        } else {
-            loader().await.map(CacheFetch::miss)
-        }
-    }
-
-    async fn fetch_filter(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        if let Some(cache) = &self.meta_cache {
-            cache.fetch_filter(key, loader).await
-        } else {
-            loader().await.map(CacheFetch::miss)
-        }
-    }
-
-    async fn fetch_stats(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        if let Some(cache) = &self.meta_cache {
-            cache.fetch_stats(key, loader).await
-        } else {
-            loader().await.map(CacheFetch::miss)
+        match kind {
+            CacheKind::Block => match &self.block_cache {
+                Some(cache) => cache.fetch(kind, key, loader).await,
+                None => loader().await.map(CacheFetch::miss),
+            },
+            CacheKind::Index | CacheKind::Filter | CacheKind::Stats => match &self.meta_cache {
+                Some(cache) => cache.fetch(kind, key, loader).await,
+                None => loader().await.map(CacheFetch::miss),
+            },
         }
     }
 }
@@ -766,37 +711,18 @@ impl DbCacheWrapper {
         key.with_scope(self.db_cache_id)
     }
 
-    fn record_fetch_outcome(&self, block_type: &str, result: &Result<CacheFetch, crate::Error>) {
+    fn record_fetch_outcome(&self, kind: CacheKind, result: &Result<CacheFetch, crate::Error>) {
+        let (hit, miss) = self.stats.hit_miss(kind);
         match result {
             Ok(CacheFetch {
                 lookup: CacheLookup::Miss,
                 ..
-            }) => self.record_miss(block_type),
+            }) => miss.increment(1),
             Ok(CacheFetch {
                 lookup: CacheLookup::Hit,
                 ..
-            }) => self.record_hit(block_type),
-            Err(err) => self.record_get_err(block_type, err),
-        }
-    }
-
-    fn record_hit(&self, block_type: &str) {
-        match block_type {
-            "block" => self.stats.data_block_hit.increment(1),
-            "index" => self.stats.index_hit.increment(1),
-            "filter" => self.stats.filter_hit.increment(1),
-            "stats" => self.stats.stats_hit.increment(1),
-            _ => {}
-        }
-    }
-
-    fn record_miss(&self, block_type: &str) {
-        match block_type {
-            "block" => self.stats.data_block_miss.increment(1),
-            "index" => self.stats.index_miss.increment(1),
-            "filter" => self.stats.filter_miss.increment(1),
-            "stats" => self.stats.stats_miss.increment(1),
-            _ => {}
+            }) => hit.increment(1),
+            Err(err) => self.record_get_err(kind.label(), err),
         }
     }
 
@@ -832,70 +758,24 @@ impl DbCacheWrapper {
 
 #[async_trait]
 impl DbCache for DbCacheWrapper {
-    async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
+    async fn get(
+        &self,
+        kind: CacheKind,
+        key: &CachedKey,
+    ) -> Result<Option<CachedEntry>, crate::Error> {
         let scoped_key = self.scoped_key(key);
-        let entry = match self.cache.get_block(&scoped_key).await {
+        let entry = match self.cache.get(kind, &scoped_key).await {
             Ok(e) => e,
             Err(err) => {
-                self.record_get_err("block", &err);
+                self.record_get_err(kind.label(), &err);
                 return Err(err);
             }
         };
+        let (hit, miss) = self.stats.hit_miss(kind);
         if entry.is_some() {
-            self.stats.data_block_hit.increment(1);
+            hit.increment(1);
         } else {
-            self.stats.data_block_miss.increment(1);
-        }
-        Ok(entry)
-    }
-
-    async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        let scoped_key = self.scoped_key(key);
-        let entry = match self.cache.get_index(&scoped_key).await {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_get_err("index", &err);
-                return Err(err);
-            }
-        };
-        if entry.is_some() {
-            self.stats.index_hit.increment(1);
-        } else {
-            self.stats.index_miss.increment(1);
-        }
-        Ok(entry)
-    }
-
-    async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        let scoped_key = self.scoped_key(key);
-        let entry = match self.cache.get_filter(&scoped_key).await {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_get_err("filter", &err);
-                return Err(err);
-            }
-        };
-        if entry.is_some() {
-            self.stats.filter_hit.increment(1);
-        } else {
-            self.stats.filter_miss.increment(1);
-        }
-        Ok(entry)
-    }
-
-    async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        let scoped_key = self.scoped_key(key);
-        let entry = match self.cache.get_stats(&scoped_key).await {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_get_err("stats", &err);
-                return Err(err);
-            }
-        };
-        if entry.is_some() {
-            self.stats.stats_hit.increment(1);
-        } else {
-            self.stats.stats_miss.increment(1);
+            miss.increment(1);
         }
         Ok(entry)
     }
@@ -923,47 +803,15 @@ impl DbCache for DbCacheWrapper {
         self.cache.flush_scope(self.db_cache_id).await
     }
 
-    async fn fetch_block(
+    async fn fetch(
         &self,
+        kind: CacheKind,
         key: CachedKey,
         loader: CacheLoader,
     ) -> Result<CacheFetch, crate::Error> {
         let scoped_key = self.scoped_key(&key);
-        let result = self.cache.fetch_block(scoped_key, loader).await;
-        self.record_fetch_outcome("block", &result);
-        result
-    }
-
-    async fn fetch_index(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        let scoped_key = self.scoped_key(&key);
-        let result = self.cache.fetch_index(scoped_key, loader).await;
-        self.record_fetch_outcome("index", &result);
-        result
-    }
-
-    async fn fetch_filter(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        let scoped_key = self.scoped_key(&key);
-        let result = self.cache.fetch_filter(scoped_key, loader).await;
-        self.record_fetch_outcome("filter", &result);
-        result
-    }
-
-    async fn fetch_stats(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        let scoped_key = self.scoped_key(&key);
-        let result = self.cache.fetch_stats(scoped_key, loader).await;
-        self.record_fetch_outcome("stats", &result);
+        let result = self.cache.fetch(kind, scoped_key, loader).await;
+        self.record_fetch_outcome(kind, &result);
         result
     }
 }
@@ -977,7 +825,7 @@ impl DbCache for DbCacheWrapper {
 ///
 /// Note: every trait method must be forwarded explicitly, including the ones with default
 /// implementations. Falling back to a default here would silently replace the inner cache's
-/// behavior (e.g. foyer's dedup-aware `fetch_*`) for user-provided caches only.
+/// behavior (e.g. foyer's dedup-aware `fetch`) for user-provided caches only.
 pub(crate) struct UnownedDbCache {
     inner: Arc<dyn DbCache>,
 }
@@ -990,20 +838,12 @@ impl UnownedDbCache {
 
 #[async_trait]
 impl DbCache for UnownedDbCache {
-    async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        self.inner.get_block(key).await
-    }
-
-    async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        self.inner.get_index(key).await
-    }
-
-    async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        self.inner.get_filter(key).await
-    }
-
-    async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        self.inner.get_stats(key).await
+    async fn get(
+        &self,
+        kind: CacheKind,
+        key: &CachedKey,
+    ) -> Result<Option<CachedEntry>, crate::Error> {
+        self.inner.get(kind, key).await
     }
 
     async fn insert(&self, key: CachedKey, value: CachedEntry) {
@@ -1031,36 +871,13 @@ impl DbCache for UnownedDbCache {
         self.inner.flush_to_disk().await
     }
 
-    async fn fetch_block(
+    async fn fetch(
         &self,
+        kind: CacheKind,
         key: CachedKey,
         loader: CacheLoader,
     ) -> Result<CacheFetch, crate::Error> {
-        self.inner.fetch_block(key, loader).await
-    }
-
-    async fn fetch_index(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        self.inner.fetch_index(key, loader).await
-    }
-
-    async fn fetch_filter(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        self.inner.fetch_filter(key, loader).await
-    }
-
-    async fn fetch_stats(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        self.inner.fetch_stats(key, loader).await
+        self.inner.fetch(kind, key, loader).await
     }
 }
 
@@ -1113,6 +930,19 @@ pub mod stats {
     }
 
     impl DbCacheStats {
+        pub(super) fn hit_miss(
+            &self,
+            kind: super::CacheKind,
+        ) -> (&Arc<dyn CounterFn>, &Arc<dyn CounterFn>) {
+            use super::CacheKind;
+            match kind {
+                CacheKind::Block => (&self.data_block_hit, &self.data_block_miss),
+                CacheKind::Index => (&self.index_hit, &self.index_miss),
+                CacheKind::Filter => (&self.filter_hit, &self.filter_miss),
+                CacheKind::Stats => (&self.stats_hit, &self.stats_miss),
+            }
+        }
+
         pub(super) fn new(recorder: &MetricsRecorderHelper) -> Self {
             Self {
                 filter_hit: recorder
@@ -1155,6 +985,7 @@ pub mod stats {
 
 #[cfg(test)]
 pub(crate) mod test_utils {
+    use crate::db_cache::CacheKind;
     use crate::db_cache::{CachedEntry, CachedKey, DbCache};
     use async_trait::async_trait;
     use std::collections::HashMap;
@@ -1165,25 +996,11 @@ pub(crate) mod test_utils {
 
     #[async_trait]
     impl DbCache for FailingCache {
-        async fn get_block(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-            Err(
-                crate::error::SlateDBError::from(Arc::new(std::io::Error::other("injected error")))
-                    .into(),
-            )
-        }
-        async fn get_index(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-            Err(
-                crate::error::SlateDBError::from(Arc::new(std::io::Error::other("injected error")))
-                    .into(),
-            )
-        }
-        async fn get_filter(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-            Err(
-                crate::error::SlateDBError::from(Arc::new(std::io::Error::other("injected error")))
-                    .into(),
-            )
-        }
-        async fn get_stats(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
+        async fn get(
+            &self,
+            _kind: CacheKind,
+            _: &CachedKey,
+        ) -> Result<Option<CachedEntry>, crate::Error> {
             Err(
                 crate::error::SlateDBError::from(Arc::new(std::io::Error::other("injected error")))
                     .into(),
@@ -1226,22 +1043,11 @@ pub(crate) mod test_utils {
 
     #[async_trait]
     impl DbCache for TestCache {
-        async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-            let guard = self.items.lock().unwrap();
-            Ok(guard.get(key).cloned())
-        }
-
-        async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-            let guard = self.items.lock().unwrap();
-            Ok(guard.get(key).cloned())
-        }
-
-        async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-            let guard = self.items.lock().unwrap();
-            Ok(guard.get(key).cloned())
-        }
-
-        async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
+        async fn get(
+            &self,
+            _kind: CacheKind,
+            key: &CachedKey,
+        ) -> Result<Option<CachedEntry>, crate::Error> {
             let guard = self.items.lock().unwrap();
             Ok(guard.get(key).cloned())
         }
@@ -1281,6 +1087,7 @@ pub(crate) mod test_utils {
 
 #[cfg(test)]
 mod tests {
+    use super::CacheKind;
 
     use crate::db_cache::{
         CacheFetch, CacheLoader, CacheLookup, CachedEntry, CachedKey, DbCache, DbCacheWrapper,
@@ -1321,25 +1128,21 @@ mod tests {
 
         #[async_trait::async_trait]
         impl DbCache for ReportedLookupCache {
-            async fn get_block(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-                panic!("The wrapper must call fetch_block.");
-            }
-            async fn get_index(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-                panic!("The wrapper must call fetch_index.");
-            }
-            async fn get_filter(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-                panic!("The wrapper must call fetch_filter.");
-            }
-            async fn get_stats(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-                panic!("The wrapper must call fetch_stats.");
+            async fn get(
+                &self,
+                _: CacheKind,
+                _: &CachedKey,
+            ) -> Result<Option<CachedEntry>, crate::Error> {
+                panic!("The wrapper must call fetch.");
             }
             async fn insert(&self, _: CachedKey, _: CachedEntry) {}
             async fn remove(&self, _: &CachedKey) {}
             fn entry_count(&self) -> u64 {
                 0
             }
-            async fn fetch_block(
+            async fn fetch(
                 &self,
+                _: CacheKind,
                 _: CachedKey,
                 _: CacheLoader,
             ) -> Result<CacheFetch, crate::Error> {
@@ -1348,31 +1151,15 @@ mod tests {
                     lookup: self.lookup,
                 })
             }
-            async fn fetch_index(
-                &self,
-                key: CachedKey,
-                loader: CacheLoader,
-            ) -> Result<CacheFetch, crate::Error> {
-                self.fetch_block(key, loader).await
-            }
-            async fn fetch_filter(
-                &self,
-                key: CachedKey,
-                loader: CacheLoader,
-            ) -> Result<CacheFetch, crate::Error> {
-                self.fetch_block(key, loader).await
-            }
-            async fn fetch_stats(
-                &self,
-                key: CachedKey,
-                loader: CacheLoader,
-            ) -> Result<CacheFetch, crate::Error> {
-                self.fetch_block(key, loader).await
-            }
         }
 
         for lookup in [CacheLookup::Miss, CacheLookup::Hit] {
-            for method in ["data_block", "index", "filter", "stats"] {
+            for (kind, expected_entry_kind) in [
+                (CacheKind::Block, "data_block"),
+                (CacheKind::Index, "index"),
+                (CacheKind::Filter, "filter"),
+                (CacheKind::Stats, "stats"),
+            ] {
                 let recorder = Arc::new(DefaultMetricsRecorder::new());
                 let helper = MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default());
                 let mut builder = BlockBuilder::new_latest(4096);
@@ -1390,21 +1177,16 @@ mod tests {
                 let key = CachedKey::from((SST_ID, 0));
                 let loader: CacheLoader =
                     Box::new(|| panic!("This cache supplies its own result."));
-                let fetch = match method {
-                    "data_block" => cache.fetch_block(key, loader).await,
-                    "index" => cache.fetch_index(key, loader).await,
-                    "filter" => cache.fetch_filter(key, loader).await,
-                    "stats" => cache.fetch_stats(key, loader).await,
-                    _ => unreachable!(),
-                }
-                .unwrap();
+                let fetch = cache.fetch(kind, key, loader).await.unwrap();
                 assert_eq!(fetch.lookup, lookup);
                 assert!(Arc::ptr_eq(&fetch.entry.block().unwrap(), &block));
                 for entry_kind in ["data_block", "index", "filter", "stats"] {
                     for (result, expected_lookup) in
                         [("hit", CacheLookup::Hit), ("miss", CacheLookup::Miss)]
                     {
-                        let expected = i64::from(entry_kind == method && lookup == expected_lookup);
+                        let expected = i64::from(
+                            entry_kind == expected_entry_kind && lookup == expected_lookup,
+                        );
                         assert_eq!(
                             lookup_metric_with_labels(
                                 &recorder,
@@ -1412,7 +1194,7 @@ mod tests {
                                 &[("entry_kind", entry_kind), ("result", result)],
                             ),
                             Some(expected),
-                            "method={method}, lookup={lookup:?}, entry_kind={entry_kind}, result={result}",
+                            "kind={kind:?}, lookup={lookup:?}, entry_kind={entry_kind}, result={result}",
                         );
                     }
                 }
@@ -1453,10 +1235,13 @@ mod tests {
         #[case] cache: Arc<dyn DbCache>,
         #[case] retains_entries: bool,
     ) {
-        for (offset, method) in ["data_block", "index", "filter", "stats"]
-            .into_iter()
-            .enumerate()
-        {
+        let kinds = [
+            CacheKind::Block,
+            CacheKind::Index,
+            CacheKind::Filter,
+            CacheKind::Stats,
+        ];
+        for (offset, kind) in kinds.into_iter().enumerate() {
             let key = CachedKey::from((SST_ID, offset as u64));
             let mut builder = BlockBuilder::new_latest(4096);
             assert!(builder
@@ -1466,14 +1251,7 @@ mod tests {
             for attempt in 0..2 {
                 let entry = CachedEntry::with_block(&block);
                 let loader: CacheLoader = Box::new(move || Box::pin(async move { Ok(entry) }));
-                let fetch = match method {
-                    "data_block" => cache.fetch_block(key.clone(), loader).await,
-                    "index" => cache.fetch_index(key.clone(), loader).await,
-                    "filter" => cache.fetch_filter(key.clone(), loader).await,
-                    "stats" => cache.fetch_stats(key.clone(), loader).await,
-                    _ => unreachable!(),
-                }
-                .unwrap();
+                let fetch = cache.fetch(kind, key.clone(), loader).await.unwrap();
                 assert_eq!(
                     fetch.lookup,
                     if attempt == 0 || !retains_entries {
@@ -1509,12 +1287,13 @@ mod tests {
                 })
             })
         };
-        let first = cache.fetch_block(key.clone(), loader);
+        let first = cache.fetch(CacheKind::Block, key.clone(), loader);
         tokio::pin!(first);
         assert!(futures::poll!(&mut first).is_pending());
         loader_started.notified().await;
 
-        let second = cache.fetch_block(
+        let second = cache.fetch(
+            CacheKind::Block,
             key,
             Box::new(|| panic!("The concurrent fetch must share the first loader.")),
         );
@@ -1547,7 +1326,7 @@ mod tests {
 
         for i in 1..4 {
             // when:
-            let _ = cache.get_filter(&key).await;
+            let _ = cache.get(CacheKind::Filter, &key).await;
 
             // then:
             assert_eq!(
@@ -1578,7 +1357,7 @@ mod tests {
 
         for i in 1..4 {
             // when:
-            let _ = cache.get_filter(&key).await;
+            let _ = cache.get(CacheKind::Filter, &key).await;
 
             // then:
             assert_eq!(
@@ -1618,7 +1397,7 @@ mod tests {
 
         for i in 1..4 {
             // when:
-            let _ = cache.get_index(&key).await;
+            let _ = cache.get(CacheKind::Index, &key).await;
 
             // then:
             assert_eq!(
@@ -1649,7 +1428,7 @@ mod tests {
 
         for i in 1..4 {
             // when:
-            let _ = cache.get_index(&key).await;
+            let _ = cache.get(CacheKind::Index, &key).await;
 
             // then:
             assert_eq!(
@@ -1692,7 +1471,7 @@ mod tests {
 
         for i in 1..4 {
             // when:
-            let _ = cache.get_block(&key).await;
+            let _ = cache.get(CacheKind::Block, &key).await;
 
             // then:
             assert_eq!(
@@ -1725,7 +1504,7 @@ mod tests {
 
         for i in 1..4 {
             // when:
-            let _ = cache.get_block(&key).await;
+            let _ = cache.get(CacheKind::Block, &key).await;
 
             // then:
             assert_eq!(
@@ -1760,7 +1539,7 @@ mod tests {
 
         for i in 1..4 {
             // when:
-            let _ = cache.get_stats(&key).await;
+            let _ = cache.get(CacheKind::Stats, &key).await;
 
             // then:
             assert_eq!(
@@ -1791,7 +1570,7 @@ mod tests {
 
         for i in 1..4 {
             // when:
-            let _ = cache.get_stats(&key).await;
+            let _ = cache.get(CacheKind::Stats, &key).await;
 
             // then:
             assert_eq!(
@@ -1827,11 +1606,11 @@ mod tests {
         );
         let key = CachedKey::from((SST_ID, 12345u64));
 
-        // when: each get method returns an error
-        let _ = cache.get_block(&key).await;
-        let _ = cache.get_index(&key).await;
-        let _ = cache.get_filter(&key).await;
-        let _ = cache.get_stats(&key).await;
+        // when: get returns an error for each kind
+        let _ = cache.get(CacheKind::Block, &key).await;
+        let _ = cache.get(CacheKind::Index, &key).await;
+        let _ = cache.get(CacheKind::Filter, &key).await;
+        let _ = cache.get(CacheKind::Stats, &key).await;
 
         // then:
         assert_eq!(
@@ -1874,8 +1653,16 @@ mod tests {
             )
             .await;
 
-        assert!(cache_a.get_filter(&key).await.unwrap().is_some());
-        assert!(cache_b.get_filter(&key).await.unwrap().is_none());
+        assert!(cache_a
+            .get(CacheKind::Filter, &key)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(cache_b
+            .get(CacheKind::Filter, &key)
+            .await
+            .unwrap()
+            .is_none());
 
         cache_b
             .insert(key.clone(), CachedEntry::with_filters(&[named]))
@@ -1902,8 +1689,8 @@ mod tests {
             .insert(key.clone(), CachedEntry::with_sst_index(Arc::clone(&index)))
             .await;
 
-        assert!(cache_a.get_index(&key).await.unwrap().is_some());
-        assert!(cache_b.get_index(&key).await.unwrap().is_none());
+        assert!(cache_a.get(CacheKind::Index, &key).await.unwrap().is_some());
+        assert!(cache_b.get(CacheKind::Index, &key).await.unwrap().is_none());
 
         cache_b
             .insert(key.clone(), CachedEntry::with_sst_index(Arc::clone(&index)))
@@ -1931,8 +1718,8 @@ mod tests {
             .insert(key.clone(), CachedEntry::with_block(&block))
             .await;
 
-        assert!(cache_a.get_block(&key).await.unwrap().is_some());
-        assert!(cache_b.get_block(&key).await.unwrap().is_none());
+        assert!(cache_a.get(CacheKind::Block, &key).await.unwrap().is_some());
+        assert!(cache_b.get(CacheKind::Block, &key).await.unwrap().is_none());
 
         cache_b
             .insert(key.clone(), CachedEntry::with_block(&block))
@@ -1966,8 +1753,8 @@ mod tests {
 
         cache_a.flush_to_disk().await.unwrap();
 
-        assert!(cache_a.get_block(&key).await.unwrap().is_none());
-        assert!(cache_b.get_block(&key).await.unwrap().is_some());
+        assert!(cache_a.get(CacheKind::Block, &key).await.unwrap().is_none());
+        assert!(cache_b.get(CacheKind::Block, &key).await.unwrap().is_some());
         assert_eq!(1, shared_cache.entry_count());
         assert_eq!(1, shared_cache.spilled_keys().len());
     }
@@ -2022,7 +1809,11 @@ mod tests {
         // this is what lets a caller that reuses a db_cache_id across a `Db` reopen see
         // disk entries an earlier instance evacuated there before closing.
         assert!(
-            reopened.get_block(&key).await.unwrap().is_some(),
+            reopened
+                .get(CacheKind::Block, &key)
+                .await
+                .unwrap()
+                .is_some(),
             "reopening with the same db_cache_id should recover the previous instance's entries"
         );
     }
@@ -2131,7 +1922,7 @@ mod tests {
             Arc::new(builder.build().unwrap())
         }
 
-        /// A cache whose `fetch_*` overrides always return `marker` without running the
+        /// A cache whose `fetch` override always returns `marker` without running the
         /// loader (like foyer's dedup-aware fetches). If the trait's default fetch runs
         /// instead, the loader's entry comes back and the marker assertion fails.
         struct ProbeCache {
@@ -2143,16 +1934,11 @@ mod tests {
 
         #[async_trait::async_trait]
         impl DbCache for ProbeCache {
-            async fn get_block(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-                Ok(None)
-            }
-            async fn get_index(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-                Ok(None)
-            }
-            async fn get_filter(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-                Ok(None)
-            }
-            async fn get_stats(&self, _: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
+            async fn get(
+                &self,
+                _kind: CacheKind,
+                _: &CachedKey,
+            ) -> Result<Option<CachedEntry>, crate::Error> {
                 Ok(None)
             }
             async fn insert(&self, _: CachedKey, _: CachedEntry) {}
@@ -2172,29 +1958,9 @@ mod tests {
                 self.flush_to_disk_called.store(true, Ordering::SeqCst);
                 Ok(())
             }
-            async fn fetch_block(
+            async fn fetch(
                 &self,
-                _: CachedKey,
-                _: CacheLoader,
-            ) -> Result<CacheFetch, crate::Error> {
-                Ok(CacheFetch::hit(self.marker.clone()))
-            }
-            async fn fetch_index(
-                &self,
-                _: CachedKey,
-                _: CacheLoader,
-            ) -> Result<CacheFetch, crate::Error> {
-                Ok(CacheFetch::hit(self.marker.clone()))
-            }
-            async fn fetch_filter(
-                &self,
-                _: CachedKey,
-                _: CacheLoader,
-            ) -> Result<CacheFetch, crate::Error> {
-                Ok(CacheFetch::hit(self.marker.clone()))
-            }
-            async fn fetch_stats(
-                &self,
+                _kind: CacheKind,
                 _: CachedKey,
                 _: CacheLoader,
             ) -> Result<CacheFetch, crate::Error> {
@@ -2218,10 +1984,22 @@ mod tests {
         let key = || CachedKey::from((SST_ID, 0u64));
 
         let fetched = [
-            unowned.fetch_block(key(), loader()).await.unwrap(),
-            unowned.fetch_index(key(), loader()).await.unwrap(),
-            unowned.fetch_filter(key(), loader()).await.unwrap(),
-            unowned.fetch_stats(key(), loader()).await.unwrap(),
+            unowned
+                .fetch(CacheKind::Block, key(), loader())
+                .await
+                .unwrap(),
+            unowned
+                .fetch(CacheKind::Index, key(), loader())
+                .await
+                .unwrap(),
+            unowned
+                .fetch(CacheKind::Filter, key(), loader())
+                .await
+                .unwrap(),
+            unowned
+                .fetch(CacheKind::Stats, key(), loader())
+                .await
+                .unwrap(),
         ];
         for entry in fetched {
             assert!(
@@ -2246,6 +2024,38 @@ mod tests {
         assert!(
             probe.flush_to_disk_called.load(Ordering::SeqCst),
             "flush_to_disk was not forwarded to the inner cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cached_entry_kind() {
+        let sst_format = SsTableFormat::default();
+        let sst = build_test_sst(&sst_format, 1).await;
+        let data = sst.remaining_as_bytes();
+        let block = sst_format
+            .read_block_raw(&sst.info, &sst.index, 0, &data)
+            .await
+            .unwrap();
+
+        assert_eq!(CachedEntry::with_block(&block).kind(), CacheKind::Block);
+        assert_eq!(
+            CachedEntry::with_sst_index(Arc::clone(&sst.index)).kind(),
+            CacheKind::Index
+        );
+        assert_eq!(
+            CachedEntry::with_filters(&sst.filters).kind(),
+            CacheKind::Filter
+        );
+        let encoded_filter = CachedEntry {
+            item: super::CachedItem::EncodedFilters(Arc::from([super::EncodedCachedFilter {
+                name: BloomFilterPolicy::NAME.to_string(),
+                data: bytes::Bytes::new(),
+            }])),
+        };
+        assert_eq!(encoded_filter.kind(), CacheKind::Filter);
+        assert_eq!(
+            CachedEntry::with_sst_stats(Arc::new(crate::sst_stats::SstStats::default())).kind(),
+            CacheKind::Stats
         );
     }
 }

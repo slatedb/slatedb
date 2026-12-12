@@ -55,6 +55,7 @@
 //! ```
 //!
 
+use crate::db_cache::CacheKind;
 use crate::{
     db_cache::{
         instrumented_loader, CacheFetch, CacheLoader, CacheLookup, CachedEntry, CachedKey, DbCache,
@@ -76,32 +77,18 @@ impl FoyerHybridCache {
     }
 }
 
-impl FoyerHybridCache {
-    async fn get(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
+#[async_trait]
+impl DbCache for FoyerHybridCache {
+    async fn get(
+        &self,
+        _kind: CacheKind,
+        key: &CachedKey,
+    ) -> Result<Option<CachedEntry>, crate::Error> {
         self.inner
             .get(key)
             .await
             .map_err(|e| SlateDBError::from(e).into())
             .map(|maybe_v| maybe_v.map(|v| v.value().clone()))
-    }
-}
-
-#[async_trait]
-impl DbCache for FoyerHybridCache {
-    async fn get_block(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        self.get(key).await
-    }
-
-    async fn get_index(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        self.get(key).await
-    }
-
-    async fn get_filter(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        self.get(key).await
-    }
-
-    async fn get_stats(&self, key: &CachedKey) -> Result<Option<CachedEntry>, crate::Error> {
-        self.get(key).await
     }
 
     async fn insert(&self, key: CachedKey, value: CachedEntry) {
@@ -154,32 +141,9 @@ impl DbCache for FoyerHybridCache {
         Ok(())
     }
 
-    async fn fetch_block(
+    async fn fetch(
         &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        self.dedup_fetch(key, loader).await
-    }
-
-    async fn fetch_index(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        self.dedup_fetch(key, loader).await
-    }
-
-    async fn fetch_filter(
-        &self,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        self.dedup_fetch(key, loader).await
-    }
-
-    async fn fetch_stats(
-        &self,
+        _kind: CacheKind,
         key: CachedKey,
         loader: CacheLoader,
     ) -> Result<CacheFetch, crate::Error> {
@@ -217,6 +181,7 @@ impl FoyerHybridCache {
 #[cfg(test)]
 mod tests {
     use crate::db_cache::foyer_hybrid::FoyerHybridCache;
+    use crate::db_cache::CacheKind;
     use crate::db_cache::{CachedEntry, CachedKey, DbCache};
     use crate::db_state::SsTableId;
     use crate::format::sst::BlockBuilder;
@@ -243,7 +208,7 @@ mod tests {
         let mut found = 0;
         let mut notfound = 0;
         for (k, v) in items {
-            let cached_v = cache.get_block(&k).await.unwrap();
+            let cached_v = cache.get(CacheKind::Block, &k).await.unwrap();
             if let Some(cached_v) = cached_v {
                 assert!(v.block().unwrap().as_ref() == cached_v.block().unwrap().as_ref());
                 found += 1;
@@ -283,13 +248,19 @@ mod tests {
         let (cache, _tempdir) = setup().await;
         let key = CachedKey::from((SsTableId::new(Ulid::new()), 0));
         let loader = || -> CacheLoader { Box::new(|| Box::pin(async { Ok(build_block()) })) };
-        let first = cache.fetch_block(key.clone(), loader()).await.unwrap();
+        let first = cache
+            .fetch(CacheKind::Block, key.clone(), loader())
+            .await
+            .unwrap();
         assert_eq!(first.lookup, CacheLookup::Miss);
-        let second = cache.fetch_block(key.clone(), loader()).await.unwrap();
+        let second = cache
+            .fetch(CacheKind::Block, key.clone(), loader())
+            .await
+            .unwrap();
         assert_eq!(second.lookup, CacheLookup::Hit);
         cache.flush_scope(0).await.unwrap();
         assert!(cache.inner.memory().get(&key).is_none());
-        let third = cache.fetch_block(key, loader()).await.unwrap();
+        let third = cache.fetch(CacheKind::Block, key, loader()).await.unwrap();
         assert_eq!(third.lookup, CacheLookup::Hit);
         assert_eq!(third.entry.size(), first.entry.size());
         cache.close().await.unwrap();
@@ -337,7 +308,7 @@ mod tests {
         // then: all entries should be recoverable from disk
         let mut found = 0;
         for k in &keys {
-            if cache.get_block(k).await.unwrap().is_some() {
+            if cache.get(CacheKind::Block, k).await.unwrap().is_some() {
                 found += 1;
             }
         }
