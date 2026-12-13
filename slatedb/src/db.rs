@@ -13181,7 +13181,7 @@ mod tests {
         );
 
         // Check L0 SST metadata in the persisted manifest and SST footers.
-        let sst_reader = crate::SstReader::new(path, object_store.clone(), None, None);
+        let sst_reader = crate::SstReader::new(path, object_store.clone(), None);
         let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
         let manifest = manifest_store.read_latest_manifest().await.unwrap();
         assert_eq!(manifest.l0().len(), 2);
