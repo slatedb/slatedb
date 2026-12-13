@@ -487,6 +487,15 @@ impl<T: RowEntryIterator> RowEntryIterator for MergeOperatorIterator<T> {
     }
 
     async fn seek(&mut self, next_key: &[u8]) -> Result<(), SlateDBError> {
+        // The delegate is already past the buffered entry. Keep the entry if the seek does not
+        // pass it.
+        if self
+            .buffered_entry
+            .as_ref()
+            .is_some_and(|entry| entry.key >= next_key)
+        {
+            return Ok(());
+        }
         self.buffered_entry = None;
         self.delegate.seek(next_key).await
     }
@@ -817,6 +826,34 @@ mod tests {
         assert!(
             iterator.next().await.unwrap().is_none(),
             "seek should not return a stale buffered entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_seek_keeps_buffered_entry_at_or_after_seek_key() {
+        let data = vec![
+            RowEntry::new_merge(b"key1", b"1", 1),
+            RowEntry::new_value(b"key2", b"v", 2),
+            RowEntry::new_value(b"key3", b"v", 3),
+        ];
+        let mut iterator = MergeOperatorIterator::<MockRowEntryIterator>::new(
+            Arc::new(MockMergeOperator {}),
+            data.into(),
+            true,
+            None,
+            ReadTrace::none(),
+        );
+
+        iterator.init().await.unwrap();
+        assert_eq!(
+            iterator.next().await.unwrap().unwrap().key.as_ref(),
+            b"key1"
+        );
+
+        iterator.seek(b"key2").await.unwrap();
+        assert_eq!(
+            iterator.next().await.unwrap().unwrap().key.as_ref(),
+            b"key2"
         );
     }
 
