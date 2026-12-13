@@ -770,14 +770,15 @@ The union process works as follows:
      well. The old ID is kept in `CompactedSsTableV2` as `original_id` and in `external_db.sst_ids` to allow path 
      resolution 
    - L0 SST views are copied from the source databases (preserving the order within each source database)
-   - Sorted runs are copied from the source manifests. Each source keeps the relative order of its own sorted runs.
-     The union can mix the sorted runs from different sources. This is safe because step 2 guarantees that the
-     sources have no common keys. `UnionRunOrder` sets the order. The default is `Concat`, which copies all sorted runs
-     of one source before the sorted runs of the next source. The order applies to each LSM tree separately: the root
-     tree and each segment. After the order is chosen, the sorted run IDs are regenerated to keep them unique. See
-     [Sorted run order](#sorted-run-order). An optional optimization is to merge similarly sized sorted runs.
-     This reduces the number of sorted runs and the size of the manifest. Only runs from different sources can merge,
-     because their key ranges do not overlap.
+   - Sorted runs are copied from the source manifests. Each source keeps the relative order of its
+     own sorted runs. The union can mix sorted runs from different sources because step 2
+     guarantees disjoint key ranges. `UnionRunOrder` sets the order. The default is `BySize`,
+     which interleaves head runs by ascending estimated visible size. `Concat` copies all sorted
+     runs of one source before the next source. The order applies to each LSM tree separately: the
+     root tree and each segment. After the order is chosen, the union regenerates sorted run IDs to
+     keep them unique. See [Sorted run order](#sorted-run-order). An optional optimization is to
+     merge similarly sized sorted runs. This reduces the number of sorted runs and the size of the
+     manifest. Only runs from different sources can merge, because their key ranges do not overlap.
 4. `last_l0_seq` is set to the maximum of `last_l0_seq` across all input manifests. This ensures that the
    new database's writer assigns sequence numbers higher than any existing data. Without this, new writes
    could receive sequence numbers that collide with those in the carried-over SSTs, breaking snapshot
@@ -794,103 +795,111 @@ The union process works as follows:
 
 ##### Sorted run order
 
-The size-tiered compaction scheduler chooses groups of sorted runs to merge, based on their sizes.
-[RFC 0002](./0002-compaction.md#compaction-scheduler-1) gives the first design of the compaction scheduler.
+The size-tiered compaction scheduler groups consecutive sorted runs by size.
+[RFC 0002](./0002-compaction.md#compaction-scheduler-1) gives the initial scheduler design.
 The [compaction documentation](https://slatedb.io/docs/design/compaction/) and
 [`size_tiered_compaction.rs`](https://github.com/slatedb/slatedb/blob/main/slatedb/src/size_tiered_compaction.rs)
-give the current rules of the size-tiered scheduler.
-It considers runs from newest to oldest.
-It adds the next run if its size is at most `include_size_threshold` times the smallest run already in the group.
+define the current rules.
+The scheduler scans runs from newest to oldest.
+It adds the next run when its size is at most `include_size_threshold` times the smallest run in
+the group.
 A group needs at least `min_compaction_sources` runs.
-After a projection, each new database keeps part of each source run and compacts its data independently.
-With `Concat`, we place all sorted runs from one source before those from the next.
-This can put a small run next to a much larger one and prevent the compactor from merging them.
-The union then keeps its `external_dbs` references to the source databases.
 
-The client sets the order with `CloneBuilder::with_union_run_order`. `UnionRunOrder` has these variants:
+In a normal size-tiered LSM, sorted run sizes grow from newest to oldest.
+`Concat` places all sorted runs from one source before those from the next.
+This puts a large oldest run from one source next to a small newest run from the next source.
+That size jump stops the scheduler from grouping similarly sized runs across sources.
+The union then keeps its `external_dbs` references longer.
 
-- `Concat`: all runs of the first source, then all runs of the second source, and so on. This is the default.
-- `BandInterleave`: make groups of runs of similar size from different sources.
+The client sets the order with `CloneBuilder::with_union_run_order`.
+`UnionRunOrder` has two variants:
 
-These rules apply to `BandInterleave`.
-For each source, the next available run is its newest run that we still need to add.
-Each step takes one run, so each source keeps its original run order.
-The union looks only at the next available run of each source.
-It never skips a run to reach an older run of the same source.
-After a run is added, the next run of the same source becomes a candidate, so a group can contain more than one
-run from the same source.
-If two runs tie, take the run from the source that comes first in key order (step 1).
+- `BySize`: interleave source heads by ascending estimated visible size. This is the default.
+- `Concat`: copy all runs of the first source, then all runs of the second source, and so on.
 
-`BandInterleave` uses two values: `threshold` and `max_group_len`. The client does not set them.
-`CloneBuilder` calculates them from the options of the size-tiered scheduler.
-The client gives these options with `CloneBuilder::with_compactor_options`.
-Thus the union and the scheduler use the same size rule.
-The compactor options do not select the order.
-The client must select `BandInterleave` with `with_union_run_order`.
-The union code gets only the two values. It does not read the compactor options.
-The scheduler does not read the two values.
+`BySize` does not read `CompactorOptions` or assume a specific compaction scheduler.
+It restores the natural ascending size order of an LSM tree using a k-way merge:
 
-- `threshold` is equal to `include_size_threshold`. Step 1 of the algorithm uses it.
-- `max_group_len` is the maximum number of runs in a group.
-  It is equal to the larger of `min_compaction_sources` and `max_compaction_sources - 1`.
+1. For each source, consider only its next available (newest remaining) sorted run.
+   Never skip a run to reach an older run in the same source.
+2. Pick the candidate with the smallest estimated visible size and append it to the output.
+   If two candidates tie in size, pick the source that comes first in key order (step 1).
+   This tie-breaker is for deterministic manifest output, not correctness.
+3. Repeat until all sources have no remaining sorted runs.
 
-`max_group_len` is less than `max_compaction_sources` because of a limit in `BackpressureChecker`.
-`BackpressureChecker` does not start an L0 compaction if the scheduler group that starts at the first sorted run
-has `max_compaction_sources` runs or more.
-Then L0 compactions wait until the compaction of that group is completed, and L0 flushes can stop.
-A shorter first group decreases this risk.
-The risk is still there, because one scheduler group can contain runs from two union groups.
-If `min_compaction_sources` is equal to `max_compaction_sources`, `max_group_len` is equal to `min_compaction_sources`.
-Then the scheduler can compact each group, but the risk does not decrease.
-
-The calculation has these rules:
-
-- If the client does not give compactor options, `CloneBuilder` uses the default options of the size-tiered
-  scheduler.
-- If a calculated value is not usable, `CloneBuilder` selects `Concat` and writes a warning to the log.
-  The API documentation gives the limits.
-- `CompactorOptions` does not name the scheduler. The calculation is correct only for the size-tiered scheduler,
-  which is the default scheduler.
-- `CloneBuilder` reads the compactor options one time, when the clone starts.
-  The first stored manifest keeps the order. If the compactor options change later, the order does not change.
-
-`BandInterleave` works as follows:
-
-1. Let `m` be the size of the smallest run already in the current group.
-   A source's next available run fits if its size is at most `threshold * m`.
-2. If the group has fewer than `max_group_len` runs and at least one run fits, add a fitting run.
-   If any fitting run is at least as large as `m`, choose the smallest of those runs.
-   This keeps `m` unchanged.
-   If every fitting run is smaller than `m`, choose the largest one.
-   This lowers `m` as little as possible.
-   Update `m` to the size of the smallest run in the group.
-3. Otherwise, start a new group.
-   For each source's next available run, do a trial pass: start a group with that run, then apply steps 1 and 2
-   until no run fits. The trial pass does not change the result. It is the only look-ahead of the union.
-   Start with the run that gives the longest trial group.
-   If two runs give the same group length, choose the smaller run.
-   Set `m` to the size of the chosen run.
-
-Example: each source has three sorted runs, newest first, with sizes in MB. The scheduler uses its default options,
-so `threshold` is 4 and `max_group_len` is 7.
+Example 1 (four settled shards, sizes in MB, newest first, default `include_size_threshold = 4`
+and `min_compaction_sources = 4`):
 
 ```
-source A:        20   5   1
-source B:       150  30   2
-Concat:          20   5   1 150  30   2   -> longest group: 20 5 1 (3 runs)
-BandInterleave: 150  30  20   5   2   1   -> all 6 runs form one group
+source A: 1   5  22 100
+source B: 1   6  24 110
+source C: 2   6  25 115
+source D: 2   7  28 120
+
+Concat:   1 5 22 100 1 6 24 110 2 6 25 115 2 7 28 120
+          -> no group reaches 4 runs (0 compactions; 16 SRs remain)
+
+BySize:   1 1 2 2  5 6 6 7  22 24 25 28  100 110 115 120
+          -> 4 groups of 4 runs (all 4 tiers compact; 4 SRs remain)
 ```
 
-The run order changes only the order of the sorted run entries in the new manifest.
-The union does not read, write, or copy SSTs when it changes the run order.
-Each sorted run moves as a whole, with the same SST views and the same `visible_range` on each view.
-Thus a sorted run never contains views from two sources, and reads and projections of each run do not change.
+Example 2 (two shards with uncompacted backlog, sizes in MB, newest first):
+
+```
+source A: 1  2  15  25 120
+source B: 1  3  20  35 150
+
+Concat:   1 2 15 25 120 1 3 20 35 150  -> 0 compactions (10 SRs remain)
+BySize:   1 1 2 3  15 20 25 35  120 150 -> [1 1 2 3] and [15 20 25 35] compact (4 SRs remain)
+```
+
+`BySize` changes only the order of sorted run entries in the new manifest.
+The union does not read, write, or copy SSTs when it reorders runs.
+Each sorted run moves as a whole with its existing SST views and `visible_range` values.
+A sorted run never mixes views from two sources during reordering, so reads and projections do not
+change.
 
 The order has these limits:
 
-- Reordering cannot change a large difference in size between consecutive runs from the same source.
-- After a union, the compactor can merge more data, so it can write more data for a while.
-- Reordering does not make the scheduler rewrite a large oldest run on its own.
+- A two-way union of settled shards usually has only two runs per size tier.
+  With `min_compaction_sources = 4`, neither `Concat` nor `BySize` triggers immediate compaction.
+- Reordering cannot remove a large size gap between consecutive runs from the same source.
+- If many sources each have small head runs, `BySize` places them together at the front.
+  When that front group reaches `max_compaction_sources`, `BackpressureChecker` pauses L0
+  compactions until the first sorted run compaction finishes.
+- Reordering does not rewrite a large oldest run on its own.
+- After a union, the compactor may compact more runs and write more data temporarily.
+
+###### Alternatives considered
+
+- **Band-based grouping (`BandInterleave`) in `CloneBuilder`:**
+  Grouping runs with `include_size_threshold` and `max_group_len` couples `CloneBuilder` to
+  `CompactorOptions` and `SizeTieredCompactionScheduler`.
+  The order freezes in the first manifest and degrades if `include_size_threshold` changes later.
+  On four-way settled unions, greedy packing up to `max_group_len` can also pull runs across tiers
+  and strand the oldest tier below `min_compaction_sources`.
+  Parameter-free `BySize` avoids this coupling and stays valid across threshold changes.
+- **Compactor-side non-consecutive compaction:**
+  Relaxing the consecutive-sources rule in `SizeTieredCompactionScheduler::validate()` breaks
+  `destination == min_sr` (moving a newer run below an older run from the same shard shadows newer
+  keys).
+  `ConflictChecker` tracks only `SourceId`, so concurrent non-consecutive compactions can race on
+  key ranges.
+  `SortedRun::overlaps_range()` checks only a convex hull and gives false positives on gaps or
+  legacy SSTs without `last_entry`.
+- **Compactor-side manifest-only reorder:**
+  `tree.compacted` must stay in strictly descending `sr.id` order, so reordering requires
+  renumbering SR IDs.
+  Renumbering IDs on a live database risks ABA conflicts with in-flight compactions and remote
+  workers, and requires a new compactor protocol action.
+  Union already renumbers all SR IDs once with zero active compactions and proven disjointness.
+- **Metadata-only SR merging at union time:**
+  Combining disjoint same-size SRs from different sources into one `SortedRun` cuts LSM height
+  with zero write amplification and avoids L0 backpressure.
+  However, it keeps all external SST IDs referenced and shrinks each tier below
+  `min_compaction_sources`, which delays `external_dbs` detachment.
+  Users who prefer zero write amplification over eager detachment can enable
+  `CompactorOptions::enable_trivial_move`, which pairs with `BySize` ordering.
 
 ##### Merging SST
 SST views coming from different databases might refer to the same SSTs (but have different `visible_range`s). It might 
