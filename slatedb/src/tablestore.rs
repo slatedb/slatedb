@@ -1342,7 +1342,7 @@ mod tests {
     use crate::db_cache::test_utils::TestCache;
     use crate::db_cache::CacheTarget;
     use crate::db_cache::SplitCache;
-    use crate::db_cache::{CachedKey, DbCache, DbCacheWrapper};
+    use crate::db_cache::{CacheOwner, CachedKey, DbCache, DbCacheWrapper};
     use crate::db_state::SstEpoch;
     use crate::db_state::{SsTableHandle, SsTableInfo};
     use crate::error;
@@ -1951,6 +1951,7 @@ mod tests {
             &recorder,
             Arc::new(DefaultSystemClock::default()),
             1,
+            CacheOwner::Db,
         ));
         let ts = Arc::new(TableStore::new(
             os.clone(),
@@ -2783,6 +2784,7 @@ mod tests {
             &recorder,
             Arc::new(DefaultSystemClock::default()),
             1,
+            CacheOwner::Db,
         ));
         let ts = Arc::new(TableStore::new(
             os.clone(),
@@ -2829,6 +2831,7 @@ mod tests {
             &recorder,
             Arc::new(DefaultSystemClock::default()),
             1,
+            CacheOwner::Db,
         ));
         let ts = Arc::new(TableStore::new(
             os.clone(),
