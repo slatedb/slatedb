@@ -19,6 +19,7 @@ use crate::checkpoint::{
 };
 use crate::config::CheckpointOptions;
 use crate::db::DbInner;
+use crate::db_cache::DbCache;
 use crate::db_status::ClosedResultWriter;
 use crate::dispatcher::MessageHandlerExecutor;
 use crate::error::SlateDBError;
@@ -72,9 +73,9 @@ impl MemtableFlusher {
         }
     }
 
-    pub(crate) fn start(
+    pub(crate) fn start<C: DbCache>(
         &self,
-        inner: Arc<DbInner>,
+        inner: Arc<DbInner<C>>,
         manifest: FenceableManifest,
         tokio_handle: &Handle,
         executor: &MessageHandlerExecutor,

@@ -145,7 +145,7 @@ mod tests {
     use clap::Parser;
     use object_store::memory::InMemory;
     use slatedb::config::{FlushOptions, FlushType};
-    use slatedb::db_cache::CacheKind;
+    use slatedb::db_cache::{CacheKind, DbCache};
 
     #[tokio::test]
     async fn scan_counts_rows_at_the_limit_and_at_eof() {

@@ -1,5 +1,6 @@
 use crate::batch::WriteBatchIterator;
 use crate::bytes_range::BytesRange;
+use crate::db_cache::{DbCache, DefaultDbCache};
 use crate::db_state::{SortedRun, SsTableView};
 use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
@@ -120,7 +121,7 @@ impl<S: RowEntryIterator + 'static> GetIterator<S> {
     }
 }
 
-impl GetIterator<FilterIterator<SstIterator<'static>>> {
+impl<C: DbCache> GetIterator<FilterIterator<SstIterator<'static, C>>> {
     /// Build a per-tree `GetIterator` over the L0 + sorted-run iterators
     /// produced by `tree`. The chain stays flat (no `MergeIterator`) so a
     /// bloom-positive hit short-circuits the walk rather than opening every
@@ -145,7 +146,7 @@ impl GetIterator<FilterIterator<SstIterator<'static>>> {
     pub(crate) fn from_lsm_tree(
         key: Bytes,
         tree: &LsmTreeState,
-        ctx: &SegmentScanContext,
+        ctx: &SegmentScanContext<C>,
         max_seq: Option<u64>,
     ) -> Result<Self, SlateDBError> {
         let l0 = build_l0_point_iters(&tree.l0, ctx)?;
@@ -220,24 +221,24 @@ row_entry_iterator_enum! {
 row_entry_iterator_enum! {
     /// A source of a query, from [`DbIterator::new`]: a point lookup walks
     /// them, a range scan merges them.
-    enum QuerySource {
+    enum QuerySource<C: DbCache> {
         WriteBatch(Box<WriteBatchIterator>),
         Empty(EmptyIterator),
         Memtable(FilterIterator<MemSource>),
         Memtables(Box<MergeIterator<FilterIterator<MemSource>>>),
-        Segments(FilterIterator<SegmentIter>),
+        Segments(FilterIterator<SegmentIter<C>>),
     }
 }
 
-struct ScanIterator {
-    delegate: MergeIterator<QuerySource>,
+struct ScanIterator<C = DefaultDbCache> {
+    delegate: MergeIterator<QuerySource<C>>,
 }
 
-impl ScanIterator {
+impl<C: DbCache> ScanIterator<C> {
     pub(crate) fn new(
-        write_batch_iter: QuerySource,
+        write_batch_iter: QuerySource<C>,
         mem_iters: impl IntoIterator<Item = FilterIterator<MemSource>>,
-        segment_iter: FilterIterator<SegmentIter>,
+        segment_iter: FilterIterator<SegmentIter<C>>,
         order: IterationOrder,
     ) -> Result<Self, SlateDBError> {
         // Three-arm top-level merge: write batch (transaction-only),
@@ -255,7 +256,7 @@ impl ScanIterator {
     }
 }
 
-impl RowEntryIterator for ScanIterator {
+impl<C: DbCache> RowEntryIterator for ScanIterator<C> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         self.delegate.init().await
     }
@@ -270,34 +271,34 @@ impl RowEntryIterator for ScanIterator {
 }
 
 row_entry_iterator_enum! {
-    enum QueryIter {
-        Get(Box<GetIterator<QuerySource>>),
-        Scan(Box<ScanIterator>),
+    enum QueryIter<C: DbCache> {
+        Get(Box<GetIterator<QuerySource<C>>>),
+        Scan(Box<ScanIterator<C>>),
     }
 }
 
 row_entry_iterator_enum! {
-    enum DbIter {
-        MergeOperatorRequired(MergeOperatorRequiredIterator<QueryIter>),
-        MergeOperator(Box<MergeOperatorIterator<QueryIter>>),
+    enum DbIter<C: DbCache> {
+        MergeOperatorRequired(MergeOperatorRequiredIterator<QueryIter<C>>),
+        MergeOperator(Box<MergeOperatorIterator<QueryIter<C>>>),
     }
 }
 
-pub struct DbIterator {
+pub struct DbIterator<C = DefaultDbCache> {
     range: BytesRange,
-    iter: DbIter,
+    iter: DbIter<C>,
     invalidated_error: Option<SlateDBError>,
     last_key: Option<Bytes>,
     order: IterationOrder,
     read_span: tracing::Span,
 }
 
-impl DbIterator {
+impl<C: DbCache> DbIterator<C> {
     pub(crate) async fn new(
         range: BytesRange,
         write_batch_iter: Option<WriteBatchIterator>,
         mem_iters: impl IntoIterator<Item = MemSource>,
-        segment_iter: SegmentIter,
+        segment_iter: SegmentIter<C>,
         max_seq: Option<u64>,
         merge_operator: Option<MergeOperatorType>,
         order: IterationOrder,
@@ -498,13 +499,13 @@ where
 }
 
 /// See [`crate::Db::scan_prefix_by_recency`] for the full contract.
-pub struct DbRecencyIterator {
+pub struct DbRecencyIterator<C = DefaultDbCache> {
     /// Sources not yet drained, from most recent to least recent.
     sources: VecDeque<RecencySource>,
     /// The initialized iterator of the source being drained.
-    current: Option<FilterIterator<RecencyIter>>,
+    current: Option<FilterIterator<RecencyIter<C>>>,
     /// The context used to build the iterator of a source.
-    context: RecencySourceContext,
+    context: RecencySourceContext<C>,
     /// Sticky error. Once building a source, or any underlying `init` or
     /// `next` call, fails, the error is stashed here and every subsequent
     /// `next_entry` returns it instead of advancing, since after a failure
@@ -513,10 +514,10 @@ pub struct DbRecencyIterator {
     read_span: tracing::Span,
 }
 
-impl DbRecencyIterator {
+impl<C: DbCache> DbRecencyIterator<C> {
     pub(crate) fn new(
         sources: VecDeque<RecencySource>,
-        context: RecencySourceContext,
+        context: RecencySourceContext<C>,
         read_span: tracing::Span,
     ) -> Self {
         Self {
@@ -576,10 +577,10 @@ impl DbRecencyIterator {
 }
 
 row_entry_iterator_enum! {
-    enum RecencyIter {
+    enum RecencyIter<C: DbCache> {
         MemTable(Box<MemTableIterator>),
-        Sst(Box<SstIterator<'static>>),
-        SortedRun(Box<SortedRunIterator<'static>>),
+        Sst(Box<SstIterator<'static, C>>),
+        SortedRun(Box<SortedRunIterator<'static, C>>),
     }
 }
 
@@ -593,8 +594,8 @@ pub(crate) enum RecencySource {
 }
 
 /// What a recency scan needs to build the iterator of a [`RecencySource`].
-pub(crate) struct RecencySourceContext {
-    pub(crate) table_store: Arc<TableStore>,
+pub(crate) struct RecencySourceContext<C = DefaultDbCache> {
+    pub(crate) table_store: Arc<TableStore<C>>,
     pub(crate) db_stats: DbStats,
     pub(crate) range: BytesRange,
     pub(crate) sst_iter_options: SstIteratorOptions,
@@ -602,13 +603,13 @@ pub(crate) struct RecencySourceContext {
     pub(crate) read_trace: ReadTrace,
 }
 
-impl RecencySourceContext {
+impl<C: DbCache> RecencySourceContext<C> {
     /// Builds and initializes the iterator for `source`, or returns `None`
     /// when the source cannot hold a key in the range.
     async fn build_and_init_iterator(
         &self,
         source: &RecencySource,
-    ) -> Result<Option<FilterIterator<RecencyIter>>, SlateDBError> {
+    ) -> Result<Option<FilterIterator<RecencyIter<C>>>, SlateDBError> {
         let iter = match source {
             RecencySource::MemTable(table) => {
                 let mut iter = table.range(
@@ -668,7 +669,7 @@ impl RecencySourceContext {
         &self,
         view: SsTableView,
         trace_level: SstTraceLevel,
-    ) -> Result<Option<SstIterator<'static>>, SlateDBError> {
+    ) -> Result<Option<SstIterator<'static, C>>, SlateDBError> {
         SstIterator::new_owned_initialized_with_stats(
             self.range.clone(),
             view,
@@ -686,7 +687,7 @@ impl RecencySourceContext {
         &self,
         views: VecDeque<SsTableView>,
         trace_level: SstTraceLevel,
-    ) -> Result<Box<SortedRunIterator<'static>>, SlateDBError> {
+    ) -> Result<Box<SortedRunIterator<'static, C>>, SlateDBError> {
         let mut iter = SortedRunIterator::new_owned_from_tables(
             views,
             self.range.clone(),
@@ -922,7 +923,7 @@ mod tests {
         older = older
             .with_row_entry(base)
             .with_entry(b"key", b"obsolete", 2);
-        let mut iter = DbIterator::new(
+        let mut iter: DbIterator = DbIterator::new(
             BytesRange::from(Bytes::from_static(b"key")..=Bytes::from_static(b"key")),
             None,
             vec![
@@ -955,7 +956,7 @@ mod tests {
     #[tokio::test]
     async fn test_invalidated_iterator() {
         let mem_iters: VecDeque<MemSource> = VecDeque::new();
-        let mut iter = DbIterator::new(
+        let mut iter: DbIterator = DbIterator::new(
             BytesRange::from(..),
             None,
             mem_iters,
@@ -993,7 +994,7 @@ mod tests {
         let mem_iter2 = TestIterator::new().with_entry(b"key1", b"value3", 95);
 
         // Create DbIterator with max_seq = 100
-        let mut iter = DbIterator::new(
+        let mut iter: DbIterator = DbIterator::new(
             BytesRange::from(..),
             None,
             vec![
@@ -1027,7 +1028,7 @@ mod tests {
             .with_entry(b"key2", b"value2", 2);
 
         // Create a DbIterator over the whole range
-        let mut iter = DbIterator::new(
+        let mut iter: DbIterator = DbIterator::new(
             BytesRange::from(..),
             None,
             vec![MemSource::Test(Box::new(mem_iter))],
@@ -1077,7 +1078,7 @@ mod tests {
 
         // Create DbIterator with WriteBatch
         let mem_iters: VecDeque<MemSource> = VecDeque::new();
-        let mut iter = DbIterator::new(
+        let mut iter: DbIterator = DbIterator::new(
             BytesRange::from(..),
             Some(wb_iter),
             mem_iters,

@@ -22,7 +22,10 @@
 
 pub use crate::db_status::{DbStatus, SegmentPrefix};
 
-use crate::db_cache::CacheTarget;
+use crate::db_cache::{CacheTarget, DbCache, DefaultDbCache};
+use crate::db_iter::{DbIterator, DbRecencyIterator};
+use crate::db_snapshot::DbSnapshot;
+use crate::db_transaction::DbTransaction;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -33,7 +36,6 @@ use object_store::path::Path;
 use object_store::{parse_url_opts, ObjectStore};
 
 use crate::compactor::COMPACTOR_TASK_NAME;
-use crate::db_transaction::DbTransaction;
 use crate::dispatcher::MessageHandlerExecutor;
 use crate::garbage_collector::GC_TASK_NAME;
 use crate::transaction_manager::IsolationLevel;
@@ -51,8 +53,6 @@ use crate::config::{
     Settings, WriteOptions,
 };
 use crate::db_common::extract_segment_prefix;
-use crate::db_iter::{DbIterator, DbRecencyIterator};
-use crate::db_snapshot::DbSnapshot;
 use crate::db_state::{collect_touched_segments, DbState, SsTableHandle, SsTableId};
 use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
@@ -82,12 +82,12 @@ pub use builder::DbReaderBuilder;
 
 pub(crate) mod builder;
 
-pub(crate) struct DbInner {
+pub(crate) struct DbInner<C = DefaultDbCache> {
     pub(crate) state: Arc<RwLock<DbState>>,
     pub(crate) settings: Settings,
-    pub(crate) table_store: Arc<TableStore>,
+    pub(crate) table_store: Arc<TableStore<C>>,
     pub(crate) memtable_flusher: Arc<MemtableFlusher>,
-    pub(crate) write_notifier: SafeSender<BatchWriterMessage>,
+    pub(crate) write_notifier: SafeSender<BatchWriterMessage<C>>,
     pub(crate) db_stats: DbStats,
     /// Kept alive so the underlying `MetricsRecorder` is not dropped while
     /// metric handles in `DbStats` (and other stats structs) are still in use.
@@ -103,7 +103,7 @@ pub(crate) struct DbInner {
     pub(crate) rand: Arc<DbRand>,
     pub(crate) oracle: Arc<DbOracle>,
     pub(crate) flush_merge_operator: Option<MergeOperatorType>,
-    pub(crate) reader: Reader,
+    pub(crate) reader: Reader<C>,
     /// [`wal_observer`] inspects the status of WAL buffer. The WAL buffer itself is owned by
     /// the batch write task.
     pub(crate) wal_observer: DbWalObserver,
@@ -120,14 +120,24 @@ pub(crate) struct DbInner {
 }
 
 impl DbInner {
+    #[allow(unused_variables)]
+    pub(crate) fn wal_enabled_in_options(settings: &Settings) -> bool {
+        #[cfg(feature = "wal_disable")]
+        return settings.wal_enabled;
+        #[cfg(not(feature = "wal_disable"))]
+        return true;
+    }
+}
+
+impl<C: DbCache> DbInner<C> {
     pub(crate) async fn new(
         settings: Settings,
         system_clock: Arc<dyn SystemClock>,
         rand: Arc<DbRand>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         manifest: DirtyObject<Manifest>,
         memtable_flusher: Arc<MemtableFlusher>,
-        write_notifier: SafeSender<BatchWriterMessage>,
+        write_notifier: SafeSender<BatchWriterMessage<C>>,
         wal_observer: Box<dyn WalObserver>,
         recorder: MetricsRecorderHelper,
         fp_registry: Arc<FailPointRegistry>,
@@ -231,7 +241,7 @@ impl DbInner {
         range: BytesRange,
         options: &ScanOptions,
         prefix: Option<Bytes>,
-    ) -> Result<DbIterator, SlateDBError> {
+    ) -> Result<DbIterator<C>, SlateDBError> {
         self.check_closed()?;
         let db_state = self.state.read().view();
         self.reader
@@ -252,7 +262,7 @@ impl DbInner {
         &self,
         prefix: Bytes,
         options: &ScanOptions,
-    ) -> Result<DbRecencyIterator, SlateDBError> {
+    ) -> Result<DbRecencyIterator<C>, SlateDBError> {
         self.check_closed()?;
         let db_state = self.state.read().view();
         self.reader
@@ -260,19 +270,11 @@ impl DbInner {
             .await
     }
 
-    #[allow(unused_variables)]
-    pub(crate) fn wal_enabled_in_options(settings: &Settings) -> bool {
-        #[cfg(feature = "wal_disable")]
-        return settings.wal_enabled;
-        #[cfg(not(feature = "wal_disable"))]
-        return true;
-    }
-
     pub(crate) async fn write_with_options(
         &self,
         batch: WriteBatch,
         options: &WriteOptions,
-        txn: Option<DbTransaction>,
+        txn: Option<DbTransaction<C>>,
     ) -> Result<WriteHandle, SlateDBError> {
         self.db_stats.write_batch_count.increment(1);
         self.db_stats.write_ops.increment(batch.op_count() as u64);
@@ -576,10 +578,18 @@ impl DbInner {
     }
 }
 
-#[derive(Clone)]
-pub struct Db {
-    pub(crate) inner: Arc<DbInner>,
+pub struct Db<C = DefaultDbCache> {
+    pub(crate) inner: Arc<DbInner<C>>,
     task_executor: Arc<MessageHandlerExecutor>,
+}
+
+impl<C> Clone for Db<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            task_executor: Arc::clone(&self.task_executor),
+        }
+    }
 }
 
 impl Db {
@@ -645,7 +655,9 @@ impl Db {
     pub fn builder<P: Into<Path>>(path: P, object_store: Arc<dyn ObjectStore>) -> DbBuilder<P> {
         DbBuilder::new(path, object_store)
     }
+}
 
+impl<C: DbCache> Db<C> {
     /// Close the database.
     ///
     /// ## Returns
@@ -770,7 +782,7 @@ impl Db {
     ///     Ok(())
     /// }
     /// ```
-    pub fn snapshot(&self) -> Result<Arc<DbSnapshot>, crate::Error> {
+    pub fn snapshot(&self) -> Result<Arc<DbSnapshot<C>>, crate::Error> {
         self.inner.check_closed()?;
         let snapshot = DbSnapshot::new(self.inner.clone(), None);
         Ok(snapshot)
@@ -948,7 +960,7 @@ impl Db {
     ///     Ok(())
     /// }
     /// ```
-    pub async fn scan<T>(&self, range: T) -> Result<DbIterator, crate::Error>
+    pub async fn scan<T>(&self, range: T) -> Result<DbIterator<C>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -991,7 +1003,7 @@ impl Db {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -1058,7 +1070,7 @@ impl Db {
         &self,
         prefix: P,
         subrange: T,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1116,7 +1128,7 @@ impl Db {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1233,7 +1245,7 @@ impl Db {
     pub async fn scan_prefix_by_recency<P>(
         &self,
         prefix: P,
-    ) -> Result<DbRecencyIterator, crate::Error>
+    ) -> Result<DbRecencyIterator<C>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
     {
@@ -1297,7 +1309,7 @@ impl Db {
         &self,
         prefix: P,
         options: &ScanOptions,
-    ) -> Result<DbRecencyIterator, crate::Error>
+    ) -> Result<DbRecencyIterator<C>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
     {
@@ -1850,7 +1862,7 @@ impl Db {
     ///     Ok(())
     /// }
     /// ```
-    pub fn begin(&self, isolation_level: IsolationLevel) -> Result<DbTransaction, crate::Error> {
+    pub fn begin(&self, isolation_level: IsolationLevel) -> Result<DbTransaction<C>, crate::Error> {
         self.inner.check_closed()?;
         let txn = DbTransaction::new(
             self.inner.clone(),
@@ -1859,7 +1871,9 @@ impl Db {
         );
         Ok(txn)
     }
+}
 
+impl Db {
     /// Resolve an object store from a URL.
     ///
     /// URL must not have a path component. This is an artifact of the way `object_store`
@@ -1929,7 +1943,9 @@ impl Db {
 }
 
 #[async_trait::async_trait]
-impl DbReadOps for Db {
+impl<C: DbCache> DbReadOps for Db<C> {
+    type Cache = C;
+
     async fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
@@ -1950,7 +1966,7 @@ impl DbReadOps for Db {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -1962,7 +1978,7 @@ impl DbReadOps for Db {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1971,7 +1987,7 @@ impl DbReadOps for Db {
     }
 }
 
-impl DbMetadataOps for Db {
+impl<C: DbCache> DbMetadataOps for Db<C> {
     fn manifest(&self) -> VersionedManifest {
         self.inner.manifest()
     }
@@ -1986,8 +2002,8 @@ impl DbMetadataOps for Db {
 }
 
 #[async_trait::async_trait]
-impl DbWriteOps for Db {
-    type Transaction = DbTransaction;
+impl<C: DbCache> DbWriteOps for Db<C> {
+    type Transaction = DbTransaction<C>;
 
     async fn put_with_options<K, V>(
         &self,
@@ -2041,12 +2057,12 @@ impl DbWriteOps for Db {
         Db::flush_with_options(self, options).await
     }
 
-    fn begin(&self, isolation_level: IsolationLevel) -> Result<DbTransaction, crate::Error> {
+    fn begin(&self, isolation_level: IsolationLevel) -> Result<DbTransaction<C>, crate::Error> {
         Db::begin(self, isolation_level)
     }
 }
 
-impl Db {
+impl<C: DbCache> Db<C> {
     /// See [`DbMetadataOps::manifest`].
     pub fn manifest(&self) -> VersionedManifest {
         <Self as DbMetadataOps>::manifest(self)
@@ -2064,7 +2080,7 @@ impl Db {
 }
 
 #[async_trait::async_trait]
-impl DbCacheManagerOps for Db {
+impl<C: DbCache> DbCacheManagerOps for Db<C> {
     async fn warm_sst(
         &self,
         sst_id: SsTableId,
@@ -12741,7 +12757,7 @@ mod tests {
 
     async fn assert_segmented_scan_matrix<R>(reader: &R, table: &BTreeMap<Bytes, Bytes>)
     where
-        R: DbReadOps + Sync,
+        R: DbReadOps<Cache = DefaultDbCache> + Sync,
     {
         let mut prefix_iter = reader.scan_prefix(b"bbb", ..).await.unwrap();
         test_utils::assert_ranged_db_scan(
@@ -12857,7 +12873,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_db_reader_cache_scoping() {
-        use crate::db_cache::{DbCache, SplitCache};
+        use crate::db_cache::SplitCache;
 
         // Create two separate databases
         let object_store_a: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -12883,7 +12899,7 @@ mod tests {
         db_b.close().await.unwrap();
 
         // Create a shared cache
-        let shared_cache: Arc<dyn DbCache> = Arc::new(SplitCache::new().build());
+        let shared_cache = Arc::new(SplitCache::new());
 
         // Open both databases as readers with the shared cache
         let reader_a = DbReaderBuilder::new("/tmp/test_reader_cache_a", object_store_a)
@@ -12946,7 +12962,7 @@ mod tests {
             CachedEntry::with_block(&builder.build().unwrap())
         }
 
-        async fn open_shared_cache(path: &std::path::Path) -> Arc<dyn DbCache> {
+        async fn open_shared_cache(path: &std::path::Path) -> Arc<FoyerHybridCache> {
             let hybrid = HybridCacheBuilder::new()
                 .with_name("shared_hybrid")
                 .memory(1024 * 1024)

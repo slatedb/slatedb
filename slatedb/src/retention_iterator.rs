@@ -26,7 +26,7 @@ pub(crate) struct RetentionMetrics {
 /// Filters key versions by snapshot sequence and handles expired entries and tombstones.
 ///
 /// The upstream iterator must return keys in ascending order and versions newest first.
-pub(crate) struct RetentionIterator<T: RowEntryIterator> {
+pub(crate) struct RetentionIterator<T> {
     /// The upstream iterator providing entries in decreasing order of sequence numbers
     inner: T,
     /// Buffer for collecting and processing multiple versions of the same key

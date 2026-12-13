@@ -4,7 +4,7 @@ use crate::types::RowEntry;
 
 pub(crate) type FilterPredicate = Box<dyn Fn(&RowEntry) -> bool + Send + Sync>;
 
-pub(crate) struct FilterIterator<T: RowEntryIterator> {
+pub(crate) struct FilterIterator<T> {
     iterator: T,
     predicate: FilterPredicate,
 }

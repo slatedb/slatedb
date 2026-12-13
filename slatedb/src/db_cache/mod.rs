@@ -197,7 +197,7 @@ impl CacheFetch {
 /// }
 /// ```
 #[async_trait]
-pub trait DbCache: Send + Sync {
+pub trait DbCache: Send + Sync + 'static {
     /// Returns the entry for `key`, or `None` on a miss. `kind` tells which SST section the
     /// entry holds.
     async fn get(
@@ -233,10 +233,6 @@ pub trait DbCache: Send + Sync {
     /// Move every entry for this db_cache_id from memory to disk.
     async fn flush_scope(&self, db_cache_id: u64) -> Result<(), crate::Error> {
         let _ = db_cache_id;
-        Ok(())
-    }
-
-    async fn flush_to_disk(&self) -> Result<(), crate::Error> {
         Ok(())
     }
 
@@ -327,19 +323,24 @@ pub(crate) enum CacheOwner {
 /// Built by [`with_db_cache`](crate::db::builder::DbBuilder::with_db_cache) and the default cache
 /// setup to keep the cache, its scope id, and its ownership together internally, instead of
 /// passing them around as separate, easily-mismatched fields.
-pub(crate) struct DbCacheAndScope {
-    pub cache: Arc<dyn DbCache>,
+pub(crate) struct DbCacheAndScope<C> {
+    pub cache: Arc<C>,
     pub db_cache_id: u64,
     pub owner: CacheOwner,
 }
 
-impl DbCacheAndScope {
-    pub(crate) fn new(cache: Arc<dyn DbCache>, db_cache_id: u64, owner: CacheOwner) -> Self {
+impl<C> DbCacheAndScope<C> {
+    pub(crate) fn new(cache: Arc<C>, db_cache_id: u64, owner: CacheOwner) -> Self {
         Self {
             cache,
             db_cache_id,
             owner,
         }
+    }
+
+    /// Changes the cache with `f` and keeps the id and the owner.
+    pub(crate) fn map<C2>(self, f: impl FnOnce(Arc<C>) -> Arc<C2>) -> DbCacheAndScope<C2> {
+        DbCacheAndScope::new(f(self.cache), self.db_cache_id, self.owner)
     }
 }
 
@@ -563,6 +564,9 @@ impl Default for SplitCache {
     }
 }
 
+/// The cache that a database uses when the caller sets no cache.
+pub type DefaultDbCache = SplitCache;
+
 #[async_trait]
 impl DbCache for SplitCache {
     async fn get(
@@ -685,14 +689,14 @@ impl DbCache for SplitCache {
 /// transparently rewrite keys to include the wrapper's `db_cache_id`, isolating WAL and
 /// compacted SST entries per wrapper.
 ///
-/// `db_cache_id` is supplied by the caller at construction time (see [`Self::new`]),
-/// not derived by SlateDB: pass the same id across a legitimate reopen of the same
-/// logical database to recover its warm entries, and different ids for logically
-/// different databases sharing the cache.
-pub(crate) struct DbCacheWrapper {
+/// `db_cache_id` is supplied by the caller at construction time (see
+/// [`DbBuilder::with_db_cache`](crate::DbBuilder::with_db_cache)), not derived by SlateDB: pass
+/// the same id across a legitimate reopen of the same logical database to recover its warm
+/// entries, and different ids for logically different databases sharing the cache.
+pub(crate) struct DbCacheWrapper<C = DefaultDbCache> {
     stats: DbCacheStats,
     system_clock: Arc<dyn SystemClock>,
-    cache: Arc<dyn DbCache>,
+    cache: Arc<C>,
     /// Decides whether [`DbCache::close`] closes the wrapped cache.
     owner: CacheOwner,
     /// Identifier applied to every key passed through this wrapper, supplied by
@@ -706,9 +710,9 @@ pub(crate) struct DbCacheWrapper {
     last_err_log_time: Mutex<Option<DateTime<Utc>>>,
 }
 
-impl DbCacheWrapper {
+impl<C: DbCache> DbCacheWrapper<C> {
     pub(crate) fn new(
-        cache: Arc<dyn DbCache>,
+        cache: Arc<C>,
         recorder: &MetricsRecorderHelper,
         system_clock: Arc<dyn SystemClock>,
         db_cache_id: u64,
@@ -723,13 +727,30 @@ impl DbCacheWrapper {
             system_clock,
         }
     }
+
+    /// Wraps `cache` for a store that has no `Db`. Scope id `0` does not change the keys, the
+    /// metrics are no-ops, and [`DbCache::close`] leaves `cache` open. The wrapper still logs
+    /// errors from `get` and `fetch`.
+    pub(crate) fn unscoped(cache: Arc<C>) -> Arc<Self> {
+        Arc::new(Self::new(
+            cache,
+            &MetricsRecorderHelper::noop(),
+            Arc::new(slatedb_common::clock::DefaultSystemClock::default()),
+            0,
+            CacheOwner::Caller,
+        ))
+    }
+
+    pub(crate) async fn flush_to_disk(&self) -> Result<(), crate::Error> {
+        self.cache.flush_scope(self.db_cache_id).await
+    }
 }
 
 // The minimum interval between which the wrapper logs cache errors at error level. This is used to
 // ensure we don't spam the logs on non-transient errors from the cache.
 const ERROR_LOG_INTERVAL: TimeDelta = TimeDelta::seconds(1);
 
-impl DbCacheWrapper {
+impl<C: DbCache> DbCacheWrapper<C> {
     fn scoped_key(&self, key: &CachedKey) -> CachedKey {
         key.with_scope(self.db_cache_id)
     }
@@ -780,7 +801,7 @@ impl DbCacheWrapper {
 }
 
 #[async_trait]
-impl DbCache for DbCacheWrapper {
+impl<C: DbCache> DbCache for DbCacheWrapper<C> {
     async fn get(
         &self,
         kind: CacheKind,
@@ -823,10 +844,6 @@ impl DbCache for DbCacheWrapper {
             CacheOwner::Db => self.cache.close().await,
             CacheOwner::Caller => Ok(()),
         }
-    }
-
-    async fn flush_to_disk(&self) -> Result<(), crate::Error> {
-        self.cache.flush_scope(self.db_cache_id).await
     }
 
     async fn fetch(
@@ -1559,7 +1576,7 @@ mod tests {
         // given: a cache that always returns errors
         let recorder = Arc::new(DefaultMetricsRecorder::new());
         let helper = MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default());
-        let failing_cache: Arc<dyn DbCache> = Arc::new(super::test_utils::FailingCache);
+        let failing_cache = Arc::new(super::test_utils::FailingCache);
         let cache = DbCacheWrapper::new(
             failing_cache,
             &helper,
@@ -1587,7 +1604,7 @@ mod tests {
         let recorder_a = MetricsRecorderHelper::noop();
         let recorder_b = MetricsRecorderHelper::noop();
         let system_clock = Arc::new(DefaultSystemClock::default());
-        let shared_cache: Arc<dyn DbCache> = Arc::new(TestCache::new());
+        let shared_cache = Arc::new(TestCache::new());
         let cache_a = DbCacheWrapper::new(
             shared_cache.clone(),
             &recorder_a,
@@ -1650,7 +1667,7 @@ mod tests {
         let recorder_a = MetricsRecorderHelper::noop();
         let recorder_b = MetricsRecorderHelper::noop();
         let system_clock = Arc::new(DefaultSystemClock::default());
-        let shared_cache: Arc<dyn DbCache> = Arc::new(TestCache::new());
+        let shared_cache = Arc::new(TestCache::new());
         let cache_a = DbCacheWrapper::new(
             shared_cache.clone(),
             &recorder_a,
@@ -1689,7 +1706,7 @@ mod tests {
         let recorder_a = MetricsRecorderHelper::noop();
         let recorder_b = MetricsRecorderHelper::noop();
         let system_clock = Arc::new(DefaultSystemClock::default());
-        let shared_cache: Arc<dyn DbCache> = Arc::new(TestCache::new());
+        let shared_cache = Arc::new(TestCache::new());
         let cache_a = DbCacheWrapper::new(
             shared_cache.clone(),
             &recorder_a,
@@ -1794,7 +1811,7 @@ mod tests {
         let recorder_1 = MetricsRecorderHelper::noop();
         let recorder_2 = MetricsRecorderHelper::noop();
         let system_clock = Arc::new(DefaultSystemClock::default());
-        let shared_cache: Arc<dyn DbCache> = Arc::new(TestCache::new());
+        let shared_cache = Arc::new(TestCache::new());
 
         // given: a wrapper (simulating a `Db` reopen passed the same caller-supplied
         // db_cache_id) populates an entry...

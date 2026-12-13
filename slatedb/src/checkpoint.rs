@@ -1,5 +1,6 @@
 use crate::config::{CheckpointOptions, CheckpointScope};
 use crate::db::Db;
+use crate::db_cache::DbCache;
 use crate::error::SlateDBError;
 use crate::memtable_flusher::CheckpointCursor;
 use crate::utils::IdGenerator;
@@ -110,7 +111,7 @@ pub(crate) fn checkpoint_outcome_unknown(id: Uuid) -> SlateDBError {
     SlateDBError::CheckpointOutcomeUnknown(id)
 }
 
-impl Db {
+impl<C: DbCache> Db<C> {
     /// Starts a checkpoint and returns a handle to it. With [`CheckpointScope::All`], the
     /// checkpoint includes writes that finish before the call starts. It excludes writes that
     /// start after the call returns. Call [`CheckpointHandle::wait`] to wait until the

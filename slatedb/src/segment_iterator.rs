@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::bytes_range::BytesRange;
+use crate::db_cache::{DbCache, DefaultDbCache};
 use crate::db_iter::GetIterator;
 use crate::db_state::{SortedRun, SsTableView};
 use crate::db_stats::DbStats;
@@ -24,9 +25,8 @@ use crate::utils::build_concurrent;
 /// selected segment in [`Self::for_segment`] before building each child. The
 /// get path binds its single selected segment before constructing its L0 and
 /// sorted-run point iterators.
-#[derive(Clone)]
-pub(crate) struct SegmentScanContext {
-    pub(crate) table_store: Arc<TableStore>,
+pub(crate) struct SegmentScanContext<C = DefaultDbCache> {
+    pub(crate) table_store: Arc<TableStore<C>>,
     pub(crate) range: BytesRange,
     pub(crate) sst_iter_options: SstIteratorOptions,
     /// Maximum number of L0 SSTs or sorted runs to initialize at the same
@@ -50,7 +50,21 @@ pub(crate) struct SegmentScanContext {
     pub(crate) read_trace: ReadTrace,
 }
 
-impl SegmentScanContext {
+impl<C> Clone for SegmentScanContext<C> {
+    fn clone(&self) -> Self {
+        Self {
+            table_store: Arc::clone(&self.table_store),
+            range: self.range.clone(),
+            sst_iter_options: self.sst_iter_options.clone(),
+            max_parallel: self.max_parallel,
+            point_lookup_stats: self.point_lookup_stats.clone(),
+            db_stats: self.db_stats.clone(),
+            read_trace: self.read_trace.clone(),
+        }
+    }
+}
+
+impl<C: DbCache> SegmentScanContext<C> {
     /// Returns a context whose SST options carry the selected segment.
     fn for_segment(&self, segment: &Bytes) -> Self {
         let mut context = self.clone();
@@ -64,38 +78,38 @@ impl SegmentScanContext {
 /// the per-segment merge can preserve key-by-key ordering across both
 /// tiers. Point lookups skip this entirely and build their own flat
 /// chain via [`crate::db_iter::GetIterator::from_lsm_tree`].
-struct RangeTreeIterators {
-    l0: VecDeque<SstIterator<'static>>,
-    sr: VecDeque<SortedRunIterator<'static>>,
+struct RangeTreeIterators<C = DefaultDbCache> {
+    l0: VecDeque<SstIterator<'static, C>>,
+    sr: VecDeque<SortedRunIterator<'static, C>>,
 }
 
 row_entry_iterator_enum! {
-    enum TreeSource {
-        L0(Box<SstIterator<'static>>),
-        SortedRun(Box<SortedRunIterator<'static>>),
+    enum TreeSource<C: DbCache> {
+        L0(Box<SstIterator<'static, C>>),
+        SortedRun(Box<SortedRunIterator<'static, C>>),
     }
 }
 
 row_entry_iterator_enum! {
-    enum SegmentChild {
-        Tree(Box<MergeIterator<TreeSource>>),
+    enum SegmentChild<C: DbCache> {
+        Tree(Box<MergeIterator<TreeSource<C>>>),
         #[cfg(test)]
         Test(Box<tests::VecIter>),
     }
 }
 
 row_entry_iterator_enum! {
-    pub(crate) enum SegmentIter {
-        Scan(Box<SegmentMergeIterator>),
-        Get(Box<GetIterator<FilterIterator<SstIterator<'static>>>>),
+    pub(crate) enum SegmentIter<C: DbCache> {
+        Scan(Box<SegmentMergeIterator<C>>),
+        Get(Box<GetIterator<FilterIterator<SstIterator<'static, C>>>>),
         Empty(EmptyIterator),
         #[cfg(test)]
         Test(Box<crate::test_utils::TestIterator>),
     }
 }
 
-impl RangeTreeIterators {
-    async fn build(tree: &LsmTreeState, ctx: &SegmentScanContext) -> Result<Self, SlateDBError> {
+impl<C: DbCache> RangeTreeIterators<C> {
+    async fn build(tree: &LsmTreeState, ctx: &SegmentScanContext<C>) -> Result<Self, SlateDBError> {
         // Range scans need both L0 and SR iterators, so build them in parallel
         let (l0, sr) = try_join(
             build_l0_range_iters(&tree.l0, ctx),
@@ -116,9 +130,9 @@ impl RangeTreeIterators {
 /// [`SegmentMergeIterator::new`] and the iterator wraps each segment in
 /// `Pending`. Test fixtures that bypass the build path inject already-
 /// initialized iterators wrapped as `Built` via direct field construction.
-enum SegmentIterState {
+enum SegmentIterState<C = DefaultDbCache> {
     Pending(Arc<LsmTreeState>),
-    Built(SegmentChild),
+    Built(SegmentChild<C>),
 }
 
 /// Iterator that walks a sequence of per-segment children in
@@ -159,12 +173,12 @@ enum SegmentIterState {
 /// [`crate::db_iter::GetIterator::from_lsm_tree`] directly. Construction
 /// goes through the [`build_segment_iter`] helper, which dispatches
 /// between the two.
-pub(crate) struct SegmentMergeIterator {
-    children: VecDeque<(Bytes, SegmentIterState)>,
+pub(crate) struct SegmentMergeIterator<C = DefaultDbCache> {
+    children: VecDeque<(Bytes, SegmentIterState<C>)>,
     /// Shared inputs for building `Pending` children. `None` is
     /// permitted only when every child is already `Built` (test
     /// configurations and degenerate empty chains).
-    context: Option<SegmentScanContext>,
+    context: Option<SegmentScanContext<C>>,
     /// Iteration order. Children are stored in this order, and
     /// `count_before` flips its predicate accordingly.
     order: IterationOrder,
@@ -175,7 +189,7 @@ pub(crate) struct SegmentMergeIterator {
     initialized: bool,
 }
 
-impl SegmentMergeIterator {
+impl<C: DbCache> SegmentMergeIterator<C> {
     /// Build a chain over `segments`. Each segment becomes a `Pending`
     /// child wrapping its `LsmTreeState`; promotion is lazy so segments
     /// the query never reaches incur no SST opens. `segments` must be
@@ -183,9 +197,9 @@ impl SegmentMergeIterator {
     /// manifest is preserved by `select_trees`); the constructor
     /// reverses them when `order` is `Descending` so the front of the
     /// deque is always the next segment to emit.
-    fn new(segments: &[Segment], context: SegmentScanContext) -> Self {
+    fn new(segments: &[Segment], context: SegmentScanContext<C>) -> Self {
         let order = context.sst_iter_options.order;
-        let mut children: VecDeque<(Bytes, SegmentIterState)> = segments
+        let mut children: VecDeque<(Bytes, SegmentIterState<C>)> = segments
             .iter()
             .map(|s| (s.prefix.clone(), SegmentIterState::Pending(s.tree.clone())))
             .collect();
@@ -235,7 +249,7 @@ impl SegmentMergeIterator {
     /// (build + init + seek-to-`pending_seek`), so the returned handle
     /// is always ready to serve `next`/`seek` immediately. Returns
     /// `None` only when the chain is exhausted.
-    async fn ensure_front_built(&mut self) -> Result<Option<&mut SegmentChild>, SlateDBError> {
+    async fn ensure_front_built(&mut self) -> Result<Option<&mut SegmentChild<C>>, SlateDBError> {
         if matches!(
             self.children.front(),
             Some((_, SegmentIterState::Pending(_)))
@@ -279,7 +293,7 @@ impl SegmentMergeIterator {
     }
 }
 
-impl RowEntryIterator for SegmentMergeIterator {
+impl<C: DbCache> RowEntryIterator for SegmentMergeIterator<C> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         // Setting the flag is the only thing `init` needs to do. The
         // first child is built lazily on the first `next`/`seek`.
@@ -339,11 +353,11 @@ impl RowEntryIterator for SegmentMergeIterator {
 ///
 /// **Range scans** thread the segments into [`SegmentMergeIterator`],
 /// which lazily promotes each segment as the scan reaches it.
-pub(crate) fn build_segment_iter(
+pub(crate) fn build_segment_iter<C: DbCache>(
     segments: &[Segment],
-    context: SegmentScanContext,
+    context: SegmentScanContext<C>,
     max_seq: Option<u64>,
-) -> Result<SegmentIter, SlateDBError> {
+) -> Result<SegmentIter<C>, SlateDBError> {
     if let Some(point_key) = context.range.as_point() {
         match segments.last() {
             Some(segment) => {
@@ -364,10 +378,10 @@ pub(crate) fn build_segment_iter(
     }
 }
 
-pub(crate) fn build_l0_point_iters(
+pub(crate) fn build_l0_point_iters<C: DbCache>(
     l0: &VecDeque<SsTableView>,
-    ctx: &SegmentScanContext,
-) -> Result<VecDeque<SstIterator<'static>>, SlateDBError> {
+    ctx: &SegmentScanContext<C>,
+) -> Result<VecDeque<SstIterator<'static, C>>, SlateDBError> {
     let mut iters = VecDeque::new();
     let options = ctx.sst_iter_options.clone();
     for sst in l0.iter().cloned() {
@@ -389,11 +403,11 @@ pub(crate) fn build_l0_point_iters(
     Ok(iters)
 }
 
-pub(crate) fn build_sr_point_iters(
+pub(crate) fn build_sr_point_iters<C: DbCache>(
     key: &Bytes,
     compacted: &[SortedRun],
-    ctx: &SegmentScanContext,
-) -> Result<VecDeque<SstIterator<'static>>, SlateDBError> {
+    ctx: &SegmentScanContext<C>,
+) -> Result<VecDeque<SstIterator<'static, C>>, SlateDBError> {
     let mut iters = VecDeque::new();
     let options = ctx.sst_iter_options.clone();
     for sr in compacted.iter() {
@@ -417,10 +431,10 @@ pub(crate) fn build_sr_point_iters(
     Ok(iters)
 }
 
-async fn build_l0_range_iters(
+async fn build_l0_range_iters<C: DbCache>(
     l0: &VecDeque<SsTableView>,
-    ctx: &SegmentScanContext,
-) -> Result<VecDeque<SstIterator<'static>>, SlateDBError> {
+    ctx: &SegmentScanContext<C>,
+) -> Result<VecDeque<SstIterator<'static, C>>, SlateDBError> {
     let table_store = ctx.table_store.clone();
     let range = ctx.range.clone();
     let opts = ctx.sst_iter_options.clone();
@@ -450,10 +464,10 @@ async fn build_l0_range_iters(
     .await
 }
 
-async fn build_sr_range_iters(
+async fn build_sr_range_iters<C: DbCache>(
     compacted: &[SortedRun],
-    ctx: &SegmentScanContext,
-) -> Result<VecDeque<SortedRunIterator<'static>>, SlateDBError> {
+    ctx: &SegmentScanContext<C>,
+) -> Result<VecDeque<SortedRunIterator<'static, C>>, SlateDBError> {
     let range = ctx.range.clone();
     let overlapping: Vec<_> = compacted
         .iter()

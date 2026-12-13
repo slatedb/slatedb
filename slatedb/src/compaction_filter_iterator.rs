@@ -4,7 +4,7 @@ use crate::iter::{RowEntryIterator, TrackedRowEntryIterator};
 use crate::types::RowEntry;
 
 /// Iterator that applies a compaction filter to entries during compaction.
-pub(crate) struct CompactionFilterIterator<T: RowEntryIterator> {
+pub(crate) struct CompactionFilterIterator<T> {
     inner: T,
     filter: Box<dyn CompactionFilter>,
 }

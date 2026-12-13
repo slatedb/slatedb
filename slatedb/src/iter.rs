@@ -64,7 +64,8 @@ pub(crate) trait TrackedRowEntryIterator: RowEntryIterator {
 ///
 /// - The enum may have any attributes, such as doc comments, `#[derive(...)]`
 ///   or `#[allow(...)]`. Put them before the visibility.
-/// - The enum may have one lifetime parameter, and no type parameters.
+/// - The enum may have one lifetime parameter and one type parameter with one
+///   trait bound, in that order.
 /// - Each variant is a tuple variant with exactly one field. That field must
 ///   implement [`RowEntryIterator`].
 /// - A variant may have only doc comments and at most one `#[cfg(...)]`, in that
@@ -73,7 +74,8 @@ pub(crate) trait TrackedRowEntryIterator: RowEntryIterator {
 macro_rules! row_entry_iterator_enum {
     (
         $(#[$meta:meta])*
-        $vis:vis enum $name:ident $(<$lt:lifetime>)? {
+        $vis:vis enum $name:ident
+            $(< $($lt:lifetime)? $(,)? $($tp:ident : $bound:path)? >)? {
             $(
                 $(#[doc = $doc:literal])*
                 $(#[cfg($cfg:meta)])?
@@ -82,7 +84,7 @@ macro_rules! row_entry_iterator_enum {
         }
     ) => {
         $(#[$meta])*
-        $vis enum $name $(<$lt>)? {
+        $vis enum $name $(< $($lt,)? $($tp)? >)? {
             $(
                 $(#[doc = $doc])*
                 $(#[cfg($cfg)])?
@@ -90,7 +92,9 @@ macro_rules! row_entry_iterator_enum {
             ),+
         }
 
-        impl $(<$lt>)? $crate::iter::RowEntryIterator for $name $(<$lt>)? {
+        impl $(< $($lt,)? $($tp: $bound)? >)? $crate::iter::RowEntryIterator
+            for $name $(< $($lt,)? $($tp)? >)?
+        {
             async fn init(&mut self) -> Result<(), $crate::error::SlateDBError> {
                 match self {
                     $($(#[cfg($cfg)])? Self::$variant(iter) => iter.init().await,)+

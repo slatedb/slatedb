@@ -33,6 +33,7 @@ use std::sync::Arc;
 use tracing::instrument;
 
 use crate::config::WriteOptions;
+use crate::db_cache::{DbCache, DefaultDbCache};
 use crate::db_state::DbState;
 use crate::db_transaction::DbTransaction;
 use crate::dispatcher::MessageHandler;
@@ -62,9 +63,9 @@ pub(crate) struct RequestFlushResult {
 
 /// A message processed by the batch writer event loop.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum BatchWriterMessage {
+pub(crate) enum BatchWriterMessage<C = DefaultDbCache> {
     /// Apply a write batch to the WAL and memtable. This may trigger freezing the memtable.
-    WriteBatch(WriteBatchRequest),
+    WriteBatch(WriteBatchRequest<C>),
     /// Request a deferred WAL flush and optionally freeze the active memtable.
     RequestFlush {
         /// If true, freeze the active memtable.
@@ -81,17 +82,17 @@ pub(crate) enum BatchWriterMessage {
     },
 }
 
-pub(crate) struct WriteBatchRequest {
+pub(crate) struct WriteBatchRequest<C = DefaultDbCache> {
     pub(crate) batch: WriteBatch,
     pub(crate) options: WriteOptions,
     pub(crate) done: oneshot::Sender<WriteBatchResult>,
     /// Holds the committing transaction once it is enqueued, ownership
     /// transfers from the caller to the writer. `None` for
     /// non-transactional writes. Fix for #1732.
-    pub(crate) txn: Option<DbTransaction>,
+    pub(crate) txn: Option<DbTransaction<C>>,
 }
 
-impl std::fmt::Debug for BatchWriterMessage {
+impl<C> std::fmt::Debug for BatchWriterMessage<C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BatchWriterMessage::WriteBatch(WriteBatchRequest { batch, options, .. }) => f
@@ -115,13 +116,13 @@ impl std::fmt::Debug for BatchWriterMessage {
     }
 }
 
-pub(crate) struct WriteBatchEventHandler {
-    db_inner: Arc<DbInner>,
+pub(crate) struct WriteBatchEventHandler<C = DefaultDbCache> {
+    db_inner: Arc<DbInner<C>>,
     wal_writer: Option<Box<dyn WalWriter>>,
 }
 
-impl WriteBatchEventHandler {
-    pub(crate) fn new(db_inner: Arc<DbInner>, wal_writer: Option<Box<dyn WalWriter>>) -> Self {
+impl<C: DbCache> WriteBatchEventHandler<C> {
+    pub(crate) fn new(db_inner: Arc<DbInner<C>>, wal_writer: Option<Box<dyn WalWriter>>) -> Self {
         Self {
             db_inner,
             wal_writer,
@@ -130,8 +131,8 @@ impl WriteBatchEventHandler {
 }
 
 #[async_trait]
-impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
-    async fn handle(&mut self, message: BatchWriterMessage) -> Result<(), SlateDBError> {
+impl<C: DbCache> MessageHandler<BatchWriterMessage<C>> for WriteBatchEventHandler<C> {
+    async fn handle(&mut self, message: BatchWriterMessage<C>) -> Result<(), SlateDBError> {
         match message {
             BatchWriterMessage::WriteBatch(WriteBatchRequest {
                 batch,
@@ -198,7 +199,7 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
 
     async fn cleanup(
         &mut self,
-        mut messages: BoxStream<'async_trait, BatchWriterMessage>,
+        mut messages: BoxStream<'async_trait, BatchWriterMessage<C>>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         let error = result.clone().err().unwrap_or(SlateDBError::Closed);
@@ -228,14 +229,14 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
     }
 }
 
-impl DbInner {
+impl<C: DbCache> DbInner<C> {
     #[allow(clippy::panic)]
     #[instrument(level = "trace", skip_all, fields(batch_size = batch.op_count()))]
     async fn write_batch<'a>(
         &'a self,
         batch: WriteBatch,
         options: &WriteOptions,
-        txn: Option<&DbTransaction>,
+        txn: Option<&DbTransaction<C>>,
         mut wal_writer: Option<&mut (dyn WalWriter + 'static)>,
     ) -> Result<WriteBatchResult, SlateDBError> {
         let _options = options;

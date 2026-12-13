@@ -12,6 +12,7 @@
 //! - flush request semantics
 //! - flush waiter bookkeeping
 
+use crate::db_cache::{DbCache, DefaultDbCache};
 use log::debug;
 
 use super::tracker::TrackerMessage;
@@ -110,8 +111,8 @@ pub(crate) struct ManifestWriter {
 
 impl ManifestWriter {
     /// Starts the manifest_writer subsystem by registering with the executor.
-    pub(crate) fn start(
-        db: Arc<DbInner>,
+    pub(crate) fn start<C: DbCache>(
+        db: Arc<DbInner<C>>,
         manifest: FenceableManifest,
         manifest_poll_interval: Duration,
         closed_result: &dyn crate::db_status::ClosedResultWriter,
@@ -235,8 +236,8 @@ impl ManifestWriter {
     }
 }
 
-struct ManifestWriterHandler {
-    db: Arc<DbInner>,
+struct ManifestWriterHandler<C = DefaultDbCache> {
+    db: Arc<DbInner<C>>,
     manifest: FenceableManifest,
     manifest_poll_interval: Duration,
     tracker_tx: SafeSender<TrackerMessage>,
@@ -256,7 +257,7 @@ struct ManifestWriterHandler {
 }
 
 #[async_trait]
-impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
+impl<C: DbCache> MessageHandler<ManifestWriterCommand> for ManifestWriterHandler<C> {
     fn tickers(&mut self) -> Vec<crate::dispatcher::MessageTickerDef<ManifestWriterCommand>> {
         vec![crate::dispatcher::MessageTickerDef::new(
             self.manifest_poll_interval,
@@ -320,9 +321,9 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
     }
 }
 
-impl ManifestWriterHandler {
+impl<C: DbCache> ManifestWriterHandler<C> {
     fn new(
-        db: Arc<DbInner>,
+        db: Arc<DbInner<C>>,
         manifest: FenceableManifest,
         manifest_poll_interval: Duration,
         tracker_tx: SafeSender<TrackerMessage>,

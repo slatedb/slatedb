@@ -6,7 +6,7 @@ use log::{debug, warn};
 use tokio::sync::OnceCell;
 
 use crate::bytes_range::BytesRange;
-use crate::db_cache::CacheTarget;
+use crate::db_cache::{CacheTarget, DbCache};
 use crate::db_state::{SsTableHandle, SsTableId, SsTableView};
 use crate::error::SlateDBError;
 use crate::format::sst_index::SsTableIndexOwned;
@@ -35,8 +35,8 @@ fn find_sst<'a>(
     })
 }
 
-pub(crate) async fn warm_sst_impl(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn warm_sst_impl<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
     manifest: &ManifestCore,
     sst_id: SsTableId,
     targets: &[CacheTarget],
@@ -92,8 +92,8 @@ pub(crate) async fn warm_sst_impl(
     Ok(())
 }
 
-pub(crate) async fn evict_cached_sst_impl(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn evict_cached_sst_impl<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
     manifest: &ManifestCore,
     handle: &SsTableHandle,
     targets: &[CacheTarget],
@@ -116,8 +116,8 @@ pub(crate) async fn evict_cached_sst_impl(
     Ok(())
 }
 
-pub(crate) async fn flush_cache_to_disk_impl(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn flush_cache_to_disk_impl<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
 ) -> Result<(), crate::Error> {
     let Some(cache) = table_store.cache() else {
         debug!("flush_cache_to_disk called on a Db without a block cache configured");
@@ -142,8 +142,8 @@ fn plan_warm_intersections(
         .collect()
 }
 
-async fn warm_data(
-    table_store: &Arc<TableStore>,
+async fn warm_data<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
     handle: &SsTableHandle,
     index_cell: &OnceCell<Result<Arc<SsTableIndexOwned>, SlateDBError>>,
     visible_ranges: &[BytesRange],
@@ -185,8 +185,8 @@ async fn warm_data(
     Ok(())
 }
 
-async fn warm_index(
-    table_store: &Arc<TableStore>,
+async fn warm_index<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
     handle: &SsTableHandle,
     index_cell: &OnceCell<Result<Arc<SsTableIndexOwned>, SlateDBError>>,
     segment: &Bytes,
@@ -195,8 +195,8 @@ async fn warm_index(
     Ok(())
 }
 
-async fn warm_filters(
-    table_store: &Arc<TableStore>,
+async fn warm_filters<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
     handle: &SsTableHandle,
     segment: &Bytes,
 ) -> Result<(), crate::Error> {
@@ -217,8 +217,8 @@ async fn warm_filters(
     Ok(())
 }
 
-async fn warm_stats(
-    table_store: &Arc<TableStore>,
+async fn warm_stats<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
     handle: &SsTableHandle,
     segment: &Bytes,
 ) -> Result<(), crate::Error> {
@@ -233,8 +233,8 @@ async fn warm_stats(
     Ok(())
 }
 
-async fn ensure_index(
-    table_store: &Arc<TableStore>,
+async fn ensure_index<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
     handle: &SsTableHandle,
     index_cell: &OnceCell<Result<Arc<SsTableIndexOwned>, SlateDBError>>,
     segment: &Bytes,
@@ -758,8 +758,12 @@ mod tests {
     // Opens a DB whose tiny fixture SST still carries filters (default
     // min_filter_keys=1000 would suppress them), flushes one SST, and evicts
     // its cache entries so meta sections start empty.
-    async fn open_db_with_evicted_meta_sections() -> (Db, SsTableId, SsTableHandle, Arc<dyn DbCache>)
-    {
+    async fn open_db_with_evicted_meta_sections() -> (
+        Db,
+        SsTableId,
+        SsTableHandle,
+        Arc<crate::db_cache::DbCacheWrapper<crate::db_cache::DefaultDbCache>>,
+    ) {
         let os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let db = Db::builder(PATH, os)
             .with_settings(Settings {

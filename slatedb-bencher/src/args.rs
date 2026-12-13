@@ -147,8 +147,8 @@ pub(crate) struct DbArgs {
 }
 
 impl DbArgs {
-    /// Returns a `(Settings, Option<Arc<dyn DbCache>>)` struct based on DbArgs's arguments.
-    pub(crate) async fn config(&self) -> Result<(Settings, Option<Arc<dyn DbCache>>), Error> {
+    /// Returns a `(Settings, Option<Arc<SplitCache>>)` struct based on DbArgs's arguments.
+    pub(crate) async fn config(&self) -> Result<(Settings, Option<Arc<SplitCache>>), Error> {
         let settings = if let Some(path) = &self.db_options_path {
             Settings::from_file(path)?
         } else {
@@ -182,7 +182,7 @@ impl DbArgs {
                 .with_block_cache(block_cache)
                 .with_meta_cache(meta_cache)
                 .build(),
-        ) as Arc<dyn DbCache>);
+        ));
 
         Ok((settings, db_cache))
     }

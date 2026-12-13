@@ -135,10 +135,9 @@ use crate::config::DbReaderOptions;
 use crate::config::GarbageCollectorOptions;
 use crate::config::{CompactionWorkerOptions, CompactorOptions};
 use crate::config::{EpochClaim, Settings, SstBlockSize};
-use crate::db::Db;
-use crate::db::DbInner;
+use crate::db::{Db, DbInner};
 use crate::db_cache::SplitCache;
-use crate::db_cache::{CacheOwner, DbCache, DbCacheAndScope, DbCacheWrapper};
+use crate::db_cache::{CacheOwner, DbCache, DbCacheAndScope, DbCacheWrapper, DefaultDbCache};
 use crate::db_reader::{DbReader, DbReaderMode};
 use crate::db_status::{ClosedResultWriter, DbStatusManager};
 use crate::dispatcher::MessageHandlerExecutor;
@@ -176,12 +175,12 @@ use uuid::Uuid;
 ///
 /// This builder provides a fluent API for configuring and opening a SlateDB database.
 /// It separates the concerns of configuration options (settings) and components.
-pub struct DbBuilder<P: Into<Path>> {
+pub struct DbBuilder<P: Into<Path>, C = DefaultDbCache> {
     path: P,
     settings: Settings,
     main_object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
-    db_cache: Option<DbCacheAndScope>,
+    db_cache: Option<DbCacheAndScope<C>>,
     block_cache_policy: BlockCachePolicy,
     system_clock: Option<Arc<dyn SystemClock>>,
     gc_runtime: Option<Handle>,
@@ -234,7 +233,9 @@ impl<P: Into<Path>> DbBuilder<P> {
             epoch_claim: EpochClaim::default(),
         }
     }
+}
 
+impl<P: Into<Path>, C: DbCache> DbBuilder<P, C> {
     /// Sets how the writer claims its epoch when it opens the database.
     ///
     /// The default is [`EpochClaim::Increment`]. If the claim fails, opening fails with
@@ -293,7 +294,7 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// Sets the cache to use for the database for caching sst blocks
     ///
     /// SlateDB uses a cache to efficiently store and retrieve blocks and SST metadata locally.
-    /// [`slatedb::db_cache::SplitCache`] is used by default.
+    /// [`DefaultDbCache`] is used by default.
     ///
     /// A cache passed in here remains owned by the caller: it is safe to share it across
     /// multiple `Db`/`DbReader` instances, and [`Db::close`](crate::Db::close) will *not*
@@ -302,13 +303,57 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// `db_cache_id` isolates this database's entries from any other `Db`/`DbReader` sharing
     /// the same cache. Each database should have its own unique `db_cache_id`. The ID can be
     /// reused by the database when it's re-opened to recover any persisted cache data.
-    pub fn with_db_cache(mut self, db_cache: Arc<dyn DbCache>, db_cache_id: u64) -> Self {
-        self.db_cache = Some(DbCacheAndScope::new(
-            db_cache,
-            db_cache_id,
-            CacheOwner::Caller,
-        ));
-        self
+    pub fn with_db_cache<C2: DbCache>(
+        self,
+        db_cache: Arc<C2>,
+        db_cache_id: u64,
+    ) -> DbBuilder<P, C2> {
+        let db_cache = DbCacheAndScope::new(db_cache, db_cache_id, CacheOwner::Caller);
+        self.retype(|_| Some(db_cache))
+    }
+
+    /// Changes the cache type by passing the current cache to `f`. Use it to keep the default
+    /// cache but put it inside your own [`DbCache`] type. In contrast, [`Self::with_db_cache`]
+    /// replaces the current cache with a new cache of any type.
+    ///
+    /// `f` runs only if a cache is set. If the cache is disabled, only the builder type changes.
+    ///
+    /// The `db_cache_id` and the owner do not change. If SlateDB made the cache (the default
+    /// cache), [`Db::close`](crate::Db::close) closes the cache that `f` returns. If you passed the
+    /// cache to [`Self::with_db_cache`], you must still close it yourself.
+    pub fn map_db_cache<C2: DbCache>(self, f: impl FnOnce(Arc<C>) -> Arc<C2>) -> DbBuilder<P, C2> {
+        self.retype(|cache| cache.map(|c| c.map(f)))
+    }
+
+    /// Rebuilds the builder with a new cache.
+    fn retype<C2: DbCache>(
+        self,
+        f: impl FnOnce(Option<DbCacheAndScope<C>>) -> Option<DbCacheAndScope<C2>>,
+    ) -> DbBuilder<P, C2> {
+        DbBuilder {
+            path: self.path,
+            settings: self.settings,
+            main_object_store: self.main_object_store,
+            wal_object_store: self.wal_object_store,
+            db_cache: f(self.db_cache),
+            block_cache_policy: self.block_cache_policy,
+            system_clock: self.system_clock,
+            gc_runtime: self.gc_runtime,
+            write_runtime: self.write_runtime,
+            compactor_builder: self.compactor_builder,
+            gc_builder: self.gc_builder,
+            fp_registry: self.fp_registry,
+            seed: self.seed,
+            sst_block_size: self.sst_block_size,
+            sst_block_alignment: self.sst_block_alignment,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            metrics_recorder: self.metrics_recorder,
+            segment_extractor: self.segment_extractor,
+            wal_writer_init: self.wal_writer_init,
+            epoch_claim: self.epoch_claim,
+        }
     }
 
     /// Disables the sst block/metadata cache
@@ -493,7 +538,7 @@ impl<P: Into<Path>> DbBuilder<P> {
     }
 
     /// Builds and opens the database.
-    pub async fn build(self) -> Result<Db, crate::Error> {
+    pub async fn build(self) -> Result<Db<C>, crate::Error> {
         self.settings.validate()?;
         validate_block_alignment(self.sst_block_alignment, self.settings.compression_codec)?;
 
@@ -620,9 +665,9 @@ impl<P: Into<Path>> DbBuilder<P> {
                 system_clock.clone(),
                 db_cache.db_cache_id,
                 db_cache.owner,
-            )) as Arc<dyn DbCache>
+            ))
         });
-        let table_store = Arc::new(TableStore::new_with_fp_registry(
+        let table_store = Arc::new(TableStore::new_with_cache_and_fp_registry(
             retrying_main_object_store.clone(),
             sst_format.clone(),
             path_resolver.clone(),
@@ -768,7 +813,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 ObjectStoreComponent::Compactor,
                 ObjectStoreType::Main,
             );
-            let compactor_table_store = Arc::new(TableStore::new_with_fp_registry(
+            let compactor_table_store = Arc::new(TableStore::new_with_cache_and_fp_registry(
                 compactor_main_object_store,
                 sst_format.clone(),
                 path_resolver.clone(),
@@ -821,6 +866,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 ObjectStoreComponent::Gc,
                 ObjectStoreType::Main,
             );
+            // GC only lists and deletes SSTs, so it needs no cache.
             let gc_table_store = Arc::new(TableStore::new_with_fp_registry(
                 gc_object_store.clone(),
                 sst_format.clone(),
@@ -1496,9 +1542,9 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     /// The embedded worker handler is present when [`CompactorOptions::worker`] is `Some`.
     /// Each handler and its receiver must be registered with the task executor in
     /// DbBuilder::build.
-    pub(crate) async fn build_handler(
+    pub(crate) async fn build_handler<C: DbCache>(
         self,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
     ) -> Result<CompactorHandlers, SlateDBError> {
@@ -1817,12 +1863,12 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
 ///     Ok(())
 /// }
 /// ```
-pub struct DbReaderBuilder<P: Into<Path>> {
+pub struct DbReaderBuilder<P: Into<Path>, C = DefaultDbCache> {
     path: P,
     object_store: Arc<dyn ObjectStore>,
     wal_object_store: Option<Arc<dyn ObjectStore>>,
     wal_reader: Option<Arc<dyn wal::WalReader>>,
-    db_cache: Option<DbCacheAndScope>,
+    db_cache: Option<DbCacheAndScope<C>>,
     mode: DbReaderMode,
     merge_operator: Option<MergeOperatorType>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
@@ -1854,7 +1900,9 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             metrics_recorder: Arc::new(NoopMetricsRecorder::new()),
         }
     }
+}
 
+impl<P: Into<Path>, C: DbCache> DbReaderBuilder<P, C> {
     /// Sets how the reader chooses and refreshes database state.
     pub fn with_reader_mode(mut self, mode: DbReaderMode) -> Self {
         self.mode = mode;
@@ -1902,7 +1950,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     /// Sets the cache to use for the database for caching sst blocks
     ///
     /// SlateDB uses a cache to efficiently store and retrieve blocks and SST metadata locally.
-    /// [`slatedb::db_cache::SplitCache`] is used by default.
+    /// [`DefaultDbCache`] is used by default.
     ///
     /// A cache passed in here remains owned by the caller: it is safe to share it across
     /// multiple `Db`/`DbReader` instances, and [`DbReader::close`](crate::DbReader::close)
@@ -1912,13 +1960,52 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     /// `db_cache_id` isolates this reader's entries from any other `Db`/`DbReader` sharing
     /// the same cache. Pass the same id as the `Db` it's reading, or the same ID as a prior open
     /// of this same reader, to share/recover persisted entries.
-    pub fn with_db_cache(mut self, db_cache: Arc<dyn DbCache>, db_cache_id: u64) -> Self {
-        self.db_cache = Some(DbCacheAndScope::new(
-            db_cache,
-            db_cache_id,
-            CacheOwner::Caller,
-        ));
-        self
+    pub fn with_db_cache<C2: DbCache>(
+        self,
+        db_cache: Arc<C2>,
+        db_cache_id: u64,
+    ) -> DbReaderBuilder<P, C2> {
+        let db_cache = DbCacheAndScope::new(db_cache, db_cache_id, CacheOwner::Caller);
+        self.retype(|_| Some(db_cache))
+    }
+
+    /// Changes the cache type by passing the current cache to `f`. Use it to keep the default
+    /// cache but put it inside your own [`DbCache`] type. In contrast, [`Self::with_db_cache`]
+    /// replaces the current cache with a new cache of any type.
+    ///
+    /// `f` runs only if a cache is set. If the cache is disabled, only the builder type changes.
+    ///
+    /// The `db_cache_id` and the owner do not change. If SlateDB made the cache (the default
+    /// cache), [`DbReader::close`] closes the cache that `f` returns. If you passed the cache to
+    /// [`Self::with_db_cache`], you must still close it yourself.
+    pub fn map_db_cache<C2: DbCache>(
+        self,
+        f: impl FnOnce(Arc<C>) -> Arc<C2>,
+    ) -> DbReaderBuilder<P, C2> {
+        self.retype(|cache| cache.map(|c| c.map(f)))
+    }
+
+    /// Rebuilds the builder with a new cache.
+    fn retype<C2: DbCache>(
+        self,
+        f: impl FnOnce(Option<DbCacheAndScope<C>>) -> Option<DbCacheAndScope<C2>>,
+    ) -> DbReaderBuilder<P, C2> {
+        DbReaderBuilder {
+            path: self.path,
+            object_store: self.object_store,
+            wal_object_store: self.wal_object_store,
+            wal_reader: self.wal_reader,
+            db_cache: f(self.db_cache),
+            mode: self.mode,
+            merge_operator: self.merge_operator,
+            block_transformer: self.block_transformer,
+            filter_policies: self.filter_policies,
+            segment_extractor: self.segment_extractor,
+            options: self.options,
+            system_clock: self.system_clock,
+            rand: self.rand,
+            metrics_recorder: self.metrics_recorder,
+        }
     }
 
     /// Disables the sst block/metadata cache
@@ -1985,7 +2072,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     ///
     /// The WAL replay during `build` is best-effort. It can miss recent writes if WAL GC deletes a
     /// file during the build. To see every durable write, call [`DbReader::refresh`] after `build`.
-    pub async fn build(self) -> Result<DbReader, crate::Error> {
+    pub async fn build(self) -> Result<DbReader<C>, crate::Error> {
         let path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
             self.metrics_recorder,
@@ -2055,7 +2142,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
                 self.system_clock.clone(),
                 db_cache.db_cache_id,
                 db_cache.owner,
-            )) as Arc<dyn DbCache>
+            ))
         });
 
         let sst_format = SsTableFormat {
@@ -2065,7 +2152,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
         };
         let path_resolver = PathResolver::new_with_external_ssts(path, external_ssts);
         let fp_registry = Arc::new(FailPointRegistry::new());
-        let table_store = Arc::new(TableStore::new_with_fp_registry(
+        let table_store = Arc::new(TableStore::new_with_cache_and_fp_registry(
             retrying_object_store,
             sst_format.clone(),
             path_resolver.clone(),
@@ -2104,7 +2191,7 @@ fn default_filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
     vec![Arc::new(BloomFilterPolicy::new(10))]
 }
 
-fn default_db_cache() -> Option<DbCacheAndScope> {
+fn default_db_cache() -> Option<DbCacheAndScope<DefaultDbCache>> {
     let block_cache = default_block_cache();
     let meta_cache = default_meta_cache();
     let cache = Arc::new(
@@ -2112,7 +2199,7 @@ fn default_db_cache() -> Option<DbCacheAndScope> {
             .with_block_cache(block_cache)
             .with_meta_cache(meta_cache)
             .build(),
-    ) as Arc<dyn DbCache>;
+    );
     Some(DbCacheAndScope::new(cache, 0, CacheOwner::Db))
 }
 

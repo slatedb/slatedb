@@ -11,6 +11,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::block_iterator::DataBlockIterator;
 use crate::bytes_range::BytesRange;
+use crate::db_cache::{DbCache, DefaultDbCache};
 use crate::db_state::{SsTableId, SsTableView};
 use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
@@ -347,14 +348,14 @@ impl FilterEvaluator {
     }
 }
 
-pub(crate) struct InternalSstIterator<'a> {
+pub(crate) struct InternalSstIterator<'a, C = DefaultDbCache> {
     view: SstView<'a>,
     index: Option<Arc<SsTableIndexOwned>>,
     state: IteratorState,
     next_block_idx_to_fetch: usize,
     block_idx_range: Range<usize>,
     fetch_tasks: VecDeque<FetchTask>,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<C>>,
     options: SstIteratorOptions,
     tracing_context: Option<SstTracingContext>,
     /// Buffer for descending iteration to maintain correct sequence order within keys.
@@ -364,10 +365,10 @@ pub(crate) struct InternalSstIterator<'a> {
     pending_entry: Option<RowEntry>,
 }
 
-impl<'a> InternalSstIterator<'a> {
+impl<'a, C: DbCache> InternalSstIterator<'a, C> {
     fn new(
         view: SstView<'a>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
     ) -> Result<Self, SlateDBError> {
@@ -398,7 +399,7 @@ impl<'a> InternalSstIterator<'a> {
         &self.view
     }
 
-    fn table_store(&self) -> &Arc<TableStore> {
+    fn table_store(&self) -> &Arc<TableStore<C>> {
         &self.table_store
     }
 
@@ -418,7 +419,7 @@ impl<'a> InternalSstIterator<'a> {
     fn new_owned<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -432,7 +433,7 @@ impl<'a> InternalSstIterator<'a> {
     fn new_borrowed<T: RangeBounds<Bytes>>(
         range: T,
         table: &'a SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         let Some(view_range) = table.calculate_view_range(BytesRange::from(range)) else {
@@ -445,7 +446,7 @@ impl<'a> InternalSstIterator<'a> {
     fn for_key(
         table: &'a SsTableView,
         key: &'a [u8],
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         Self::new_borrowed(
@@ -752,7 +753,7 @@ impl<'a> InternalSstIterator<'a> {
     }
 }
 
-impl RowEntryIterator for InternalSstIterator<'_> {
+impl<C: DbCache> RowEntryIterator for InternalSstIterator<'_, C> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         if !self.state.is_initialized() {
             self.advance_block().await?;
@@ -894,14 +895,14 @@ impl RowEntryIterator for InternalSstIterator<'_> {
     }
 }
 
-struct FilterIterator<'a> {
-    inner: InternalSstIterator<'a>,
+struct FilterIterator<'a, C = DefaultDbCache> {
+    inner: InternalSstIterator<'a, C>,
     filter: FilterEvaluator,
     initialized: bool,
 }
 
-impl<'a> FilterIterator<'a> {
-    fn new(inner: InternalSstIterator<'a>, filter: FilterEvaluator) -> Self {
+impl<'a, C: DbCache> FilterIterator<'a, C> {
+    fn new(inner: InternalSstIterator<'a, C>, filter: FilterEvaluator) -> Self {
         Self {
             inner,
             filter,
@@ -928,7 +929,7 @@ impl<'a> FilterIterator<'a> {
     }
 }
 
-impl RowEntryIterator for FilterIterator<'_> {
+impl<C: DbCache> RowEntryIterator for FilterIterator<'_, C> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         if !self.initialized {
             let filters = self.read_filters().await?;
@@ -976,17 +977,17 @@ impl RowEntryIterator for FilterIterator<'_> {
 }
 
 #[allow(clippy::large_enum_variant)]
-enum SstIteratorDelegate<'a> {
-    Direct(InternalSstIterator<'a>),
-    Filter(FilterIterator<'a>),
+enum SstIteratorDelegate<'a, C = DefaultDbCache> {
+    Direct(InternalSstIterator<'a, C>),
+    Filter(FilterIterator<'a, C>),
 }
 
-pub(crate) struct SstIterator<'a> {
-    delegate: SstIteratorDelegate<'a>,
+pub(crate) struct SstIterator<'a, C = DefaultDbCache> {
+    delegate: SstIteratorDelegate<'a, C>,
 }
 
-impl<'a> SstIterator<'a> {
-    fn from_internal(internal: InternalSstIterator<'a>, db_stats: Option<DbStats>) -> Self {
+impl<'a, C: DbCache> SstIterator<'a, C> {
+    fn from_internal(internal: InternalSstIterator<'a, C>, db_stats: Option<DbStats>) -> Self {
         let point_key = internal.view().point_key().map(Bytes::copy_from_slice);
         let prefix = internal.options.prefix.clone();
         let range = internal.view().bounds();
@@ -1032,7 +1033,7 @@ impl<'a> SstIterator<'a> {
     #[allow(dead_code)]
     pub(crate) fn new(
         view: SstView<'a>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         Self::new_with_stats(view, table_store, options, None, None)
@@ -1040,7 +1041,7 @@ impl<'a> SstIterator<'a> {
 
     pub(crate) fn new_with_stats(
         view: SstView<'a>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -1053,7 +1054,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) fn new_owned_with_stats<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -1067,7 +1068,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) fn new_owned<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -1078,7 +1079,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) async fn new_owned_initialized<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         Self::new_owned_initialized_with_stats(range, table, table_store, options, None, None).await
@@ -1087,7 +1088,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) async fn new_owned_initialized_with_stats<T: RangeBounds<Bytes>>(
         range: T,
         table: SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -1121,7 +1122,7 @@ impl<'a> SstIterator<'a> {
     fn new_borrowed_with_stats<T: RangeBounds<Bytes>>(
         range: T,
         table: &'a SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         db_stats: Option<DbStats>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -1133,7 +1134,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) fn new_borrowed<T: RangeBounds<Bytes>>(
         range: T,
         table: &'a SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         Self::new_borrowed_with_stats(range, table, table_store, options, None)
@@ -1142,7 +1143,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) async fn new_borrowed_initialized<T: RangeBounds<Bytes>>(
         range: T,
         table: &'a SsTableView,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
     ) -> Result<Option<Self>, SlateDBError> {
         let internal = InternalSstIterator::new_borrowed(range, table, table_store, options)?;
@@ -1170,7 +1171,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) fn for_key_with_stats(
         table: &'a SsTableView,
         key: &'a [u8],
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         db_stats: Option<DbStats>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -1182,7 +1183,7 @@ impl<'a> SstIterator<'a> {
     pub(crate) async fn for_key_with_stats_initialized(
         table: &'a SsTableView,
         key: &'a [u8],
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: SstIteratorOptions,
         db_stats: Option<DbStats>,
     ) -> Result<Option<Self>, SlateDBError> {
@@ -1208,7 +1209,7 @@ impl<'a> SstIterator<'a> {
     }
 }
 
-impl RowEntryIterator for SstIterator<'_> {
+impl<C: DbCache> RowEntryIterator for SstIterator<'_, C> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         match &mut self.delegate {
             SstIteratorDelegate::Direct(inner) => inner.init().await,
@@ -1264,8 +1265,8 @@ mod tests {
     use crate::config::TracingOptions;
     use crate::db_cache::test_utils::TestCache;
     use crate::db_cache::CacheKind;
-    use crate::db_cache::DbCache;
     use crate::db_cache::SplitCache;
+    use crate::db_cache::{DbCache, DbCacheWrapper};
     use crate::db_state::{SsTableId, SsTableView};
     use crate::db_stats::DbStats;
     use crate::filter_policy::{
@@ -1597,16 +1598,12 @@ mod tests {
         let handle = SsTableView::identity(sst);
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(
-            SplitCache::new()
-                .with_meta_cache(Some(meta_cache.clone()))
-                .build(),
-        );
-        let reader = Arc::new(TableStore::new(
+        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
+        let reader = Arc::new(TableStore::new_with_cache(
             object_store,
             format,
             root_path,
-            Some(cache),
+            Some(DbCacheWrapper::unscoped(cache)),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -1694,16 +1691,12 @@ mod tests {
         let handle = SsTableView::identity(sst);
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(
-            SplitCache::new()
-                .with_meta_cache(Some(meta_cache.clone()))
-                .build(),
-        );
-        let reader = Arc::new(TableStore::new(
+        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
+        let reader = Arc::new(TableStore::new_with_cache(
             object_store,
             format,
             root_path,
-            Some(cache),
+            Some(DbCacheWrapper::unscoped(cache)),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -1773,7 +1766,10 @@ mod tests {
         ))
     }
 
-    async fn build_single_block_sst(table_store: &Arc<TableStore>, keys: &[&[u8]]) -> SsTableView {
+    async fn build_single_block_sst<C: DbCache>(
+        table_store: &Arc<TableStore<C>>,
+        keys: &[&[u8]],
+    ) -> SsTableView {
         let mut builder = table_store.table_builder();
         for key in keys {
             let value = format!("v_{}", String::from_utf8_lossy(key));
@@ -2430,14 +2426,13 @@ mod tests {
         let split_cache = Arc::new(
             SplitCache::new()
                 .with_block_cache(Some(block_cache.clone()))
-                .with_meta_cache(Some(meta_cache))
-                .build(),
+                .with_meta_cache(Some(meta_cache)),
         );
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::new_with_cache(
             object_store,
             format,
             root_path.clone(),
-            Some(split_cache.clone()),
+            Some(DbCacheWrapper::unscoped(split_cache.clone())),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -3922,18 +3917,18 @@ mod tests {
     }
 
     async fn point_read_fixture() -> (
-        Arc<TableStore>,
+        Arc<TableStore<PointReadCache>>,
         SsTableView,
         Arc<PointReadCache>,
         Arc<dyn ObjectStore>,
     ) {
         let cache = point_read_cache();
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::new_with_cache(
             object_store.clone(),
             SsTableFormat::default(),
             Path::from("point-inline"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -4138,14 +4133,14 @@ mod tests {
     async fn point_inline_reads_all_versions_after_cancelled_next() {
         use std::sync::atomic::Ordering::SeqCst;
         let cache = point_read_cache();
-        let store = Arc::new(TableStore::new(
+        let store = Arc::new(TableStore::new_with_cache(
             Arc::new(InMemory::new()),
             SsTableFormat {
                 block_size: 128,
                 ..SsTableFormat::default()
             },
             Path::from("point-versions"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));

@@ -55,7 +55,7 @@ use ulid::Ulid;
 
 use crate::block_cache_policy::BlockCachePolicy;
 use crate::block_iterator::DataBlockIterator;
-use crate::db_cache::DbCache;
+use crate::db_cache::{DbCache, DbCacheWrapper, SplitCache};
 use crate::db_state::{SsTableHandle, SsTableId, SsTableInfo};
 use crate::format::sst::{BlockTransformer, SsTableFormat};
 use crate::format::sst_index::SsTableIndexOwned;
@@ -93,11 +93,19 @@ impl SstReader {
             block_transformer,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        // Both halves use the caller's cache, so each entry still goes to that cache.
+        let cache = cache.map(|cache| {
+            Arc::new(
+                SplitCache::new()
+                    .with_block_cache(Some(cache.clone()))
+                    .with_meta_cache(Some(cache)),
+            )
+        });
+        let table_store = Arc::new(TableStore::new_with_cache(
             object_store,
             sst_format,
             root_path.into(),
-            cache,
+            cache.map(DbCacheWrapper::unscoped),
             TableStoreKind::Reader,
             BlockCachePolicy::default(),
         ));

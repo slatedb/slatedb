@@ -4,7 +4,7 @@ use {
         bytes_range::{ByteRangeBounds, BytesRange},
         clock::MonotonicClock,
         config::{CheckpointOptions, DbReaderOptions, ReadOptions, ScanOptions},
-        db_cache::CacheTarget,
+        db_cache::{CacheTarget, DbCache, DefaultDbCache},
         db_cache_manager,
         db_common::extract_segment_prefix,
         db_state::{collect_touched_segments, SsTableHandle, SsTableId},
@@ -112,22 +112,22 @@ impl WalReplayEnd {
 
 /// Read-only interface for accessing a database from either
 /// the latest persistent state or from an arbitrary checkpoint.
-pub struct DbReader {
-    inner: Arc<DbReaderInner>,
+pub struct DbReader<C = DefaultDbCache> {
+    inner: Arc<DbReaderInner<C>>,
     task_executor: MessageHandlerExecutor,
     poller_tx: Option<SafeSender<DbReaderMessage>>,
 }
 
-struct DbReaderInner {
+struct DbReaderInner<C = DefaultDbCache> {
     manifest_store: Arc<ManifestStore>,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<C>>,
     wal_reader: Arc<dyn WalReaderTrait>,
     options: DbReaderOptions,
     mode: DbReaderMode,
     state: RwLock<Arc<ReaderState>>,
     system_clock: Arc<dyn SystemClock>,
     oracle: Arc<DbReaderOracle>,
-    reader: Reader,
+    reader: Reader<C>,
     status_manager: DbStatusManager,
     segment_extractor: Option<Arc<dyn PrefixExtractor>>,
     rand: Arc<DbRand>,
@@ -179,10 +179,10 @@ impl From<&ReaderState> for VersionedManifest {
     }
 }
 
-impl DbReaderInner {
+impl<C: DbCache> DbReaderInner<C> {
     async fn new(
         manifest_store: Arc<ManifestStore>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         wal_store: Arc<WalTableStore>,
         wal_reader: Option<Arc<dyn WalReaderTrait>>,
         options: DbReaderOptions,
@@ -337,7 +337,7 @@ impl DbReaderInner {
         range: BytesRange,
         options: &ScanOptions,
         prefix: Option<Bytes>,
-    ) -> Result<DbIterator, SlateDBError> {
+    ) -> Result<DbIterator<C>, SlateDBError> {
         self.check_closed()?;
         let db_state = Arc::clone(&self.state.read());
         self.reader
@@ -539,7 +539,7 @@ impl DbReaderInner {
         mut imm_memtable: VecDeque<Arc<ImmutableMemtable>>,
         replay_wals: Option<WalReplayEnd>,
         truncation_policy: WalTruncationPolicy,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         wal_reader: &dyn WalReaderTrait,
         options: &DbReaderOptions,
         segment_extractor: Option<&Arc<dyn PrefixExtractor>>,
@@ -707,7 +707,7 @@ impl DbReaderInner {
     }
 
     async fn replay_wal_into(
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         wal_reader: &dyn WalReaderTrait,
         reader_options: &DbReaderOptions,
         core: &ManifestCore,
@@ -836,11 +836,11 @@ impl DbReaderInner {
     }
 }
 
-struct ManifestPoller {
-    inner: Arc<DbReaderInner>,
+struct ManifestPoller<C> {
+    inner: Arc<DbReaderInner<C>>,
 }
 
-impl ManifestPoller {
+impl<C: DbCache> ManifestPoller<C> {
     async fn poll_managed_checkpoint(
         &self,
         truncation_policy: WalTruncationPolicy,
@@ -944,7 +944,7 @@ impl ManifestPoller {
 }
 
 #[async_trait]
-impl MessageHandler<DbReaderMessage> for ManifestPoller {
+impl<C: DbCache> MessageHandler<DbReaderMessage> for ManifestPoller<C> {
     fn tickers(&mut self) -> Vec<MessageTickerDef<DbReaderMessage>> {
         vec![MessageTickerDef::new(
             self.inner.options.manifest_poll_interval,
@@ -995,28 +995,6 @@ impl MessageHandler<DbReaderMessage> for ManifestPoller {
 }
 
 impl DbReader {
-    fn validate_options(mode: DbReaderMode, options: &DbReaderOptions) -> Result<(), SlateDBError> {
-        if mode != DbReaderMode::ManagedCheckpoint {
-            return Ok(());
-        }
-        if options.checkpoint_lifetime.as_millis() < 1000 {
-            return Err(SlateDBError::InvalidCheckpointLifetime(
-                options.checkpoint_lifetime,
-            ));
-        }
-
-        let double_poll_interval = options.manifest_poll_interval.checked_mul(2).ok_or(
-            SlateDBError::InvalidManifestPollInterval(options.manifest_poll_interval),
-        )?;
-        if options.checkpoint_lifetime < double_poll_interval {
-            return Err(SlateDBError::CheckpointLifetimeTooShort {
-                lifetime: options.checkpoint_lifetime,
-                interval: double_poll_interval,
-            });
-        }
-        Ok(())
-    }
-
     /// Creates a database reader that can read the contents of a database (but cannot write any
     /// data). [`DbReaderMode`] controls whether the reader manages a checkpoint, remains pinned to
     /// a supplied checkpoint, or follows the latest manifest without garbage-collection
@@ -1077,10 +1055,34 @@ impl DbReader {
     ) -> crate::db::builder::DbReaderBuilder<P> {
         crate::db::builder::DbReaderBuilder::new(path, object_store)
     }
+}
+
+impl<C: DbCache> DbReader<C> {
+    fn validate_options(mode: DbReaderMode, options: &DbReaderOptions) -> Result<(), SlateDBError> {
+        if mode != DbReaderMode::ManagedCheckpoint {
+            return Ok(());
+        }
+        if options.checkpoint_lifetime.as_millis() < 1000 {
+            return Err(SlateDBError::InvalidCheckpointLifetime(
+                options.checkpoint_lifetime,
+            ));
+        }
+
+        let double_poll_interval = options.manifest_poll_interval.checked_mul(2).ok_or(
+            SlateDBError::InvalidManifestPollInterval(options.manifest_poll_interval),
+        )?;
+        if options.checkpoint_lifetime < double_poll_interval {
+            return Err(SlateDBError::CheckpointLifetimeTooShort {
+                lifetime: options.checkpoint_lifetime,
+                interval: double_poll_interval,
+            });
+        }
+        Ok(())
+    }
 
     pub(crate) async fn open_internal(
         manifest_store: Arc<ManifestStore>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         wal_store: Arc<WalTableStore>,
         mode: DbReaderMode,
         wal_reader: Option<Arc<dyn WalReaderTrait>>,
@@ -1368,7 +1370,7 @@ impl DbReader {
     ///     Ok(())
     /// }
     /// ```
-    pub async fn scan<T>(&self, range: T) -> Result<DbIterator, crate::Error>
+    pub async fn scan<T>(&self, range: T) -> Result<DbIterator<C>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -1425,7 +1427,7 @@ impl DbReader {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -1456,7 +1458,7 @@ impl DbReader {
         &self,
         prefix: P,
         subrange: T,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1482,7 +1484,7 @@ impl DbReader {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1543,7 +1545,9 @@ impl DbReader {
 }
 
 #[async_trait::async_trait]
-impl DbReadOps for DbReader {
+impl<C: DbCache> DbReadOps for DbReader<C> {
+    type Cache = C;
+
     async fn get_with_options<K: AsRef<[u8]> + Send>(
         &self,
         key: K,
@@ -1564,7 +1568,7 @@ impl DbReadOps for DbReader {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -1576,7 +1580,7 @@ impl DbReadOps for DbReader {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<C>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -1585,7 +1589,7 @@ impl DbReadOps for DbReader {
     }
 }
 
-impl DbMetadataOps for DbReader {
+impl<C: DbCache> DbMetadataOps for DbReader<C> {
     fn manifest(&self) -> VersionedManifest {
         let state = Arc::clone(&self.inner.state.read());
         VersionedManifest::from(state.as_ref())
@@ -1600,7 +1604,7 @@ impl DbMetadataOps for DbReader {
     }
 }
 
-impl DbReader {
+impl<C: DbCache> DbReader<C> {
     /// See [`DbMetadataOps::manifest`].
     pub fn manifest(&self) -> VersionedManifest {
         <Self as DbMetadataOps>::manifest(self)
@@ -1618,7 +1622,7 @@ impl DbReader {
 }
 
 #[async_trait]
-impl DbCacheManagerOps for DbReader {
+impl<C: DbCache> DbCacheManagerOps for DbReader<C> {
     async fn warm_sst(
         &self,
         sst_id: SsTableId,

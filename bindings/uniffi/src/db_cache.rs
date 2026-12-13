@@ -1,5 +1,8 @@
 use crate::error::Error;
-use slatedb::db_cache::{foyer, moka, SplitCache};
+use async_trait::async_trait;
+use slatedb::db_cache::{
+    foyer, moka, CacheFetch, CacheKind, CacheLoader, CachedEntry, CachedKey, SplitCache,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,7 +43,51 @@ impl From<MokaCacheOptions> for moka::MokaCacheOptions {
 /// Database cache used to store blocks in memory.
 #[derive(uniffi::Object)]
 pub struct DbCache {
-    pub(crate) inner: Arc<dyn slatedb::db_cache::DbCache>,
+    pub(crate) inner: Arc<CacheImpl>,
+}
+
+/// Concrete wrapper around a dynamic [`slatedb::db_cache::DbCache`] so the bindings'
+/// builders and handles use a single cache type parameter.
+pub(crate) struct CacheImpl(pub(crate) Arc<dyn slatedb::db_cache::DbCache>);
+
+#[async_trait]
+impl slatedb::db_cache::DbCache for CacheImpl {
+    async fn get(
+        &self,
+        kind: CacheKind,
+        key: &CachedKey,
+    ) -> Result<Option<CachedEntry>, slatedb::Error> {
+        self.0.get(kind, key).await
+    }
+
+    async fn insert(&self, key: CachedKey, value: CachedEntry) {
+        self.0.insert(key, value).await
+    }
+
+    async fn remove(&self, key: &CachedKey) {
+        self.0.remove(key).await
+    }
+
+    fn entry_count(&self) -> u64 {
+        self.0.entry_count()
+    }
+
+    async fn close(&self) -> Result<(), slatedb::Error> {
+        self.0.close().await
+    }
+
+    async fn flush_scope(&self, db_cache_id: u64) -> Result<(), slatedb::Error> {
+        self.0.flush_scope(db_cache_id).await
+    }
+
+    async fn fetch(
+        &self,
+        kind: CacheKind,
+        key: CachedKey,
+        loader: CacheLoader,
+    ) -> Result<CacheFetch, slatedb::Error> {
+        self.0.fetch(kind, key, loader).await
+    }
 }
 
 #[uniffi::export]
@@ -49,7 +96,9 @@ impl DbCache {
     #[uniffi::constructor]
     pub fn new_foyer_cache(options: FoyerCacheOptions) -> Result<Arc<Self>, Error> {
         Ok(Arc::new(Self {
-            inner: Arc::new(foyer::FoyerCache::new_with_opts(options.into())),
+            inner: Arc::new(CacheImpl(Arc::new(foyer::FoyerCache::new_with_opts(
+                options.into(),
+            )))),
         }))
     }
 
@@ -57,7 +106,9 @@ impl DbCache {
     #[uniffi::constructor]
     pub fn new_moka_cache(options: MokaCacheOptions) -> Result<Arc<Self>, Error> {
         Ok(Arc::new(Self {
-            inner: Arc::new(moka::MokaCache::new_with_opts(options.into())),
+            inner: Arc::new(CacheImpl(Arc::new(moka::MokaCache::new_with_opts(
+                options.into(),
+            )))),
         }))
     }
 
@@ -67,12 +118,12 @@ impl DbCache {
         block_cache: Arc<Self>,
         meta_cache: Arc<Self>,
     ) -> Result<Arc<Self>, Error> {
-        let inner = Arc::new(
+        let inner = Arc::new(CacheImpl(Arc::new(
             SplitCache::new()
-                .with_block_cache(Some(block_cache.inner.clone()))
-                .with_meta_cache(Some(meta_cache.inner.clone()))
+                .with_block_cache(Some(block_cache.inner.0.clone()))
+                .with_meta_cache(Some(meta_cache.inner.0.clone()))
                 .build(),
-        ) as Arc<dyn slatedb::db_cache::DbCache>;
+        )));
         Ok(Arc::new(Self { inner }))
     }
 }

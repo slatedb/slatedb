@@ -1,4 +1,5 @@
 use crate::db::DbInner;
+use crate::db_cache::DbCache;
 use crate::db_state::{SsTableHandle, SsTableId, SstEpoch};
 use crate::error::SlateDBError;
 #[cfg(test)]
@@ -34,7 +35,7 @@ row_entry_iterator_enum! {
 /// Tells object storage to discard any part of this SST already
 /// uploaded. If the abort call itself fails, only logs a warning. The
 /// caller returns its original error either way.
-async fn abort_writer(writer: &mut EncodedSsTableWriter) {
+async fn abort_writer<C: DbCache>(writer: &mut EncodedSsTableWriter<C>) {
     if let Err(e) = writer.abort().await {
         warn!("failed to abort sst writer after error [error={:?}]", e);
     }
@@ -132,7 +133,12 @@ impl PendingSstUploads {
         }
     }
 
-    fn close(&mut self, prefix: Bytes, writer: EncodedSsTableWriter, permit: OwnedSemaphorePermit) {
+    fn close<C: DbCache>(
+        &mut self,
+        prefix: Bytes,
+        writer: EncodedSsTableWriter<C>,
+        permit: OwnedSemaphorePermit,
+    ) {
         let cancel = self.cancel.clone();
         let close = async move {
             // Keep the slot until the writer finishes, including its cache writes.
@@ -180,7 +186,7 @@ impl PendingSstUploads {
     }
 }
 
-impl DbInner {
+impl<C: DbCache> DbInner<C> {
     /// Stream one SST per segment that retains entries from this memtable.
     /// Without a segment extractor, all entries belong to the empty prefix.
     ///
@@ -215,7 +221,7 @@ impl DbInner {
         let writer_epoch = self.state.read().state().manifest.value.writer_epoch;
         let mut entries = self.iter_imm_table(imm_table, min_retention_seq).await?;
         let mut uploads = PendingSstUploads::new(upload_slots);
-        let mut active: Option<(EncodedSsTableWriter, OwnedSemaphorePermit)> = None;
+        let mut active: Option<(EncodedSsTableWriter<C>, OwnedSemaphorePermit)> = None;
         let result = async {
             while let Some(entry) = entries.next().await? {
                 while !entry.key.starts_with(prefix.as_ref()) {

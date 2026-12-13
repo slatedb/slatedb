@@ -1,3 +1,4 @@
+use crate::db_cache::DbCache;
 use crate::error::SlateDBError;
 use crate::manifest::ManifestCore;
 use crate::mem_table::WritableKVTable;
@@ -40,9 +41,9 @@ pub(crate) struct ReplayedMemtable {
     pub(crate) last_wal_id: u64,
 }
 
-pub(crate) struct WalReplayIterator {
+pub(crate) struct WalReplayIterator<C> {
     options: WalReplayOptions,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<C>>,
     wal_iter: Box<dyn WalIteratorTrait>,
     terminal_result: Option<Result<(), SlateDBError>>,
     /// The greatest WAL ID such that it and every WAL file before it in the replay
@@ -55,14 +56,14 @@ pub(crate) struct WalReplayIterator {
     min_seq: u64,
 }
 
-impl WalReplayIterator {
+impl<C: DbCache> WalReplayIterator<C> {
     #[cfg(test)]
     pub(crate) fn range(
         wal_id_range: Range<u64>,
         db_state: &ManifestCore,
         iterator_options: SlateDbWalIteratorOptions,
         replay_options: WalReplayOptions,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         wal_store: Arc<WalTableStore>,
     ) -> Result<Self, SlateDBError> {
         let wal_iter = SlateDbWalIterator::range(
@@ -78,7 +79,7 @@ impl WalReplayIterator {
         wal_iter: Box<dyn WalIteratorTrait>,
         db_state: &ManifestCore,
         options: WalReplayOptions,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
     ) -> Result<Self, SlateDBError> {
         // load the last seq number from manifest, and use it as the starting seq number to avoid
         // replaying the entries that are already in the L0 SST. while replaying the WALs, we'll
@@ -192,6 +193,7 @@ mod tests {
     use super::{SlateDbWalIteratorOptions, WalReplayIterator, WalReplayOptions};
     use crate::block_cache_policy::BlockCachePolicy;
     use crate::bytes_range::BytesRange;
+    use crate::db_cache::DbCache;
     use crate::format::sst::SsTableFormat;
     use crate::iter::{IterationOrder, RowEntryIterator};
     use crate::manifest::ManifestCore;
@@ -225,11 +227,11 @@ mod tests {
         }
     }
 
-    impl WalReplayIterator {
+    impl<C: DbCache> WalReplayIterator<C> {
         async fn all_wal_ids(
             db_state: &ManifestCore,
             options: WalReplayOptions,
-            table_store: Arc<TableStore>,
+            table_store: Arc<TableStore<C>>,
             wal_store: Arc<WalTableStore>,
         ) -> Result<Self, SlateDBError> {
             let wal_id_start = db_state.replay_after_wal_id + 1;

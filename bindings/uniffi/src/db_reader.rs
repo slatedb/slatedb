@@ -1,3 +1,4 @@
+use crate::CoreDbReader;
 use std::sync::Arc;
 
 use crate::config::{ReadOptions, ScanOptions};
@@ -12,11 +13,11 @@ use slatedb::DbCacheManagerOps;
 /// Read-only database handle opened by [`crate::DbReaderBuilder`].
 #[derive(uniffi::Object)]
 pub struct DbReader {
-    inner: slatedb::DbReader,
+    inner: CoreDbReader,
 }
 
 impl DbReader {
-    pub(crate) fn new(inner: slatedb::DbReader) -> Self {
+    pub(crate) fn new(inner: CoreDbReader) -> Self {
         Self { inner }
     }
 }

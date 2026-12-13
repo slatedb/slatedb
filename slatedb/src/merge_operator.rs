@@ -194,7 +194,7 @@ impl MergeOperator for InstrumentedMergeOperator {
 const MERGE_BATCH_SIZE: usize = 100;
 
 /// An iterator that ensures merge operands are not returned when no merge operator is configured.
-pub(crate) struct MergeOperatorRequiredIterator<T: RowEntryIterator> {
+pub(crate) struct MergeOperatorRequiredIterator<T> {
     delegate: T,
 }
 
@@ -238,7 +238,7 @@ impl<T: TrackedRowEntryIterator> TrackedRowEntryIterator for MergeOperatorRequir
 /// It is expected that this is the top level iterator in a merge scan, and therefore
 /// return a ValueDeletable::Value entry (instead of a Merge even if the resolved value
 /// is a merge operand).
-pub(crate) struct MergeOperatorIterator<T: RowEntryIterator> {
+pub(crate) struct MergeOperatorIterator<T> {
     merge_operator: MergeOperatorType,
     delegate: T,
     read_trace: ReadTrace,
