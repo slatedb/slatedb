@@ -26,8 +26,8 @@ use parking_lot::Mutex;
 use crate::db_cache::stats::DbCacheStats;
 use crate::db_state::SsTableId;
 use crate::filter_policy::NamedFilter;
-use crate::flatbuffer_types::SsTableIndexOwned;
 use crate::format::block::Block;
+use crate::format::sst_index::SsTableIndexOwned;
 use crate::sst_stats::SstStats;
 use slatedb_common::clock::SystemClock;
 use slatedb_common::metrics::MetricsRecorderHelper;
@@ -434,10 +434,11 @@ impl CachedEntry {
         }
     }
 
-    /// Create a new `CachedEntry` with a clamped copy of the given SSTable index.
+    /// Create a new `CachedEntry` with a clone of the given SSTable index. The
+    /// index never refers to the read buffer, so it needs no clamped copy.
     pub(crate) fn with_sst_index(sst_index: &SsTableIndexOwned) -> Self {
         Self {
-            item: CachedItem::SsTableIndex(Arc::new(sst_index.clamp_allocated_size())),
+            item: CachedItem::SsTableIndex(Arc::new(sst_index.clone())),
         }
     }
 
@@ -1290,8 +1291,6 @@ mod tests {
     use crate::format::sst::BlockBuilder;
     use slatedb_common::clock::DefaultSystemClock;
 
-    use crate::flatbuffer_types::test_utils::assert_index_clamped;
-
     #[cfg(feature = "foyer")]
     use super::foyer::FoyerCache;
     #[cfg(feature = "foyer")]
@@ -2041,16 +2040,6 @@ mod tests {
         let cached = entry.block().unwrap();
         assert_eq!(block.data, cached.data);
         assert_ne!(block.data.as_ptr(), cached.data.as_ptr());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_with_sst_index_should_clamp_index(#[future(awt)] sst: EncodedSsTable) {
-        // when:
-        let entry = CachedEntry::with_sst_index(&sst.index);
-
-        // then:
-        assert_index_clamped(&sst.index, entry.sst_index().unwrap().as_ref());
     }
 
     #[test]

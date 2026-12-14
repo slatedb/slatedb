@@ -8,8 +8,8 @@ use crate::db_cache::{CachedEntry, CachedItem, CachedKey, EncodedCachedFilter};
 use crate::db_state::SsTableId;
 use crate::error::SlateDBError;
 use crate::filter_policy::BloomFilterPolicy;
-use crate::flatbuffer_types::SsTableIndexOwned;
 use crate::format::block::Block;
+use crate::format::sst_index::SsTableIndexOwned;
 use crate::sst_stats::SstStats;
 use bytes::Bytes;
 use serde::de::Error;
@@ -260,10 +260,9 @@ mod tests {
     use crate::db_cache::{CachedEntry, CachedItem, CachedKey};
     use crate::db_state::SsTableId;
     use crate::filter_policy::{BloomFilterPolicy, FilterPolicy, NamedFilter};
-    use crate::flatbuffer_types::{
-        BlockMeta, BlockMetaArgs, SsTableIndex, SsTableIndexArgs, SsTableIndexOwned,
-    };
+    use crate::flatbuffer_types::{BlockMeta, BlockMetaArgs, SsTableIndex, SsTableIndexArgs};
     use crate::format::sst::BlockBuilder;
+    use crate::format::sst_index::SsTableIndexOwned;
     use crate::iter::IterationOrder;
     use crate::sst_stats::SstStats;
     use crate::test_utils::assert_iterator;
