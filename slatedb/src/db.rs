@@ -117,6 +117,9 @@ pub(crate) struct DbInner {
     /// L0 SSTs. When `None`, the database is the singleton `prefix=""`
     /// segment encoded in the manifest's top-level tree.
     pub(crate) segment_extractor: Option<Arc<dyn PrefixExtractor>>,
+    /// Serializes explicit memtable flush rounds and tracks the highest L0 sequence number
+    /// durably persisted through `flush_memtables`.
+    memtable_flush_lock: tokio::sync::Mutex<u64>,
 }
 
 impl DbInner {
@@ -195,6 +198,7 @@ impl DbInner {
             snapshot_manager,
             status_manager,
             segment_extractor,
+            memtable_flush_lock: tokio::sync::Mutex::new(last_l0_seq),
         };
         Ok(db_inner)
     }
@@ -403,10 +407,29 @@ impl DbInner {
         &self,
         target: FlushTarget,
     ) -> Result<FlushResult, SlateDBError> {
-        // flush the batch writer to freeze the active memtable and flush all WALs to unblock
-        // memtable flush
+        let target_seq = {
+            let guard = self.state.read();
+            let mem_seq = guard.memtable().table().last_seq().unwrap_or(0);
+            let imm_seq = guard
+                .state()
+                .imm_memtable
+                .front()
+                .and_then(|imm| imm.table().last_seq())
+                .unwrap_or(0);
+            self.oracle.last_committed_seq().max(mem_seq).max(imm_seq)
+        };
+        let mut last_flushed_l0_seq = self.memtable_flush_lock.lock().await;
+        if target_seq <= *last_flushed_l0_seq {
+            return Ok(FlushResult {
+                durable_seq: *last_flushed_l0_seq,
+            });
+        }
+        // Flush the batch writer to freeze the active memtable and flush all WALs to unblock
+        // memtable flush.
         self.request_batch_writer_flush(true).await?;
-        self.flush_imm_memtables(target).await
+        let result = self.flush_imm_memtables(target).await?;
+        *last_flushed_l0_seq = (*last_flushed_l0_seq).max(result.durable_seq);
+        Ok(result)
     }
 
     pub(crate) fn memtable_flusher(&self) -> &MemtableFlusher {
@@ -5640,6 +5663,393 @@ mod tests {
             kv_store.inner.status().close_reason.is_none(),
             "DB should not have an error state"
         );
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_memtable_flushes_coalesce() {
+        let main_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let wal_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_concurrent_memtable_flushes_coalesce",
+                main_gated.clone(),
+            )
+            .with_wal_object_store(wal_store)
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_puts = main_gated.put_opts_gate.arrivals();
+        main_gated.put_opts_gate.close();
+
+        // Start caller 0 so Round 1 blocks at the main object store gate.
+        let db0 = db.clone();
+        let caller0 = tokio::spawn(async move {
+            db0.put(b"k0", b"v0").await.unwrap();
+            db0.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            main_gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for Round 1 L0 upload");
+
+        // Launch 15 concurrent callers while Round 1 uploads.
+        let mut others = Vec::new();
+        for i in 1..16 {
+            let db_i = db.clone();
+            others.push(tokio::spawn(async move {
+                db_i.put(format!("k{i}"), format!("v{i}")).await.unwrap();
+                db_i.flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await
+                .unwrap();
+            }));
+        }
+
+        // Wait until all 16 callers have written and entered `flush_with_options`.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric_with_labels(
+                    &recorder,
+                    crate::db_stats::REQUEST_COUNT,
+                    &[("op", "flush")],
+                ) == Some(16)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for 16 memtable flush requests");
+
+        // Release Round 1 and Round 2. All 15 waiting callers coalesce into one L0 SST.
+        main_gated.put_opts_gate.release();
+        caller0.await.unwrap();
+        for handle in others {
+            handle.await.unwrap();
+        }
+
+        assert_eq!(
+            lookup_metric(&recorder, IMMUTABLE_MEMTABLE_FLUSHES),
+            Some(2)
+        );
+        assert_eq!(db.inner.state.read().state().core().tree.l0.len(), 2);
+        for i in 0..16 {
+            assert_eq!(
+                db.get(format!("k{i}")).await.unwrap(),
+                Some(Bytes::from(format!("v{i}")))
+            );
+        }
+
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "wal_disable")]
+    async fn test_concurrent_memtable_flushes_coalesce_wal_disabled() {
+        let main_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.wal_enabled = false;
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_concurrent_memtable_flushes_coalesce_wal_disabled",
+                main_gated.clone(),
+            )
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_puts = main_gated.put_opts_gate.arrivals();
+        main_gated.put_opts_gate.close();
+
+        let db0 = db.clone();
+        let caller0 = tokio::spawn(async move {
+            db0.put(b"k0", b"v0").await.unwrap();
+            db0.flush().await.unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            main_gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for Round 1 L0 upload");
+
+        let mut others = Vec::new();
+        for i in 1..16 {
+            let db_i = db.clone();
+            others.push(tokio::spawn(async move {
+                db_i.put(format!("k{i}"), format!("v{i}")).await.unwrap();
+                db_i.flush().await.unwrap();
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric_with_labels(
+                    &recorder,
+                    crate::db_stats::REQUEST_COUNT,
+                    &[("op", "flush")],
+                ) == Some(16)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for 16 flush requests");
+
+        main_gated.put_opts_gate.release();
+        caller0.await.unwrap();
+        for handle in others {
+            handle.await.unwrap();
+        }
+
+        assert_eq!(
+            lookup_metric(&recorder, IMMUTABLE_MEMTABLE_FLUSHES),
+            Some(2)
+        );
+        assert_eq!(db.inner.state.read().state().core().tree.l0.len(), 2);
+        for i in 0..16 {
+            assert_eq!(
+                db.get(format!("k{i}")).await.unwrap(),
+                Some(Bytes::from(format!("v{i}")))
+            );
+        }
+
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_memtable_flush_noop_when_already_flushed() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let db = Db::builder(
+            "/tmp/test_memtable_flush_noop_when_already_flushed",
+            object_store,
+        )
+        .with_metrics_recorder(recorder.clone())
+        .build()
+        .await
+        .unwrap();
+
+        // Empty DB flush creates no L0 SST.
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lookup_metric(&recorder, IMMUTABLE_MEMTABLE_FLUSHES),
+            Some(0)
+        );
+
+        // One write followed by two consecutive flushes creates one L0 SST.
+        db.put(b"k1", b"v1").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            lookup_metric(&recorder, IMMUTABLE_MEMTABLE_FLUSHES),
+            Some(1)
+        );
+        assert_eq!(db.inner.state.read().state().core().tree.l0.len(), 1);
+
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_memtable_flushes_propagate_error() {
+        let main_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let wal_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        settings.object_store_max_retries = Some(0);
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_concurrent_memtable_flushes_propagate_error",
+                main_gated.clone(),
+            )
+            .with_wal_object_store(wal_store)
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_puts = main_gated.put_opts_gate.arrivals();
+        main_gated.put_opts_gate.close();
+
+        let db0 = db.clone();
+        let caller0 = tokio::spawn(async move {
+            db0.put(b"k0", b"v0").await.unwrap();
+            db0.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            main_gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for Round 1 upload");
+
+        let mut waiters = Vec::new();
+        for i in 1..4 {
+            let db_i = db.clone();
+            waiters.push(tokio::spawn(async move {
+                db_i.put(format!("k{i}"), format!("v{i}")).await.unwrap();
+                db_i.flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric_with_labels(
+                    &recorder,
+                    crate::db_stats::REQUEST_COUNT,
+                    &[("op", "flush")],
+                ) == Some(4)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for 4 flush requests");
+
+        // Fail the object store write with a non-retryable error so the flusher exits.
+        main_gated
+            .put_opts_gate
+            .set_error(|| object_store::Error::NotSupported {
+                source: Box::new(std::io::Error::other("not supported")),
+            });
+        main_gated.put_opts_gate.release();
+
+        assert!(tokio::time::timeout(Duration::from_secs(5), caller0)
+            .await
+            .expect("leader flush timed out on error")
+            .unwrap()
+            .is_err());
+        for waiter in waiters {
+            assert!(tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("waiter flush timed out on error")
+                .unwrap()
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_memtable_flush_leader_does_not_block_followers() {
+        let main_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let wal_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_cancelled_memtable_flush_leader_does_not_block_followers",
+                main_gated.clone(),
+            )
+            .with_wal_object_store(wal_store)
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_puts = main_gated.put_opts_gate.arrivals();
+        main_gated.put_opts_gate.close();
+
+        let db0 = db.clone();
+        let leader = tokio::spawn(async move {
+            db0.put(b"k0", b"v0").await.unwrap();
+            db0.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            main_gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for leader upload");
+
+        let db1 = db.clone();
+        let follower = tokio::spawn(async move {
+            db1.put(b"k1", b"v1").await.unwrap();
+            db1.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric_with_labels(
+                    &recorder,
+                    crate::db_stats::REQUEST_COUNT,
+                    &[("op", "flush")],
+                ) == Some(2)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for follower flush request");
+
+        // Abort the leader mid-flush and release the store. The follower must complete cleanly.
+        leader.abort();
+        let _ = leader.await;
+        main_gated.put_opts_gate.release();
+
+        tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("follower flush timed out after leader cancellation")
+            .unwrap();
+        assert_eq!(db.get(b"k0").await.unwrap(), Some(Bytes::from("v0")));
+        assert_eq!(db.get(b"k1").await.unwrap(), Some(Bytes::from("v1")));
+
+        db.close().await.unwrap();
     }
 
     #[tokio::test]
