@@ -5643,6 +5643,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_wal_flushes_coalesce() {
+        use crate::wal::slatedb::writer::stats;
+
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder("/tmp/test_concurrent_wal_flushes_coalesce", gated.clone())
+                .with_settings(settings)
+                .with_metrics_recorder(recorder.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        let initial_wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+        let initial_puts = gated.put_opts_gate.arrivals();
+        gated.put_opts_gate.close();
+
+        // Start caller 0 so WAL 1 blocks at the object store gate.
+        let db0 = db.clone();
+        let caller0 = tokio::spawn(async move {
+            db0.put(b"k0", b"v0").await.unwrap();
+            db0.flush().await.unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for WAL 1 PUT");
+
+        // Launch 15 concurrent callers while WAL 1 uploads.
+        let mut others = Vec::new();
+        for i in 1..16 {
+            let db_i = db.clone();
+            others.push(tokio::spawn(async move {
+                db_i.put(format!("k{i}"), format!("v{i}")).await.unwrap();
+                db_i.flush().await.unwrap();
+            }));
+        }
+
+        // Wait until all 16 callers submit their WAL flush request.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS) == Some(16) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for 16 flush requests");
+
+        // Admit WAL 1, wait for caller 0, and wait for WAL 2.
+        gated.put_opts_gate.admit(1);
+        caller0.await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(initial_puts + 2),
+        )
+        .await
+        .expect("timed out waiting for WAL 2 PUT");
+
+        // Release WAL 2. All 15 remaining callers resolve from this single WAL upload.
+        gated.put_opts_gate.release();
+        for handle in others {
+            handle.await.unwrap();
+        }
+
+        let final_wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+        assert_eq!(final_wal_id - initial_wal_id, 2);
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        for i in 0..16 {
+            assert_eq!(
+                db.get(format!("k{i}")).await.unwrap(),
+                Some(Bytes::from(format!("v{i}")))
+            );
+        }
+
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     #[cfg(feature = "wal_disable")]
     async fn test_flush_with_options_wal_disabled_error() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
