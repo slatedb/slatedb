@@ -271,8 +271,20 @@ impl WalReader for SlateDbWalReader {
             .await?
             .value();
         let manifest = self.manifest_reader.manifest().await?;
-        if last < manifest.core().replay_after_wal_id {
-            return Err(WalError::WalTruncated(last));
+        let manifest_replay_after_wal_id = manifest.core().replay_after_wal_id;
+        if last < manifest_replay_after_wal_id {
+            // A flush can write a WAL after the probe and advance the manifest before this read.
+            // Check again before reporting truncation. Treat a zero-byte fence strictly below the
+            // replay point as truncated because a delayed writer can recreate a GC'd slot as a
+            // fence.
+            let next_wal_id = last.checked_add(1).ok_or(SlateDBError::InvalidDBState)?;
+            match self.wal_store.head_wal_sst(next_wal_id.into()).await? {
+                None => return Err(WalError::WalTruncated(last)),
+                Some(meta) if meta.size == 0 && next_wal_id < manifest_replay_after_wal_id => {
+                    return Err(WalError::WalTruncated(last));
+                }
+                Some(_) => {}
+            }
         }
         Ok(last)
     }
@@ -679,6 +691,133 @@ mod tests {
             iterator.next().await,
             Err(WalError::WalTruncated(wal_id)) if wal_id == tail
         ));
+    }
+
+    struct WriteDuringManifestRead {
+        wal_store: Arc<WalTableStore>,
+        wal_id: u64,
+        write_fence: bool,
+        replay_after_wal_id: u64,
+    }
+
+    #[async_trait]
+    impl ManifestReader for WriteDuringManifestRead {
+        async fn manifest(&self) -> Result<crate::manifest::VersionedManifest, SlateDBError> {
+            if self.write_fence {
+                self.wal_store.write_wal_fence(self.wal_id.into()).await?;
+            } else {
+                let encoded_sst = self.wal_store.table_builder().build().await?;
+                self.wal_store
+                    .write_sst(self.wal_id.into(), &encoded_sst)
+                    .await?;
+            }
+            let mut core = ManifestCore::new();
+            core.next_wal_sst_id = self.replay_after_wal_id + 1;
+            core.replay_after_wal_id = self.replay_after_wal_id;
+            Ok(crate::manifest::VersionedManifest::from_manifest(
+                1,
+                crate::manifest::Manifest::initial(core),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn last_wal_file_id_tolerates_a_flush_after_the_probe() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_store = Arc::new(WalTableStore::new(
+            object_store,
+            SsTableFormat::default(),
+            Path::from("/last_wal_file_id_concurrent_flush"),
+            TableStoreKind::Reader,
+        ));
+        wal_store.write_wal_fence(3.into()).await.unwrap();
+        assert!(wal_store.head_wal_sst(4.into()).await.unwrap().is_none());
+        let wal_reader = SlateDbWalReaderBuilder::new()
+            .with_wal_store(Arc::clone(&wal_store))
+            .with_manifest_reader(Arc::new(WriteDuringManifestRead {
+                wal_store: Arc::clone(&wal_store),
+                wal_id: 4,
+                write_fence: true,
+                replay_after_wal_id: 4,
+            }))
+            .build()
+            .unwrap();
+
+        assert_eq!(wal_reader.last_wal_file_id(2).await.unwrap(), 3);
+        assert!(wal_store.head_wal_sst(4.into()).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn last_wal_file_id_errors_when_gc_slot_below_replay_point_reappears_as_fence() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_store = Arc::new(WalTableStore::new(
+            object_store,
+            SsTableFormat::default(),
+            Path::from("/last_wal_file_id_gc_slot_reused_as_fence"),
+            TableStoreKind::Reader,
+        ));
+        let encoded_sst = wal_store.table_builder().build().await.unwrap();
+        wal_store.write_sst(1.into(), &encoded_sst).await.unwrap();
+        wal_store.write_sst(3.into(), &encoded_sst).await.unwrap();
+        assert!(wal_store.head_wal_sst(2.into()).await.unwrap().is_none());
+        let wal_reader = SlateDbWalReaderBuilder::new()
+            .with_wal_store(Arc::clone(&wal_store))
+            .with_manifest_reader(Arc::new(WriteDuringManifestRead {
+                wal_store: Arc::clone(&wal_store),
+                wal_id: 2,
+                write_fence: true,
+                replay_after_wal_id: 3,
+            }))
+            .build()
+            .unwrap();
+
+        assert!(matches!(
+            wal_reader.last_wal_file_id(1).await,
+            Err(WalError::WalTruncated(1))
+        ));
+        assert_eq!(
+            wal_store
+                .head_wal_sst(2.into())
+                .await
+                .unwrap()
+                .unwrap()
+                .size,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn last_wal_file_id_tolerates_a_non_empty_wal_below_replay_point() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_store = Arc::new(WalTableStore::new(
+            object_store,
+            SsTableFormat::default(),
+            Path::from("/last_wal_file_id_non_empty_wal_below_replay_point"),
+            TableStoreKind::Reader,
+        ));
+        let encoded_sst = wal_store.table_builder().build().await.unwrap();
+        wal_store.write_sst(1.into(), &encoded_sst).await.unwrap();
+        let wal_reader = SlateDbWalReaderBuilder::new()
+            .with_wal_store(Arc::clone(&wal_store))
+            .with_manifest_reader(Arc::new(WriteDuringManifestRead {
+                wal_store: Arc::clone(&wal_store),
+                wal_id: 2,
+                write_fence: false,
+                replay_after_wal_id: 3,
+            }))
+            .build()
+            .unwrap();
+
+        assert_eq!(wal_reader.last_wal_file_id(1).await.unwrap(), 1);
+        assert!(
+            wal_store
+                .head_wal_sst(2.into())
+                .await
+                .unwrap()
+                .unwrap()
+                .size
+                > 0
+        );
     }
 
     #[tokio::test]
