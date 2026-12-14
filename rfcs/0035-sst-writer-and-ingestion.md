@@ -218,12 +218,11 @@ for a missing creation time.
 its final path. We rely on upload success and supported transport checksums
 instead of reading the whole file back.
 
-`ingest` takes a batch of one or more artifacts. Each writer from `LsmBulkLoader` holds a
-private, one-use token, and `close` moves it into the artifact. `LsmBulkLoader` also
-records the handle of the completed file. `ingest` checks the tokens before
-anything else. If any token belongs to another loader, `ingest` rejects the whole
-batch. On success, it publishes the recorded handles without copying or scanning
-the files again.
+`ingest` takes a batch of one or more artifacts. The loader records the handle
+of each file its writers complete. `ingest` checks that every artifact came
+from this loader and that its file is still pending. If any artifact fails that check,
+`ingest` rejects the whole batch. On success, it publishes the recorded handles
+without copying or scanning the files again.
 
 `ingest` does not wait for L0 space, because `Db` is closed and `LsmBulkLoader` starts no
 compactor, so a wait can block forever. L0 can grow past `l0_max_ssts`, which
