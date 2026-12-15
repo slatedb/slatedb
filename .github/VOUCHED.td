@@ -9,8 +9,9 @@
 #  - You can add details after a space that follows the handle.
 bobby
 cadonna
-CyrusNajmabadi
+cyrusnajmabadi
 el-yawd
+gavin-ygy
 hzhou0
 jayjamieson
 jeromegn
