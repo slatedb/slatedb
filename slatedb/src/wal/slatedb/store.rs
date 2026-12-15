@@ -10,7 +10,7 @@ use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::Serialize;
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
-use slatedb_common::ObjectMetadata;
+use slatedb_common::{ExpectedNotFound, ObjectMetadata};
 
 use crate::blob::ReadOnlyBlob;
 use crate::db_state::{SsTableInfo, SstType};
@@ -579,7 +579,12 @@ async fn wal_object_exists(
     object_store: &Arc<dyn ObjectStore>,
     path: &Path,
 ) -> Result<bool, SlateDBError> {
-    match object_store.head(path).await {
+    let options = GetOptions {
+        head: true,
+        extensions: ExpectedNotFound.into(),
+        ..GetOptions::default()
+    };
+    match object_store.get_opts(path, options).await {
         Ok(_) => Ok(true),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
         Err(error) => Err(SlateDBError::from(error)),

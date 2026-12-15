@@ -13,6 +13,7 @@ use object_store::{
 };
 use parking_lot::Mutex;
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
+use slatedb_common::ExpectedNotFound;
 use std::collections::Bound;
 use std::collections::Bound::Unbounded;
 use std::ops::RangeBounds;
@@ -129,9 +130,10 @@ impl<T> ObjectStoreSequencedStorageProtocol<T> {
     async fn try_read_bytes_unchecked(
         &self,
         id: MonotonicId,
+        options: GetOptions,
     ) -> Result<Option<Bytes>, TransactionalObjectError> {
         let path = self.path_for(id);
-        match self.object_store.get(&path).await {
+        match self.object_store.get_opts(&path, options).await {
             Ok(obj) => obj
                 .bytes()
                 .await
@@ -207,12 +209,16 @@ impl ObjectStoreBoundaryObject {
         &self,
     ) -> Result<(MonotonicId, Option<UpdateVersion>), TransactionalObjectError> {
         let cached = self.cache.lock().clone();
-        let opts = GetOptions {
+        let mut opts = GetOptions {
             if_none_match: cached
                 .as_ref()
                 .and_then(|(_, version)| version.e_tag.clone()),
             ..GetOptions::default()
         };
+        // A boundary that this process never observed may not exist yet.
+        if cached.is_none() {
+            opts.extensions = ExpectedNotFound.into();
+        }
 
         match self.object_store.get_opts(&self.filepath, opts).await {
             Ok(result) => {
@@ -413,7 +419,11 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
         if let Some((mut id, mut bytes)) = cached {
             for _ in 0..MAX_PROBES {
                 let next_id = id.next();
-                match self.try_read_bytes_unchecked(next_id).await? {
+                let options = GetOptions {
+                    extensions: ExpectedNotFound.into(),
+                    ..GetOptions::default()
+                };
+                match self.try_read_bytes_unchecked(next_id, options).await? {
                     Some(next_bytes) => {
                         id = next_id;
                         bytes = next_bytes;
@@ -445,7 +455,10 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
                 // Reuse cached bytes when LIST selects the cached ID instead of issuing another GET.
                 let bytes = match cached {
                     Some((cached_id, bytes)) if cached_id == file.id => Some(bytes),
-                    _ => self.try_read_bytes_unchecked(file.id).await?,
+                    _ => {
+                        self.try_read_bytes_unchecked(file.id, GetOptions::default())
+                            .await?
+                    }
                 };
                 match bytes {
                     // File listed but not found. Probably deleted by GC. Retry list/read.
@@ -477,7 +490,10 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
         &self,
         id: MonotonicId,
     ) -> Result<Option<T>, TransactionalObjectError> {
-        match self.try_read_bytes_unchecked(id).await? {
+        match self
+            .try_read_bytes_unchecked(id, GetOptions::default())
+            .await?
+        {
             Some(bytes) => self.codec.decode(&bytes).map(Some).map_err(CallbackError),
             None => Ok(None),
         }
@@ -544,6 +560,7 @@ mod tests {
         ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
         PutResult, Result as ObjectStoreResult, UpdateVersion,
     };
+    use slatedb_common::ExpectedNotFound;
     use std::collections::Bound::{Excluded, Included, Unbounded};
     use std::fmt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -673,6 +690,7 @@ mod tests {
         inner: InMemory,
         get_opts_calls: AtomicUsize,
         if_none_match_gets: AtomicUsize,
+        expected_not_found_gets: AtomicUsize,
         list_calls: AtomicUsize,
         list_empty: AtomicBool,
         blocking_not_found: StdMutex<Option<BlockingNotFoundGet>>,
@@ -684,6 +702,7 @@ mod tests {
                 inner: InMemory::new(),
                 get_opts_calls: AtomicUsize::new(0),
                 if_none_match_gets: AtomicUsize::new(0),
+                expected_not_found_gets: AtomicUsize::new(0),
                 list_calls: AtomicUsize::new(0),
                 list_empty: AtomicBool::new(false),
                 blocking_not_found: StdMutex::new(None),
@@ -734,6 +753,9 @@ mod tests {
             self.get_opts_calls.fetch_add(1, Ordering::SeqCst);
             if options.if_none_match.is_some() {
                 self.if_none_match_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            if options.extensions.get::<ExpectedNotFound>().is_some() {
+                self.expected_not_found_gets.fetch_add(1, Ordering::SeqCst);
             }
             let blocking = self.blocking_not_found.lock().unwrap().take();
             if let Some(blocking) = blocking {
@@ -1046,6 +1068,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_boundary_read_expects_not_found_only_without_cache() {
+        let counting_store = Arc::new(CountingGetStore::new());
+        let object_store: Arc<dyn ObjectStore> = counting_store.clone();
+        let boundary =
+            ObjectStoreBoundaryObject::new(&Path::from("/root"), object_store, "manifest");
+
+        boundary.check(MonotonicId::new(1)).await.unwrap();
+        assert_eq!(
+            1,
+            counting_store
+                .expected_not_found_gets
+                .load(Ordering::SeqCst),
+            "without a cache, the boundary may not exist yet"
+        );
+
+        boundary.advance(MonotonicId::new(2)).await.unwrap();
+        let expected_not_found_gets = counting_store
+            .expected_not_found_gets
+            .load(Ordering::SeqCst);
+        boundary.check(MonotonicId::new(3)).await.unwrap();
+        assert_eq!(
+            expected_not_found_gets,
+            counting_store
+                .expected_not_found_gets
+                .load(Ordering::SeqCst),
+            "with a cache, the boundary must still exist"
+        );
+    }
+
+    #[tokio::test]
     async fn test_list_ranges_sorted() {
         let store = new_store();
         let mut sr = SimpleTransactionalObject::<TestVal>::init(
@@ -1096,6 +1148,43 @@ mod tests {
         let missing = store.try_read_unchecked(1.into()).await.unwrap();
 
         assert!(missing.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_try_read_unchecked_does_not_expect_not_found() {
+        let (object_store, store) = new_counting_protocol();
+
+        let missing = store.try_read_unchecked(1.into()).await.unwrap();
+
+        assert!(missing.is_none());
+        assert_eq!(
+            0,
+            object_store.expected_not_found_gets.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_latest_read_expects_not_found_only_on_probe() {
+        let (object_store, store) = new_counting_protocol();
+        let value = TestVal {
+            epoch: 1,
+            payload: 10,
+        };
+        put_test_value(&object_store, 1, &value).await;
+
+        store.try_read_latest_unchecked().await.unwrap().unwrap();
+        assert_eq!(
+            0,
+            object_store.expected_not_found_gets.load(Ordering::SeqCst),
+            "the cold read reads the listed id 1, which must exist"
+        );
+
+        store.try_read_latest_unchecked().await.unwrap().unwrap();
+        assert_eq!(
+            1,
+            object_store.expected_not_found_gets.load(Ordering::SeqCst),
+            "the warm read probes id 2, which may not exist yet"
+        );
     }
 
     #[tokio::test]
