@@ -22,11 +22,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use flatbuffers::{FlatBufferBuilder, InvalidFlatbuffer};
+#[cfg(test)]
+use flatbuffers::FlatBufferBuilder;
+use flatbuffers::InvalidFlatbuffer;
 
-use crate::flatbuffer_types::{
-    verifier_options, BlockMeta, BlockMetaArgs, SsTableIndex, SsTableIndexArgs,
-};
+use crate::error::SlateDBError;
+use crate::flatbuffer_types::{verifier_options, SsTableIndex};
+#[cfg(test)]
+use crate::flatbuffer_types::{BlockMeta, BlockMetaArgs, SsTableIndexArgs};
 use crate::partitioned_keyspace::RangePartitionedKeySpace;
 
 /// The decoded index of an SST: one entry for each data block, in block order.
@@ -44,6 +47,33 @@ impl SsTableIndexOwned {
     pub(crate) fn new(data: Bytes) -> Result<Self, InvalidFlatbuffer> {
         let index = flatbuffers::root_with_opts::<SsTableIndex>(&verifier_options(), &data)?;
         let arrays = decode_index(index)?;
+        Ok(Self {
+            inner: Arc::new(arrays),
+        })
+    }
+
+    /// Builds an index from the arrays that the disk cache stores (see
+    /// [`Self::block_offsets`] and the other array accessors).
+    ///
+    /// It checks that the arrays fit together, so that no access goes out of
+    /// bounds. As with [`Self::new`], it does not check that the keys are
+    /// sorted.
+    pub(crate) fn from_arrays(
+        block_offsets: Box<[u64]>,
+        encoded_lens: Option<Box<[u32]>>,
+        index_keys: Box<[u8]>,
+        key_offsets: Box<[u32]>,
+    ) -> Result<Self, SlateDBError> {
+        let n = block_offsets.len();
+        let lens_fit = encoded_lens.as_ref().is_none_or(|lens| lens.len() == n);
+        let offsets_fit = key_offsets.len() == n + 1
+            && key_offsets[0] == 0
+            && key_offsets.windows(2).all(|pair| pair[0] <= pair[1])
+            && key_offsets[n] as usize == index_keys.len();
+        if !lens_fit || !offsets_fit {
+            return Err(SlateDBError::InvalidCachedIndex);
+        }
+        let arrays = DecodedIndex::new(block_offsets, encoded_lens, index_keys, key_offsets);
         Ok(Self {
             inner: Arc::new(arrays),
         })
@@ -79,11 +109,30 @@ impl SsTableIndexOwned {
         }
     }
 
+    /// Returns the offset of each block.
+    pub(crate) fn block_offsets(&self) -> &[u64] {
+        &self.inner.block_offsets
+    }
+
+    /// Returns the encoded length of each block, or `None` if every length
+    /// is zero.
+    pub(crate) fn encoded_lens(&self) -> Option<&[u32]> {
+        self.inner.encoded_lens.as_deref()
+    }
+
+    /// Returns the index keys of all blocks, one after the other.
+    pub(crate) fn index_keys(&self) -> &[u8] {
+        &self.inner.index_keys
+    }
+
+    /// Returns where each key starts in [`Self::index_keys`], and then the
+    /// end of the last key.
+    pub(crate) fn key_offsets(&self) -> &[u32] {
+        &self.inner.key_offsets
+    }
+
     /// Encodes the index as an `SsTableIndex` FlatBuffer.
-    ///
-    /// TODO: The disk cache uses this, so each disk cache write builds the
-    /// FlatBuffer again. RFC 0038 plans to store the arrays in the disk cache
-    /// instead.
+    #[cfg(test)]
     pub(crate) fn data(&self) -> Bytes {
         let mut builder = FlatBufferBuilder::new();
         let block_metas: Vec<_> = (0..self.len())
@@ -211,6 +260,27 @@ struct DecodedIndex {
 }
 
 impl DecodedIndex {
+    /// Builds the tree over the arrays. The arrays must fit together: see
+    /// [`SsTableIndexOwned::from_arrays`].
+    fn new(
+        block_offsets: Box<[u64]>,
+        encoded_lens: Option<Box<[u32]>>,
+        index_keys: Box<[u8]>,
+        key_offsets: Box<[u32]>,
+    ) -> Self {
+        let mut arrays = DecodedIndex {
+            block_offsets,
+            encoded_lens,
+            index_keys,
+            key_offsets,
+            tree: None,
+        };
+        if arrays.len() > 0 {
+            arrays.tree = Some(StaticBTree::new(&arrays));
+        }
+        arrays
+    }
+
     /// Returns the candidate blocks for `key`.
     ///
     /// See [`StaticBTree::candidates`] for details.
@@ -572,17 +642,12 @@ fn decode_index(index: SsTableIndex<'_>) -> Result<DecodedIndex, InvalidFlatbuff
     } else {
         Some(encoded_lens.into_boxed_slice())
     };
-    let mut arrays = DecodedIndex {
-        block_offsets: block_offsets.into_boxed_slice(),
+    Ok(DecodedIndex::new(
+        block_offsets.into_boxed_slice(),
         encoded_lens,
-        index_keys: index_keys.into_boxed_slice(),
-        key_offsets: key_offsets.into_boxed_slice(),
-        tree: None,
-    };
-    if n > 0 {
-        arrays.tree = Some(StaticBTree::new(&arrays));
-    }
-    Ok(arrays)
+        index_keys.into_boxed_slice(),
+        key_offsets.into_boxed_slice(),
+    ))
 }
 
 #[cfg(feature = "bench-internal")]

@@ -1,6 +1,7 @@
 //! Helpers for the `sst_index_search` benchmark. The benchmark is a separate
 //! crate, so it cannot build an index itself. These helpers build the indexes
-//! and give the benchmark one point search as a closure.
+//! and give the benchmark one point search, or one step of the disk cache, as
+//! a closure.
 
 use std::hint::black_box;
 use std::ops::Bound;
@@ -9,6 +10,7 @@ use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
 
 use super::SsTableIndexOwned;
+use crate::db_cache::CachedEntry;
 use crate::flatbuffer_types::{BlockMeta, BlockMetaArgs, SsTableIndex, SsTableIndexArgs};
 use crate::partitioned_keyspace::partitions_covering_range;
 
@@ -64,6 +66,11 @@ fn key(shape: KeyShape, id: u64) -> Vec<u8> {
 /// Builds an index of `blocks` blocks. The first index key is empty, as
 /// `compute_index_key` makes it.
 fn build_index(shape: KeyShape, blocks: usize, rng: &mut XorShift) -> SsTableIndexOwned {
+    SsTableIndexOwned::new(build_index_data(shape, blocks, rng)).expect("benchmark index is valid")
+}
+
+/// Builds the FlatBuffer of an index of `blocks` blocks, as in the SST.
+fn build_index_data(shape: KeyShape, blocks: usize, rng: &mut XorShift) -> Bytes {
     let mut ids: Vec<u64> = match shape {
         KeyShape::Decimal | KeyShape::Sequential => (0..blocks as u64).map(|i| i * 100).collect(),
         KeyShape::Hash => (0..blocks).map(|_| rng.next()).collect(),
@@ -94,8 +101,7 @@ fn build_index(shape: KeyShape, blocks: usize, rng: &mut XorShift) -> SsTableInd
         },
     );
     builder.finish(index, None);
-    SsTableIndexOwned::new(Bytes::copy_from_slice(builder.finished_data()))
-        .expect("benchmark index is valid")
+    Bytes::copy_from_slice(builder.finished_data())
 }
 
 /// Builds the indexes and the lookup keys, then calls `run_bench` with one
@@ -142,4 +148,36 @@ where
     };
     run_bench(&mut search);
     black_box(previous);
+}
+
+/// An old disk cache entry for an index, which holds the FlatBuffer. It
+/// mirrors the old format, so the benchmark can write one with bincode.
+/// Bincode identifies enum variants by their index, so only the order of the
+/// variants matters.
+#[derive(serde::Serialize)]
+pub enum LegacyIndexEntry {
+    /// The first version of the cache entry format.
+    V1(LegacyIndexEntryV1),
+}
+
+/// The first version of the cache entry format.
+#[derive(serde::Serialize)]
+pub enum LegacyIndexEntryV1 {
+    /// A data block. The benchmark does not use it, but it keeps the index of
+    /// the next variant.
+    Block(Bytes),
+    /// An SST index, as its FlatBuffer.
+    SsTableIndex(Bytes),
+}
+
+/// Builds one index of `blocks` blocks for the disk cache benchmark. Returns
+/// the cache entry for the index, and the old entry for the same index.
+pub fn sst_index_cache_entries(shape: KeyShape, blocks: usize) -> (CachedEntry, LegacyIndexEntry) {
+    let mut rng = XorShift(0x51A7_EDBB_E4C4);
+    let data = build_index_data(shape, blocks, &mut rng);
+    let index = SsTableIndexOwned::new(data.clone()).expect("benchmark index is valid");
+    (
+        CachedEntry::with_sst_index(&index),
+        LegacyIndexEntry::V1(LegacyIndexEntryV1::SsTableIndex(data)),
+    )
 }
