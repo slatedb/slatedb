@@ -21,7 +21,12 @@ serde = { workspace = true, features = ["derive"], optional = true }
 thread_local = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+
 [features]
+io_uring = ["dep:io-uring", "dep:libc"]
 serde = ["dep:serde"]
 test-util = ["tokio/test-util"]
 

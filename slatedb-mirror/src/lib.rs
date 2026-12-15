@@ -45,3 +45,5 @@ pub use mirror::{
 };
 pub use policy::{MirrorPolicy, MultipartRoute, ReadRoute, WriteRoute};
 pub use slatedb_common::vfs::{StdVfs, Vfs, VfsEntry, VfsLock, VfsWriter};
+#[cfg(all(target_os = "linux", feature = "io_uring"))]
+pub use slatedb_common::vfs_uring::{UringDirectVfs, UringDirectVfsOptions};

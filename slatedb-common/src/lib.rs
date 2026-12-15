@@ -31,6 +31,8 @@ pub mod retry;
 pub mod single_flight;
 pub mod utils;
 pub mod vfs;
+#[cfg(all(target_os = "linux", feature = "io_uring"))]
+pub mod vfs_uring;
 
 #[cfg(feature = "test-util")]
 pub use clock::MockSystemClock;

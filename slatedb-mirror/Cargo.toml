@@ -7,6 +7,9 @@ repository.workspace = true
 license.workspace = true
 homepage.workspace = true
 
+[features]
+io_uring = ["slatedb-common/io_uring"]
+
 [dependencies]
 async-trait = { workspace = true }
 backon = { workspace = true }

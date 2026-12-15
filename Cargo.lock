@@ -3338,6 +3338,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "io-uring",
+ "libc",
  "log",
  "lru",
  "object_store",
