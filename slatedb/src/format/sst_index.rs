@@ -624,27 +624,32 @@ fn decode_index(index: SsTableIndex<'_>) -> Result<DecodedIndex, InvalidFlatbuff
     let key_bytes: usize = block_meta.iter().map(|meta| meta.first_key().len()).sum();
 
     let mut block_offsets = Vec::with_capacity(n);
-    let mut encoded_lens = Vec::with_capacity(n);
+    // Most SSTs have no block alignment, so every length is 0. Allocate the
+    // lengths only at the first length that is not 0.
+    let mut encoded_lens: Option<Vec<u32>> = None;
     let mut index_keys = Vec::with_capacity(key_bytes);
     let mut key_offsets = Vec::with_capacity(n + 1);
     key_offsets.push(0);
-    for meta in block_meta.iter() {
+    for (i, meta) in block_meta.iter().enumerate() {
         block_offsets.push(meta.offset());
-        encoded_lens.push(meta.encoded_len());
+        let len = meta.encoded_len();
+        if let Some(lens) = &mut encoded_lens {
+            lens.push(len);
+        } else if len != 0 {
+            let mut lens = Vec::with_capacity(n);
+            lens.resize(i, 0);
+            lens.push(len);
+            encoded_lens = Some(lens);
+        }
         index_keys.extend_from_slice(meta.first_key().bytes());
         // The verifier limits the size of the buffer that it accepts to 2 GiB.
         key_offsets.push(
             u32::try_from(index_keys.len()).map_err(|_| InvalidFlatbuffer::ApparentSizeTooLarge)?,
         );
     }
-    let encoded_lens = if encoded_lens.iter().all(|&len| len == 0) {
-        None
-    } else {
-        Some(encoded_lens.into_boxed_slice())
-    };
     Ok(DecodedIndex::new(
         block_offsets.into_boxed_slice(),
-        encoded_lens,
+        encoded_lens.map(Vec::into_boxed_slice),
         index_keys.into_boxed_slice(),
         key_offsets.into_boxed_slice(),
     ))
@@ -741,6 +746,20 @@ mod tests {
     }
 
     #[test]
+    fn should_store_encoded_lens_only_when_not_all_zero() {
+        let zeros = build(&[(0, b"", 0), (4096, b"apple", 0)]);
+        assert_eq!(SsTableIndexOwned::new(zeros).unwrap().encoded_lens(), None);
+        let buf = build(&[
+            (0, b"", 0),
+            (4096, b"apple", 0),
+            (8192, b"b", 7),
+            (12288, b"c", 0),
+        ]);
+        let index = SsTableIndexOwned::new(buf).unwrap();
+        assert_eq!(index.encoded_lens(), Some(&[0, 0, 7, 0][..]));
+    }
+
+    #[test]
     fn should_decode_empty_index() {
         let index = SsTableIndexOwned::new(build(&[])).unwrap();
         assert!(index.is_empty());
@@ -816,7 +835,8 @@ mod tests {
                 b"q".to_vec(),
                 b"p/cc".to_vec(),
             ],
-            // A shared prefix longer than the inline copy.
+            // A shared prefix of 20 bytes, longer than a head, with the keys
+            // out of order and a key without the prefix.
             vec![
                 b"".to_vec(),
                 long(b'b'),
