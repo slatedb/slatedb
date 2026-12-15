@@ -232,19 +232,12 @@ impl DbReaderInner {
         let initial_durable_seq = initial_state
             .last_remote_persisted_seq
             .max(initial_state.core().last_l0_seq);
-        status_manager.report_durable_seq(
-            initial_state
-                .last_remote_persisted_seq
-                .max(initial_state.core().last_l0_seq),
-        );
-        status_manager.report_manifest_and_memtable_segments(
+        status_manager.report_reader_state(
+            initial_durable_seq,
             VersionedManifest::from(initial_state.as_ref()),
             collect_touched_segments(initial_state.as_ref()),
         );
-        let oracle = Arc::new(DbReaderOracle::new(
-            initial_durable_seq,
-            status_manager.clone(),
-        ));
+        let oracle = Arc::new(DbReaderOracle::new(initial_durable_seq));
 
         let db_stats = DbStats::new(&recorder);
 
@@ -394,12 +387,13 @@ impl DbReaderInner {
         let durable_seq = new_state.last_remote_persisted_seq;
         let versioned_manifest = VersionedManifest::from(&new_state);
         let touched_segments = collect_touched_segments(&new_state);
+        // Readers need the new sequence before the state. Subscribers need it after the state.
         self.oracle.advance_durable_seq(durable_seq);
         let mut write_guard = self.state.write();
         *write_guard = Arc::new(new_state);
         drop(write_guard);
         self.status_manager
-            .report_manifest_and_memtable_segments(versioned_manifest, touched_segments);
+            .report_reader_state(durable_seq, versioned_manifest, touched_segments);
     }
 
     async fn maybe_replay_new_wals(&self) -> Result<(), SlateDBError> {
@@ -420,9 +414,7 @@ impl DbReaderInner {
         .await?;
 
         if last_wal_id > current_state.last_wal_id {
-            self.oracle.advance_durable_seq(last_committed_seq);
-            let mut write_guard = self.state.write();
-            *write_guard = Arc::new(ReaderState {
+            self.install_state(ReaderState {
                 manifest_id: current_state.manifest_id,
                 checkpoint: current_state.checkpoint.clone(),
                 manifest: current_state.manifest.clone(),
@@ -430,9 +422,6 @@ impl DbReaderInner {
                 last_wal_id,
                 last_remote_persisted_seq: last_committed_seq,
             });
-            drop(write_guard);
-            self.status_manager
-                .report_memtable_segments(collect_touched_segments(self.state.read().as_ref()));
         }
         Ok(())
     }
@@ -1495,7 +1484,7 @@ mod tests {
             },
             mem_table::{ImmutableMemtable, WritableKVTable},
             merge_operator::MergeOperatorType,
-            oracle::DbReaderOracle,
+            oracle::{DbReaderOracle, Oracle},
             paths::PathResolver,
             proptest_util::{rng::new_test_rng, sample},
             reader::Reader,
@@ -1556,6 +1545,142 @@ mod tests {
             self.last_wal_file_id_calls.fetch_add(1, Ordering::Relaxed);
             Ok(10)
         }
+    }
+
+    async fn reader_for_publication_test(path: &str) -> (Db, DbReader) {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let provider = TestProvider::new(Path::from(path), object_store);
+        let db = provider.new_db(Settings::default()).await.unwrap();
+        let checkpoint = db
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        let reader = provider
+            .new_db_reader(DbReaderOptions::default(), Some(checkpoint.id), None)
+            .await
+            .unwrap();
+        (db, reader)
+    }
+
+    async fn hold_state_read_lock(
+        inner: Arc<DbReaderInner>,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _guard = inner.state.read();
+            let _ = locked_tx.send(());
+            let _ = release_rx.blocking_recv();
+        });
+        locked_rx.await.unwrap();
+        (release_tx, handle)
+    }
+
+    async fn wait_for_state_writer(inner: &DbReaderInner, seq: u64) {
+        // A queued writer makes try_read fail while the test holds the read lock.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while inner.oracle.last_remote_persisted_seq() < seq || inner.state.try_read().is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader did not advance the oracle and request the state lock");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_state_should_publish_sequence_around_state_swap() {
+        let (db, reader) = reader_for_publication_test("/reader_install_publication").await;
+        let inner = Arc::clone(&reader.inner);
+        let mut rx = reader.subscribe();
+        let previous_status = rx.borrow_and_update().clone();
+        let seq = previous_status.durable_seq + 1;
+        let mut new_state = reader.inner.state.read().as_ref().clone();
+        new_state.manifest_id += 1;
+        new_state.imm_memtable.push_front(immutable_memtable(
+            1,
+            vec![RowEntry::new_value(b"key", b"value", seq)],
+        ));
+        new_state.last_remote_persisted_seq = seq;
+        let new_manifest_id = new_state.manifest_id;
+        let (release_lock, lock_holder) = hold_state_read_lock(Arc::clone(&reader.inner)).await;
+        let task = tokio::task::spawn_blocking(move || inner.install_state(new_state));
+
+        wait_for_state_writer(&reader.inner, seq).await;
+        assert_eq!(reader.status().durable_seq, previous_status.durable_seq);
+        assert_eq!(
+            reader.status().current_manifest.id,
+            previous_status.current_manifest.id
+        );
+        assert!(!rx.has_changed().unwrap());
+        let _ = release_lock.send(());
+        lock_holder.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let status = rx.borrow_and_update().clone();
+        assert_eq!(status.durable_seq, seq);
+        assert_eq!(status.current_manifest.id, new_manifest_id);
+        assert_eq!(
+            reader.get(b"key").await.unwrap(),
+            Some(Bytes::from_static(b"value"))
+        );
+        task.await.unwrap();
+        assert!(!rx.has_changed().unwrap());
+        reader.close().await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_new_wals_should_publish_sequence_around_state_swap() {
+        let (db, reader) = reader_for_publication_test("/reader_replay_publication").await;
+        db.put(b"key", b"value").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::Wal,
+        })
+        .await
+        .unwrap();
+        let seq = db.status().durable_seq;
+        let mut rx = reader.subscribe();
+        let previous_status = rx.borrow_and_update().clone();
+        assert!(seq > previous_status.durable_seq);
+        let inner = Arc::clone(&reader.inner);
+        let (release_lock, lock_holder) = hold_state_read_lock(Arc::clone(&reader.inner)).await;
+        let task = tokio::spawn(async move { inner.maybe_replay_new_wals().await });
+
+        wait_for_state_writer(&reader.inner, seq).await;
+        assert_eq!(reader.status().durable_seq, previous_status.durable_seq);
+        assert_eq!(
+            reader.status().current_manifest.id,
+            previous_status.current_manifest.id
+        );
+        assert!(!rx.has_changed().unwrap());
+        let _ = release_lock.send(());
+        lock_holder.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let status = rx.borrow_and_update().clone();
+        assert_eq!(status.durable_seq, seq);
+        assert_eq!(
+            status.current_manifest.id,
+            previous_status.current_manifest.id
+        );
+        assert_eq!(
+            reader.get(b"key").await.unwrap(),
+            Some(Bytes::from_static(b"value"))
+        );
+        task.await.unwrap().unwrap();
+        assert!(!rx.has_changed().unwrap());
+        reader.close().await.unwrap();
+        db.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -3296,7 +3421,7 @@ mod tests {
 
         // Construct just enough DbReaderInner state to call rebuild_checkpoint_state()
         // directly. skip_wal_replay keeps the test scoped to the IMM retention logic.
-        let oracle = Arc::new(DbReaderOracle::new(0, DbStatusManager::new(0)));
+        let oracle = Arc::new(DbReaderOracle::new(0));
         let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
         let reader = Reader::new(
             Arc::clone(&table_store),
@@ -3387,7 +3512,7 @@ mod tests {
             last_remote_persisted_seq: 10,
         };
 
-        let oracle = Arc::new(DbReaderOracle::new(0, DbStatusManager::new(0)));
+        let oracle = Arc::new(DbReaderOracle::new(0));
         let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
         let reader = Reader::new(
             Arc::clone(&table_store),

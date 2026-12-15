@@ -198,6 +198,31 @@ impl DbStatusManager {
         });
     }
 
+    /// Publish the reader's durable sequence and state together.
+    pub(crate) fn report_reader_state(
+        &self,
+        durable_seq: u64,
+        versioned: VersionedManifest,
+        prefixes: BTreeSet<Bytes>,
+    ) {
+        self.tx.send_if_modified(|s| {
+            let mut changed = false;
+            if durable_seq > s.durable_seq {
+                s.durable_seq = durable_seq;
+                changed = true;
+            }
+            if versioned.id >= s.current_manifest.id && s.current_manifest != versioned {
+                s.current_manifest = versioned;
+                changed = true;
+            }
+            if s.memtable_segments != prefixes {
+                s.memtable_segments = prefixes;
+                changed = true;
+            }
+            changed
+        });
+    }
+
     /// Add the touched memtable segment prefixes (RFC-0024) in `prefixes` to the
     /// published set. This only ever *grows* the set, so it avoids recomputing
     /// the full union over all live memtables: it inserts just the given
@@ -602,6 +627,45 @@ mod tests {
         drop(status);
         // the single send_if_modified leaves no further pending change.
         assert!(!rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn should_publish_reader_sequence_manifest_and_segments_together() {
+        let mgr = DbStatusManager::new_with_initial_values(
+            5,
+            manifest_with_segments(1, &[]),
+            BTreeSet::from([Bytes::from_static(b"a"), Bytes::from_static(b"b")]),
+        );
+        let mut rx = mgr.subscribe();
+        rx.borrow_and_update();
+
+        mgr.report_reader_state(
+            7,
+            manifest_with_segments(2, &[b"a"]),
+            BTreeSet::from([Bytes::from_static(b"b")]),
+        );
+        assert!(rx.has_changed().unwrap());
+        let status = rx.borrow_and_update().clone();
+        assert_eq!(status.durable_seq, 7);
+        assert_eq!(status.current_manifest.id, 2);
+        assert_eq!(
+            status.memtable_segments,
+            BTreeSet::from([Bytes::from_static(b"b")])
+        );
+        assert_eq!(
+            status.list_segments(),
+            vec![segment_prefix(b"a"), segment_prefix(b"b")]
+        );
+        assert!(!rx.has_changed().unwrap());
+
+        mgr.report_reader_state(
+            6,
+            manifest_with_segments(1, &[]),
+            BTreeSet::from([Bytes::from_static(b"b")]),
+        );
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(rx.borrow().durable_seq, 7);
+        assert_eq!(rx.borrow().current_manifest.id, 2);
     }
 
     #[test]
