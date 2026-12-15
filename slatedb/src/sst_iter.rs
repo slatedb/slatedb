@@ -114,10 +114,9 @@ impl SstView<'_> {
         }
     }
 
-    fn point_key(&self) -> Option<&[u8]> {
-        match (self.start_key(), self.end_key()) {
-            (Included(start), Included(end)) if start == end => Some(start),
-            _ => None,
+    fn point_key(&self) -> Option<&Bytes> {
+        match self {
+            SstView::Owned(_, range) | SstView::Borrowed(_, range) => range.as_point(),
         }
     }
 
@@ -987,7 +986,7 @@ pub(crate) struct SstIterator<'a> {
 
 impl<'a> SstIterator<'a> {
     fn from_internal(internal: InternalSstIterator<'a>, db_stats: Option<DbStats>) -> Self {
-        let point_key = internal.view().point_key().map(Bytes::copy_from_slice);
+        let point_key = internal.view().point_key().cloned();
         let prefix = internal.options.prefix.clone();
         let range = internal.view().bounds();
         let filter_context = internal.options.filter_context.clone();
