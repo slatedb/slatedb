@@ -398,7 +398,7 @@ impl EncodedSsTableBlockBuilder {
 /// The encoded footer of an SSTable, containing filter, index, stats, info, and metadata.
 pub(crate) struct EncodedSsTableFooter {
     pub(crate) info: SsTableInfo,
-    pub(crate) index: SsTableIndexOwned,
+    pub(crate) index: Arc<SsTableIndexOwned>,
     pub(crate) filters: Arc<[NamedFilter]>,
     #[allow(dead_code)]
     pub(crate) stats: Option<SstStats>,
@@ -526,7 +526,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
         );
         self.index_builder.finish(index_wip, None);
         let index_data = Bytes::from(self.index_builder.finished_data().to_vec());
-        let index = SsTableIndexOwned::new(index_data.clone())?;
+        let index = Arc::new(SsTableIndexOwned::new(index_data.clone())?);
         let index_offset = self.blocks_size + buf.len() as u64;
         let index_len = compress_and_transform(
             &mut buf,
@@ -586,7 +586,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
 pub(crate) struct EncodedSsTable {
     pub(crate) format_version: u16,
     pub(crate) info: SsTableInfo,
-    pub(crate) index: SsTableIndexOwned,
+    pub(crate) index: Arc<SsTableIndexOwned>,
     pub(crate) filters: Arc<[NamedFilter]>,
     pub(crate) stats: Option<SstStats>,
     pub(crate) unconsumed_blocks: VecDeque<EncodedSsTableBlock>,

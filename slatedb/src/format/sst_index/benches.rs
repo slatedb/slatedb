@@ -5,6 +5,7 @@
 
 use std::hint::black_box;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
@@ -117,8 +118,10 @@ where
     F: FnMut(&mut dyn FnMut()),
 {
     let mut rng = XorShift(0x51A7_EDBB_E4C4);
-    let indexes: Vec<SsTableIndexOwned> = (0..config.indexes)
-        .map(|_| build_index(config.shape, config.blocks, &mut rng))
+    // The cache hands out `Arc<SsTableIndexOwned>`, so the benchmark reads
+    // each index through an `Arc` too.
+    let indexes: Vec<Arc<SsTableIndexOwned>> = (0..config.indexes)
+        .map(|_| Arc::new(build_index(config.shape, config.blocks, &mut rng)))
         .collect();
     let max_id = match config.shape {
         KeyShape::Decimal | KeyShape::Sequential => config.blocks as u64 * 100,
@@ -140,7 +143,7 @@ where
         next = (next + 1) % order.len();
         // `previous & zero` is always 0, but the compiler cannot know it. So
         // the search waits for the result of the search before it.
-        let index = &indexes[index + (previous & zero)];
+        let index: &SsTableIndexOwned = &indexes[index + (previous & zero)];
         let start = lookup * key_len + (previous & zero);
         let key = &lookups[start..start + key_len];
         let blocks = partitions_covering_range(index, Bound::Included(key), Bound::Included(key));
@@ -177,7 +180,7 @@ pub fn sst_index_cache_entries(shape: KeyShape, blocks: usize) -> (CachedEntry, 
     let data = build_index_data(shape, blocks, &mut rng);
     let index = SsTableIndexOwned::new(data.clone()).expect("benchmark index is valid");
     (
-        CachedEntry::with_sst_index(&index),
+        CachedEntry::with_sst_index(Arc::new(index)),
         LegacyIndexEntry::V1(LegacyIndexEntryV1::SsTableIndex(data)),
     )
 }

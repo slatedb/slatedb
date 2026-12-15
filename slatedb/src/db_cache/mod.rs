@@ -434,11 +434,11 @@ impl CachedEntry {
         }
     }
 
-    /// Create a new `CachedEntry` with a clone of the given SSTable index. The
+    /// Create a new `CachedEntry` that shares the given SSTable index. The
     /// index never refers to the read buffer, so it needs no clamped copy.
-    pub(crate) fn with_sst_index(sst_index: &SsTableIndexOwned) -> Self {
+    pub(crate) fn with_sst_index(sst_index: Arc<SsTableIndexOwned>) -> Self {
         Self {
-            item: CachedItem::SsTableIndex(Arc::new(sst_index.clone())),
+            item: CachedItem::SsTableIndex(sst_index),
         }
     }
 
@@ -1610,7 +1610,10 @@ mod tests {
         // given:
         let key = CachedKey::from((SST_ID, 12345u64));
         cache
-            .insert(key.clone(), CachedEntry::with_sst_index(&sst.index))
+            .insert(
+                key.clone(),
+                CachedEntry::with_sst_index(Arc::clone(&sst.index)),
+            )
             .await;
 
         for i in 1..4 {
@@ -1892,18 +1895,18 @@ mod tests {
         let cache_b = DbCacheWrapper::new(shared_cache.clone(), &recorder_b, system_clock, 2);
 
         let sst = build_test_sst(&SsTableFormat::default(), 1).await;
-        let index = Arc::new(sst.index);
+        let index = sst.index;
         let key = CachedKey::from((SST_ID, 2u64));
 
         cache_a
-            .insert(key.clone(), CachedEntry::with_sst_index(&index))
+            .insert(key.clone(), CachedEntry::with_sst_index(Arc::clone(&index)))
             .await;
 
         assert!(cache_a.get_index(&key).await.unwrap().is_some());
         assert!(cache_b.get_index(&key).await.unwrap().is_none());
 
         cache_b
-            .insert(key.clone(), CachedEntry::with_sst_index(&index))
+            .insert(key.clone(), CachedEntry::with_sst_index(Arc::clone(&index)))
             .await;
 
         assert_eq!(2, shared_cache.entry_count());

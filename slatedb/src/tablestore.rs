@@ -226,7 +226,7 @@ impl TableStore {
             cache
                 .insert(
                     (sst_table_id, encoded_sst.info.index_offset).into(),
-                    CachedEntry::with_sst_index(&encoded_sst.index),
+                    CachedEntry::with_sst_index(Arc::clone(&encoded_sst.index)),
                 )
                 .await;
         }
@@ -648,7 +648,7 @@ impl TableStore {
                                 .read_index(&info, &obj)
                                 .await
                                 .map_err(|e| e.with_path(&obj.path))?;
-                            Ok(Some(CachedEntry::with_sst_index(&index)))
+                            Ok(Some(CachedEntry::with_sst_index(Arc::new(index))))
                         }
                         CacheTarget::Data(_) => {
                             unreachable!("data blocks use block_loader, not read_loader")

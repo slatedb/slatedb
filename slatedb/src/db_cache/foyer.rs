@@ -271,7 +271,7 @@ mod tests {
         let index = format.read_index_raw(&sst.info, &bytes).await.unwrap();
         [
             block(32),
-            CachedEntry::with_sst_index(&index),
+            CachedEntry::with_sst_index(Arc::new(index)),
             CachedEntry::with_filters(&sst.filters),
             CachedEntry::with_sst_stats(Arc::new(SstStats::default())),
         ]

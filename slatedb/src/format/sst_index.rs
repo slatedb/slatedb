@@ -19,7 +19,6 @@
 //! compare. In the leaf level, the tied blocks are the candidate blocks.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use bytes::Bytes;
 #[cfg(test)]
@@ -34,9 +33,9 @@ use crate::format::compute_prefix;
 use crate::partitioned_keyspace::RangePartitionedKeySpace;
 
 /// The decoded index of an SST: one entry for each data block, in block order.
-#[derive(PartialEq, Eq, Clone)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct SsTableIndexOwned {
-    inner: Arc<DecodedIndex>,
+    inner: DecodedIndex,
 }
 
 impl SsTableIndexOwned {
@@ -48,9 +47,7 @@ impl SsTableIndexOwned {
     pub(crate) fn new(data: Bytes) -> Result<Self, InvalidFlatbuffer> {
         let index = flatbuffers::root_with_opts::<SsTableIndex>(&verifier_options(), &data)?;
         let arrays = decode_index(index)?;
-        Ok(Self {
-            inner: Arc::new(arrays),
-        })
+        Ok(Self { inner: arrays })
     }
 
     /// Builds an index from the arrays that the disk cache stores (see
@@ -75,9 +72,7 @@ impl SsTableIndexOwned {
             return Err(SlateDBError::InvalidCachedIndex);
         }
         let arrays = DecodedIndex::new(block_offsets, encoded_lens, index_keys, key_offsets);
-        Ok(Self {
-            inner: Arc::new(arrays),
-        })
+        Ok(Self { inner: arrays })
     }
 
     /// Returns the number of data blocks.
