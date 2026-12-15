@@ -30,6 +30,7 @@ use crate::error::SlateDBError;
 use crate::flatbuffer_types::{verifier_options, SsTableIndex};
 #[cfg(test)]
 use crate::flatbuffer_types::{BlockMeta, BlockMetaArgs, SsTableIndexArgs};
+use crate::format::compute_prefix;
 use crate::partitioned_keyspace::RangePartitionedKeySpace;
 
 /// The decoded index of an SST: one entry for each data block, in block order.
@@ -467,7 +468,7 @@ impl Level {
         } else {
             arrays.len() - 1
         };
-        common_prefix_len(arrays.key(lower), arrays.key(upper))
+        compute_prefix(arrays.key(lower), arrays.key(upper))
     }
 }
 
@@ -583,11 +584,6 @@ impl StaticBTree {
             + self.low_key.len()
             + self.high_key.len()
     }
-}
-
-/// Returns the length of the common prefix of `a` and `b`.
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// Returns the first position in `low..high` for which `pred` is false.
@@ -927,18 +923,18 @@ mod tests {
         let leaf = &tree.levels[0].nodes[1];
         let lower = &keys[NUM_ENTRIES_PER_NODE];
         let upper = &keys[2 * NUM_ENTRIES_PER_NODE];
-        let prefix_len = common_prefix_len(lower, upper);
+        let prefix_len = compute_prefix(lower, upper);
         assert_eq!(leaf.prefix_len(), prefix_len);
         assert_eq!(leaf.heads[0], head(lower, prefix_len));
         // The first leaf starts with the empty key, so its lower boundary key
         // is key 1.
         assert_eq!(tree.levels[0].nodes[0].heads[0], 0);
-        let first_len = common_prefix_len(&keys[1], &keys[NUM_ENTRIES_PER_NODE]);
+        let first_len = compute_prefix(&keys[1], &keys[NUM_ENTRIES_PER_NODE]);
         assert_eq!(tree.levels[0].nodes[0].prefix_len(), first_len);
         // The last node of each level uses the last index key as its upper
         // boundary key. The root is the first and last node of its level.
         let root = &tree.levels[tree.levels.len() - 1].nodes[0];
-        assert_eq!(root.prefix_len(), common_prefix_len(&keys[1], &keys[301]));
+        assert_eq!(root.prefix_len(), compute_prefix(&keys[1], &keys[301]));
         assert_eq!(&*tree.low_key, keys[1].as_slice());
         assert_eq!(&*tree.high_key, keys[301].as_slice());
         // Each upper entry holds the head of the index key of a child,
