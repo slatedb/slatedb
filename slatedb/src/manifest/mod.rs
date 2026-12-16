@@ -1680,6 +1680,103 @@ impl Manifest {
     }
 }
 
+#[cfg(feature = "bench-internal")]
+pub mod benches {
+    use bytes::Bytes;
+    use slatedb_txn_obj::ObjectCodec;
+    use ulid::Ulid;
+    use uuid::Uuid;
+
+    use super::{LsmTreeState, Manifest, ManifestCore, Segment};
+    use crate::{
+        db_state::{SsTableHandle, SsTableId, SsTableInfo, SsTableView},
+        flatbuffer_types::FlatBufferManifestCodec,
+        format::sst::SST_FORMAT_VERSION_LATEST,
+        Checkpoint,
+    };
+    use std::sync::Arc;
+
+    pub struct ManifestFixture {
+        manifest: Manifest,
+    }
+
+    impl ManifestFixture {
+        pub fn new() -> Self {
+            let mut core = ManifestCore::new();
+            core.segment_extractor_name = Some("baseline".into());
+            core.segments = (0..4)
+                .map(|index| Segment {
+                    prefix: Bytes::from(format!("tenant-{index}/")),
+                    tree: Arc::new(LsmTreeState::default()),
+                })
+                .collect();
+            core.checkpoints = (1..=16)
+                .map(|id| Checkpoint {
+                    id: Uuid::from_u128(id),
+                    manifest_id: id as u64,
+                    expire_time: Some(chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(1)),
+                    create_time: chrono::DateTime::UNIX_EPOCH,
+                    name: Some(format!("checkpoint-{id:02}")),
+                })
+                .collect();
+            Self {
+                manifest: Manifest::initial(core),
+            }
+        }
+
+        pub fn append(&mut self, view_count: usize) {
+            let start = self.view_count();
+            let core = &mut self.manifest.core;
+            for index in start..start + view_count {
+                let tenant = index % core.segments.len();
+                let segment = &mut core.segments[tenant];
+                let id = SsTableId::new(Ulid::from(index as u128 + 1));
+                let info = SsTableInfo {
+                    first_entry: Some(Bytes::from(format!(
+                        "tenant-{tenant}/orders/{index:016}/0000"
+                    ))),
+                    last_entry: Some(Bytes::from(format!(
+                        "tenant-{tenant}/orders/{index:016}/9999"
+                    ))),
+                    index_offset: 256 * 1024,
+                    index_len: 2048,
+                    filter_offset: 250 * 1024,
+                    filter_len: 4096,
+                    stats_offset: 258 * 1024,
+                    stats_len: 1024,
+                    ..SsTableInfo::default()
+                };
+                let handle = SsTableHandle::new(id, SST_FORMAT_VERSION_LATEST, info);
+                Arc::make_mut(&mut segment.tree)
+                    .l0
+                    .push_front(SsTableView::identity(handle));
+            }
+            core.last_l0_seq += view_count as u64 * 1024;
+        }
+
+        pub fn encode(&self) -> Bytes {
+            FlatBufferManifestCodec {}.encode(&self.manifest)
+        }
+
+        pub fn decode(bytes: &Bytes) -> Self {
+            let manifest = FlatBufferManifestCodec {}
+                .decode(bytes)
+                .expect("decode manifest");
+            Self { manifest }
+        }
+
+        pub fn view_count(&self) -> usize {
+            self.manifest.core.all_sst_views().count()
+        }
+    }
+
+    impl Default for ManifestFixture {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::bytes_range::BytesRange;

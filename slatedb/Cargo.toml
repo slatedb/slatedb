@@ -180,6 +180,11 @@ required-features = ["foyer"]
 name = "retention_throughput"
 harness = false
 
+[[bench]]
+name = "bulk_load_baseline"
+harness = false
+required-features = ["bench-internal"]
+
 [lints]
 workspace = true
 
