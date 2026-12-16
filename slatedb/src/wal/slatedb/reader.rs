@@ -7,7 +7,6 @@ use log::error;
 use object_store::{path::Path, ObjectStore};
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 
-use crate::db_status::DbStatusManager;
 use crate::error::SlateDBError;
 use crate::format::sst::SsTableFormat;
 use crate::manifest::store::ManifestStore;
@@ -198,13 +197,13 @@ pub struct SlateDbWalReader {
 }
 
 impl SlateDbWalReader {
-    pub(crate) fn new_with_status_manager(
+    pub(crate) fn new_with_manifest_store(
         wal_store: Arc<WalTableStore>,
-        db_status: &DbStatusManager,
+        manifest_store: Arc<ManifestStore>,
         system_clock: Arc<dyn SystemClock>,
         options: SlateDbWalReaderOptions,
     ) -> Self {
-        let manifest_reader: Arc<dyn ManifestReader> = Arc::new(db_status.subscribe());
+        let manifest_reader: Arc<dyn ManifestReader> = manifest_store;
         SlateDbWalReaderBuilder::new()
             .with_wal_store(wal_store)
             .with_manifest_reader(manifest_reader)
