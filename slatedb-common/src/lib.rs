@@ -31,7 +31,17 @@ pub mod retry;
 pub mod single_flight;
 pub mod utils;
 pub mod vfs;
-#[cfg(all(target_os = "linux", feature = "io_uring"))]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "powerpc64"
+    ),
+    feature = "io_uring"
+))]
 pub mod vfs_uring;
 
 #[cfg(feature = "test-util")]

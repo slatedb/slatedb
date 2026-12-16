@@ -1261,13 +1261,38 @@ mod tests {
         assert!(matches!(err, object_store::Error::NotModified { .. }));
     }
 
-    #[cfg(all(target_os = "linux", feature = "io_uring"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64"
+        ),
+        feature = "io_uring"
+    ))]
     #[tokio::test]
     async fn should_serve_mirrored_ranges_with_uring_direct_vfs() {
         let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("direct_probe");
+        std::fs::write(&probe, [1u8; 4096]).unwrap();
+        let vfs = Arc::new(crate::UringDirectVfs::new(Default::default()).unwrap());
+        match vfs.read_range(&probe, 0..1).await {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                ) =>
+            {
+                return;
+            }
+            Err(err) => panic!("unexpected direct-I/O probe error: {err}"),
+        }
+        let _ = std::fs::remove_file(&probe);
         let store = Arc::new(TestStore::default());
         let policy = TestPolicy::new();
-        let vfs = Arc::new(crate::UringDirectVfs::new(Default::default()).unwrap());
         let mirror = ObjectStoreMirror::builder(dir.path().join("mirror"), store.clone(), policy)
             .with_vfs(vfs)
             .with_remote_scan_interval(None)

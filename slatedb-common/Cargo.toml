@@ -21,7 +21,7 @@ serde = { workspace = true, features = ["derive"], optional = true }
 thread_local = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dependencies]
 io-uring = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
