@@ -38,6 +38,9 @@ pub(crate) enum SlateDBError {
     #[error("invalid composite filter block")]
     InvalidFilterBlock,
 
+    #[error("invalid SST index in the disk cache")]
+    InvalidCachedIndex,
+
     #[error("empty block")]
     EmptyBlock,
 
@@ -822,6 +825,7 @@ impl From<SlateDBError> for Error {
             SlateDBError::EmptyKey => Error::data(msg),
             SlateDBError::EmptyBlockMeta => Error::data(msg),
             SlateDBError::InvalidFilterBlock => Error::data(msg),
+            SlateDBError::InvalidCachedIndex => Error::data(msg),
             SlateDBError::EmptySSTable => Error::data(msg),
             SlateDBError::TruncatedSSTable { .. } => Error::data(msg),
             SlateDBError::ChecksumMismatch { .. } => Error::data(msg),
