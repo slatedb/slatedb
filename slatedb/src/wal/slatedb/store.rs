@@ -7,7 +7,9 @@ use fail_parallel::{fail_point, FailPointRegistry};
 use futures::{future::join_all, StreamExt};
 use log::{debug, warn};
 use object_store::path::Path;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use object_store::{
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions,
+};
 use serde::Serialize;
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
 use slatedb_common::ObjectMetadata;
@@ -480,6 +482,13 @@ impl WalTableStore {
         Ok(blocks.into_iter().map(Arc::new).collect())
     }
 
+    pub(crate) async fn head_wal_sst(
+        &self,
+        id: WalFileId,
+    ) -> Result<Option<ObjectMeta>, SlateDBError> {
+        head_wal_object(&self.object_store, &self.path(id)).await
+    }
+
     /// Find the highest WAL SST id present in the object store at or above
     /// `start_after + 1`, returning `start_after` if none exist.
     ///
@@ -575,15 +584,22 @@ impl WalTableStore {
     }
 }
 
+async fn head_wal_object(
+    object_store: &Arc<dyn ObjectStore>,
+    path: &Path,
+) -> Result<Option<ObjectMeta>, SlateDBError> {
+    match object_store.head(path).await {
+        Ok(meta) => Ok(Some(meta)),
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(SlateDBError::from(error)),
+    }
+}
+
 async fn wal_object_exists(
     object_store: &Arc<dyn ObjectStore>,
     path: &Path,
 ) -> Result<bool, SlateDBError> {
-    match object_store.head(path).await {
-        Ok(_) => Ok(true),
-        Err(object_store::Error::NotFound { .. }) => Ok(false),
-        Err(error) => Err(SlateDBError::from(error)),
-    }
+    Ok(head_wal_object(object_store, path).await?.is_some())
 }
 
 #[allow(dead_code)]
