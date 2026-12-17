@@ -217,7 +217,7 @@ impl ObjectStoreBoundaryObject {
         };
         // A boundary that this process never observed may not exist yet.
         if cached.is_none() {
-            opts.extensions = ExpectedNotFound.into();
+            opts.extensions.insert(ExpectedNotFound);
         }
 
         match self.object_store.get_opts(&self.filepath, opts).await {
@@ -419,10 +419,8 @@ impl<T: Send + Sync> SequencedStorageProtocol<T> for ObjectStoreSequencedStorage
         if let Some((mut id, mut bytes)) = cached {
             for _ in 0..MAX_PROBES {
                 let next_id = id.next();
-                let options = GetOptions {
-                    extensions: ExpectedNotFound.into(),
-                    ..GetOptions::default()
-                };
+                let mut options = GetOptions::default();
+                options.extensions.insert(ExpectedNotFound);
                 match self.try_read_bytes_unchecked(next_id, options).await? {
                     Some(next_bytes) => {
                         id = next_id;

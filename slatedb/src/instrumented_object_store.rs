@@ -848,10 +848,8 @@ mod tests {
             ObjectStoreComponent::Db,
             ObjectStoreType::Main,
         );
-        let options = GetOptions {
-            extensions: ExpectedNotFound.into(),
-            ..GetOptions::default()
-        };
+        let mut options = GetOptions::default();
+        options.extensions.insert(ExpectedNotFound);
 
         // when:
         let result = store.get_opts(&Path::from("missing"), options).await;

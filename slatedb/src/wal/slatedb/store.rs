@@ -580,11 +580,11 @@ async fn wal_object_exists(
     object_store: &Arc<dyn ObjectStore>,
     path: &Path,
 ) -> Result<bool, SlateDBError> {
-    let options = GetOptions {
+    let mut options = GetOptions {
         head: true,
-        extensions: ExpectedNotFound.into(),
         ..GetOptions::default()
     };
+    options.extensions.insert(ExpectedNotFound);
     match object_store.get_opts(path, options).await {
         Ok(_) => Ok(true),
         Err(object_store::Error::NotFound { .. }) => Ok(false),
