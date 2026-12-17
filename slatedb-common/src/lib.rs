@@ -23,6 +23,8 @@
 )]
 
 pub mod clock;
+// Only SlateDB crates use this module. It is not part of the public API.
+#[doc(hidden)]
 pub mod expected_not_found;
 pub mod file_handle_cache;
 pub mod metrics;
@@ -36,7 +38,6 @@ pub mod vfs;
 #[cfg(feature = "test-util")]
 pub use clock::MockSystemClock;
 pub use clock::{DefaultSystemClock, SystemClock, SystemClockTicker};
-pub use expected_not_found::ExpectedNotFound;
 pub use object_metadata::{IdentifiedObjectMetadata, ObjectMetadata};
 pub use rand::DbRand;
 pub use utils::timeout;

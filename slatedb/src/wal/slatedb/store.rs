@@ -9,8 +9,9 @@ use log::{debug, warn};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::Serialize;
+use slatedb_common::expected_not_found::ExpectedNotFound;
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
-use slatedb_common::{ExpectedNotFound, ObjectMetadata};
+use slatedb_common::ObjectMetadata;
 
 use crate::blob::ReadOnlyBlob;
 use crate::db_state::{SsTableInfo, SstType};

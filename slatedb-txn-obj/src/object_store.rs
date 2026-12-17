@@ -12,8 +12,8 @@ use object_store::{
     Error, GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
 };
 use parking_lot::Mutex;
+use slatedb_common::expected_not_found::ExpectedNotFound;
 use slatedb_common::object_metadata::IdentifiedObjectMetadata;
-use slatedb_common::ExpectedNotFound;
 use std::collections::Bound;
 use std::collections::Bound::Unbounded;
 use std::ops::RangeBounds;
@@ -560,7 +560,7 @@ mod tests {
         ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
         PutResult, Result as ObjectStoreResult, UpdateVersion,
     };
-    use slatedb_common::ExpectedNotFound;
+    use slatedb_common::expected_not_found::ExpectedNotFound;
     use std::collections::Bound::{Excluded, Included, Unbounded};
     use std::fmt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

@@ -39,8 +39,8 @@ use object_store::{
     ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions,
 };
+use slatedb_common::expected_not_found::ExpectedNotFound;
 use slatedb_common::metrics::{CounterFn, MetricsRecorderHelper};
-use slatedb_common::ExpectedNotFound;
 
 use crate::utils::ObjectStoreType;
 
@@ -544,8 +544,8 @@ mod tests {
     };
     use rstest::rstest;
     use slatedb_common::clock::DefaultSystemClock;
+    use slatedb_common::expected_not_found::ExpectedNotFound;
     use slatedb_common::metrics::{lookup_metric_with_labels, test_recorder_helper, MetricValue};
-    use slatedb_common::ExpectedNotFound;
 
     use crate::instrumented_object_store::stats::{
         get_labels, ERROR_COUNT, READ_BYTES, REQUEST_COUNT, REQUEST_DURATION_SECONDS,
