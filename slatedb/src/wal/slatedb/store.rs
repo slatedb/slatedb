@@ -876,6 +876,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn last_seen_wal_id_expects_not_found() {
+        let recording = Arc::new(RecordingObjectStore::new(Arc::new(InMemory::new())));
+        let object_store: Arc<dyn ObjectStore> = recording.clone();
+        let store = WalTableStore::new(
+            object_store.clone(),
+            SsTableFormat::default(),
+            Path::from("probe-wal-store"),
+            TableStoreKind::Main,
+        );
+        for wal_id in 1..=3 {
+            object_store
+                .put(&store.path(wal_id.into()), Bytes::new().into())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(store.last_seen_wal_id(0.into()).await.unwrap().value(), 3);
+
+        // A probe checks a WAL ID that can be missing, so SlateDB marks every probe.
+        let probes = recording.get_expected_not_found(true);
+        assert!(!probes.is_empty());
+        assert!(probes.iter().all(|expected_not_found| *expected_not_found));
+    }
+
+    #[tokio::test]
     async fn object_store_calls_carry_wal_tag() {
         let recording = Arc::new(RecordingObjectStore::new(Arc::new(InMemory::new())));
         let object_store: Arc<dyn ObjectStore> = recording.clone();

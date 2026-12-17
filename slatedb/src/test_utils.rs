@@ -21,6 +21,7 @@ use object_store::{
     RenameOptions,
 };
 use rand::Rng;
+use slatedb_common::expected_not_found::ExpectedNotFound;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -1784,7 +1785,8 @@ mod tests {
 }
 
 /// One object store call observed by [`RecordingObjectStore`], with the
-/// `TableStoreKind` / `SstType` / `RetryReason` tags it carried.
+/// `TableStoreKind` / `SstType` / `RetryReason` tags it carried, and whether
+/// a get carried the [`ExpectedNotFound`] marker.
 #[derive(Clone, Debug)]
 pub(crate) enum RecordedCall {
     Get {
@@ -1794,6 +1796,7 @@ pub(crate) enum RecordedCall {
         sst_type: Option<SstType>,
         retry: Option<RetryReason>,
         segment: Option<Bytes>,
+        expected_not_found: bool,
     },
     Put {
         kind: Option<TableStoreKind>,
@@ -1857,6 +1860,21 @@ impl RecordingObjectStore {
             .iter()
             .filter_map(|c| match c {
                 RecordedCall::Get { head: h, retry, .. } if *h == head => Some(*retry),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn get_expected_not_found(&self, head: bool) -> Vec<bool> {
+        self.calls
+            .lock()
+            .iter()
+            .filter_map(|c| match c {
+                RecordedCall::Get {
+                    head: h,
+                    expected_not_found,
+                    ..
+                } if *h == head => Some(*expected_not_found),
                 _ => None,
             })
             .collect()
@@ -1950,6 +1968,7 @@ impl ObjectStore for RecordingObjectStore {
             sst_type: tag.as_ref().map(|t| t.sst_type),
             retry: tag.as_ref().and_then(|t| t.retry),
             segment: tag.as_ref().and_then(|t| t.segment.clone()),
+            expected_not_found: options.extensions.get::<ExpectedNotFound>().is_some(),
         });
         self.inner.get_opts(location, options).await
     }

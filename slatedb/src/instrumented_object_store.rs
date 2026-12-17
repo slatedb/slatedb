@@ -854,8 +854,13 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::get("get")]
+    #[case::head("head")]
     #[tokio::test]
-    async fn test_instrumented_object_store_does_not_count_expected_not_found() {
+    async fn test_instrumented_object_store_does_not_count_expected_not_found(
+        #[case] api: &'static str,
+    ) {
         // given:
         let (recorder, helper) = test_recorder_helper();
         let store = InstrumentedObjectStore::new(
@@ -864,25 +869,23 @@ mod tests {
             ObjectStoreComponent::Db,
             ObjectStoreType::Main,
         );
-        let mut options = GetOptions::default();
-        options.extensions.insert(ExpectedNotFound);
+        let options = GetOptions {
+            head: api == "head",
+            ..options_with_expected_not_found()
+        };
 
         // when:
         let result = store.get_opts(&Path::from("missing"), options).await;
 
         // then:
         assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+        let labels = get_labels(ObjectStoreComponent::Db, ObjectStoreType::Main, "get", api);
         assert_eq!(
-            lookup_metric_with_labels(
-                &recorder,
-                ERROR_COUNT,
-                &get_labels(
-                    ObjectStoreComponent::Db,
-                    ObjectStoreType::Main,
-                    "get",
-                    "get"
-                )
-            ),
+            lookup_metric_with_labels(&recorder, REQUEST_COUNT, &labels),
+            Some(1)
+        );
+        assert_eq!(
+            lookup_metric_with_labels(&recorder, ERROR_COUNT, &labels),
             Some(0)
         );
     }
