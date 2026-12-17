@@ -176,15 +176,33 @@ fn count_read_bytes(mut result: GetResult, read_bytes: &Arc<dyn CounterFn>) -> G
     result
 }
 
-/// Whether a GET counts as successful in the metrics.
-///
-/// `NotModified` answers a conditional GET whose object hasn't changed. A `NotFound` is
-/// a normal answer when the caller marked the GET with [`ExpectedNotFound`].
-fn is_successful_get(result: &object_store::Result<GetResult>, not_found_expected: bool) -> bool {
-    match result {
-        Ok(_) | Err(object_store::Error::NotModified { .. }) => true,
-        Err(object_store::Error::NotFound { .. }) => not_found_expected,
-        Err(_) => false,
+/// The errors that the caller of a GET expects as normal answers. The metrics do not count
+/// them as errors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ExpectedGetErrors {
+    /// `true` if the caller marked the GET with [`ExpectedNotFound`].
+    not_found: bool,
+    /// `true` if the GET set `if_none_match` or `if_modified_since`. The metrics count a
+    /// `NotModified` for an unconditional GET as an error.
+    not_modified: bool,
+}
+
+impl ExpectedGetErrors {
+    fn from_options(options: &GetOptions) -> Self {
+        Self {
+            not_found: options.extensions.get::<ExpectedNotFound>().is_some(),
+            not_modified: options.if_none_match.is_some() || options.if_modified_since.is_some(),
+        }
+    }
+
+    /// Whether the GET counts as successful in the metrics.
+    fn is_successful(&self, result: &object_store::Result<GetResult>) -> bool {
+        match result {
+            Ok(_) => true,
+            Err(object_store::Error::NotModified { .. }) => self.not_modified,
+            Err(object_store::Error::NotFound { .. }) => self.not_found,
+            Err(_) => false,
+        }
     }
 }
 
@@ -205,13 +223,10 @@ impl ObjectStore for InstrumentedObjectStore {
         } else {
             (&self.stats.get, Some(&self.stats.get_read_bytes))
         };
-        let not_found_expected = options.extensions.get::<ExpectedNotFound>().is_some();
+        let expected_errors = ExpectedGetErrors::from_options(&options);
         let start = Instant::now();
         let result = self.inner.get_opts(location, options).await;
-        metric.record(
-            start.elapsed(),
-            is_successful_get(&result, not_found_expected),
-        );
+        metric.record(start.elapsed(), expected_errors.is_successful(&result));
         match (result, read_bytes) {
             (Ok(result), Some(read_bytes)) => Ok(count_read_bytes(result, read_bytes)),
             (result, _) => result,
@@ -534,6 +549,7 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use chrono::DateTime;
     use futures::StreamExt;
     use object_store::local::LocalFileSystem;
     use object_store::memory::InMemory;
@@ -551,7 +567,7 @@ mod tests {
         get_labels, ERROR_COUNT, READ_BYTES, REQUEST_COUNT, REQUEST_DURATION_SECONDS,
     };
     use crate::instrumented_object_store::{
-        count_read_bytes, is_successful_get, InstrumentedObjectStore, ObjectStoreComponent,
+        count_read_bytes, ExpectedGetErrors, InstrumentedObjectStore, ObjectStoreComponent,
     };
     use crate::retrying_object_store::RetryingObjectStore;
     use crate::test_utils::FlakyObjectStore;
@@ -892,20 +908,59 @@ mod tests {
         }
     }
 
+    const NOTHING_EXPECTED: ExpectedGetErrors = ExpectedGetErrors {
+        not_found: false,
+        not_modified: false,
+    };
+    const NOT_FOUND_EXPECTED: ExpectedGetErrors = ExpectedGetErrors {
+        not_found: true,
+        not_modified: false,
+    };
+    const NOT_MODIFIED_EXPECTED: ExpectedGetErrors = ExpectedGetErrors {
+        not_found: false,
+        not_modified: true,
+    };
+
+    fn options_with_expected_not_found() -> GetOptions {
+        let mut options = GetOptions::default();
+        options.extensions.insert(ExpectedNotFound);
+        options
+    }
+
     #[rstest]
-    #[case::unexpected_not_found(not_found(), false, false)]
-    #[case::expected_not_found(not_found(), true, true)]
-    #[case::other_error_when_not_found_expected(generic(), true, false)]
-    #[case::not_modified(not_modified(), false, true)]
-    fn test_is_successful_get(
+    #[case::plain(GetOptions::default(), NOTHING_EXPECTED)]
+    #[case::expected_not_found(options_with_expected_not_found(), NOT_FOUND_EXPECTED)]
+    #[case::if_none_match(
+        GetOptions { if_none_match: Some("etag".to_string()), ..GetOptions::default() },
+        NOT_MODIFIED_EXPECTED
+    )]
+    #[case::if_modified_since(
+        GetOptions { if_modified_since: Some(DateTime::UNIX_EPOCH), ..GetOptions::default() },
+        NOT_MODIFIED_EXPECTED
+    )]
+    #[case::if_match(
+        GetOptions { if_match: Some("etag".to_string()), ..GetOptions::default() },
+        NOTHING_EXPECTED
+    )]
+    fn test_expected_get_errors_from_options(
+        #[case] options: GetOptions,
+        #[case] expected: ExpectedGetErrors,
+    ) {
+        assert_eq!(ExpectedGetErrors::from_options(&options), expected);
+    }
+
+    #[rstest]
+    #[case::unexpected_not_found(not_found(), NOTHING_EXPECTED, false)]
+    #[case::expected_not_found(not_found(), NOT_FOUND_EXPECTED, true)]
+    #[case::other_error_when_not_found_expected(generic(), NOT_FOUND_EXPECTED, false)]
+    #[case::expected_not_modified(not_modified(), NOT_MODIFIED_EXPECTED, true)]
+    #[case::unexpected_not_modified(not_modified(), NOTHING_EXPECTED, false)]
+    fn test_expected_get_errors_is_successful(
         #[case] error: object_store::Error,
-        #[case] not_found_expected: bool,
+        #[case] expected: ExpectedGetErrors,
         #[case] successful: bool,
     ) {
-        assert_eq!(
-            is_successful_get(&Err(error), not_found_expected),
-            successful
-        );
+        assert_eq!(expected.is_successful(&Err(error)), successful);
     }
 
     #[tokio::test]
