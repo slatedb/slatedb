@@ -153,6 +153,7 @@ impl SlateDbWalWriter {
             table_store: table_store.clone(),
             stats: stats.clone(),
             flush_progress_tx: flush_progress_tx.clone(),
+            flush_error: None,
             listener: None,
         };
         task_executor.add_handler(
@@ -170,19 +171,6 @@ impl SlateDbWalWriter {
             flush_progress_tx,
             task_executor,
         })
-    }
-
-    #[cfg(test)]
-    fn maybe_trigger_flush(&self) -> Result<(), WalError> {
-        let (queued, estimated_bytes) = self
-            .inner
-            .write()
-            .maybe_trigger_flush(&self.table_store, self.max_wal_bytes_size)?;
-        if queued {
-            self.stats.flush_requests.increment(1);
-        }
-        self.stats.estimated_bytes.set(estimated_bytes as i64);
-        Ok(())
     }
 
     /// Waits until `is_satisfied` holds or the WAL closes.
@@ -280,9 +268,8 @@ impl WalWriter for SlateDbWalWriter {
             };
             // Queue one `FreezeAndFlush` when `current_wal` has rows and no message waits in the
             // queue. When `current_wal` is empty, `immutable_wals` already holds `target_seq`.
-            if !inner.current_wal.is_empty() && !inner.freeze_and_flush_queued {
-                inner.send_flush_msg(WalFlushWork::FreezeAndFlush)?;
-                inner.freeze_and_flush_queued = true;
+            if !inner.current_wal.is_empty() {
+                inner.queue_freeze_and_flush()?;
             }
             target_seq
         };
@@ -342,6 +329,17 @@ impl SlateDbWalWriterInner {
         Ok(())
     }
 
+    /// Queues one `FreezeAndFlush` message when no message already waits in the channel.
+    /// Returns `true` when this call queues a new message.
+    fn queue_freeze_and_flush(&mut self) -> Result<bool, WalError> {
+        if self.freeze_and_flush_queued {
+            return Ok(false);
+        }
+        self.send_flush_msg(WalFlushWork::FreezeAndFlush)?;
+        self.freeze_and_flush_queued = true;
+        Ok(true)
+    }
+
     /// Queues `FreezeAndFlush` when `current_wal` reaches `max_wal_bytes_size` and no message
     /// waits in the queue. Returns `(queued, estimated_bytes)`.
     fn maybe_trigger_flush(
@@ -350,12 +348,11 @@ impl SlateDbWalWriterInner {
         max_wal_bytes_size: usize,
     ) -> Result<(bool, usize), WalError> {
         self.check_exited()?;
-        let mut queued = false;
-        if !self.freeze_and_flush_queued && self.needs_flush(table_store, max_wal_bytes_size) {
-            self.send_flush_msg(WalFlushWork::FreezeAndFlush)?;
-            self.freeze_and_flush_queued = true;
-            queued = true;
-        }
+        let queued = if self.needs_flush(table_store, max_wal_bytes_size) {
+            self.queue_freeze_and_flush()?
+        } else {
+            false
+        };
         Ok((queued, self.estimated_bytes(table_store)))
     }
 
@@ -541,10 +538,12 @@ impl WalBufferIterator {
 }
 
 enum WalFlushWork {
-    /// Freeze the current WAL when this message runs, then flush all frozen WALs.
-    /// Sent by the ticker, when the current WAL exceeds its size limit, and by
-    /// plain flush requests that do not need a frozen WAL ID up front.
+    /// Freeze the current WAL when this queued message runs, then flush all frozen WALs.
+    /// Clears `freeze_and_flush_queued` when consumed.
     FreezeAndFlush,
+    /// Freeze the current WAL on an interval tick, then flush all frozen WALs.
+    /// Leaves `freeze_and_flush_queued` intact so ticks never clear a queued channel message.
+    ScheduledFreezeAndFlush,
     /// Flush the already-frozen WALs without freezing the current one. The caller
     /// must freeze the current WAL first if it wants it included in the flush.
     FlushFrozen,
@@ -557,6 +556,7 @@ impl Debug for WalFlushWork {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             WalFlushWork::FreezeAndFlush => f.write_str("FreezeAndFlush"),
+            WalFlushWork::ScheduledFreezeAndFlush => f.write_str("ScheduledFreezeAndFlush"),
             WalFlushWork::FlushFrozen => f.write_str("FlushFrozen"),
             WalFlushWork::Subscribe { .. } => f.write_str("Subscribe"),
         }
@@ -569,17 +569,23 @@ struct WalFlushHandler {
     table_store: Arc<WalTableStore>,
     stats: Arc<WalBufferStats>,
     flush_progress_tx: watch::Sender<WalFlushProgress>,
+    /// Stores the first flush error from `do_flush` so `cleanup` reports it even when
+    /// `Db::close` already wrote `Ok(())` to the shared close result.
+    flush_error: Option<SlateDBError>,
     listener: Option<wal::WalStatusListener>,
 }
 
 impl WalFlushHandler {
-    /// Writes all frozen WALs. If `freeze` is set, the current WAL is frozen first.
+    /// Writes all frozen WALs. Freezes `current_wal` first when `freeze` is true, and clears
+    /// `freeze_and_flush_queued` when consuming a queued `FreezeAndFlush` message.
     #[instrument(level = "trace", skip_all, err(level = tracing::Level::DEBUG))]
-    async fn do_flush(&self, freeze: bool) -> Result<(), SlateDBError> {
+    async fn do_flush(&self, freeze: bool, clear_queued: bool) -> Result<(), SlateDBError> {
         let flushing_wals = {
             let mut inner = self.inner.write();
-            if freeze {
+            if clear_queued {
                 inner.freeze_and_flush_queued = false;
+            }
+            if freeze {
                 inner.freeze_current_wal();
             }
             inner.flushing_wals()
@@ -644,23 +650,28 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
         if let Some(max_flush_interval) = self.max_flush_interval {
             return vec![MessageTickerDef::new(
                 max_flush_interval,
-                Box::new(|| WalFlushWork::FreezeAndFlush),
+                Box::new(|| WalFlushWork::ScheduledFreezeAndFlush),
             )];
         }
         vec![]
     }
 
     async fn handle(&mut self, message: WalFlushWork) -> Result<(), SlateDBError> {
-        match message {
-            WalFlushWork::FreezeAndFlush => self.do_flush(true).await,
-            WalFlushWork::FlushFrozen => self.do_flush(false).await,
+        let result = match message {
+            WalFlushWork::FreezeAndFlush => self.do_flush(true, true).await,
+            WalFlushWork::ScheduledFreezeAndFlush => self.do_flush(true, false).await,
+            WalFlushWork::FlushFrozen => self.do_flush(false, false).await,
             WalFlushWork::Subscribe { listener } => {
                 // TODO: support multiple listeners. For now, the db listener is the only one
                 assert!(self.listener.is_none());
                 self.listener = Some(listener);
                 Ok(())
             }
+        };
+        if let Err(err) = &result {
+            self.flush_error = Some(err.clone());
         }
+        result
     }
 
     async fn cleanup(
@@ -668,9 +679,10 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
         mut messages: BoxStream<'async_trait, WalFlushWork>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
-        let error = result
-            .clone()
-            .err()
+        let error = self
+            .flush_error
+            .take()
+            .or_else(|| result.err())
             .map(WalError::from)
             .unwrap_or(WalError::Closed);
 
@@ -684,7 +696,9 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
         // drain remaining messages
         while let Some(msg) = messages.next().await {
             match msg {
-                WalFlushWork::FreezeAndFlush | WalFlushWork::FlushFrozen => {}
+                WalFlushWork::FreezeAndFlush
+                | WalFlushWork::ScheduledFreezeAndFlush
+                | WalFlushWork::FlushFrozen => {}
                 WalFlushWork::Subscribe { listener } => {
                     (*listener)(WalEvent::WalClosed(final_status.clone()))
                 }
@@ -1263,21 +1277,37 @@ mod tests {
 
         // Admit only WAL 1. Caller 1 completes, while coalesced callers wait for WAL 2.
         gated.put_opts_gate.admit(1);
-        first_flush.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), first_flush)
+            .await
+            .expect("first flush timed out")
+            .unwrap();
         wait_for_put_arrivals(&gated, 2).await;
         for fut in coalesced.iter_mut() {
             assert!(fut.as_mut().now_or_never().is_none());
         }
 
-        // Release WAL 2. All 15 coalesced callers resolve together with only 2 WAL files.
-        gated.put_opts_gate.release();
-        for fut in coalesced {
-            fut.await.unwrap();
-        }
+        // Append one more row without flushing while WAL 2 blocks at the gate.
+        // Without coalescing, leftover `FreezeAndFlush` messages would cut WAL 3 and block.
+        writer
+            .append(&[make_entry("k17", "v17", 17, None)])
+            .await
+            .unwrap();
 
+        // Admit only WAL 2. All 15 coalesced callers resolve without starting a third PUT.
+        gated.put_opts_gate.admit(1);
+        for fut in coalesced {
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .expect("coalesced flush timed out")
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(gated.put_opts_gate.arrivals(), 2);
         let status = writer.status().unwrap();
         assert_eq!(status.last_flushed_wal_id, 2);
         assert_eq!(status.last_flushed_seq, Some(16));
+        assert_eq!(status.buffered_wal_entries_count, 1);
         assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
         assert_eq!(
             lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS),
@@ -1295,6 +1325,7 @@ mod tests {
         }
         let expected: Vec<String> = (2..=16).map(|i| format!("k{i}")).collect();
         assert_eq!(keys, expected);
+        gated.put_opts_gate.release();
         writer.close().await.unwrap();
     }
 
@@ -1824,33 +1855,107 @@ mod tests {
             setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
                 .await;
 
+        // Block WAL 1 so WAL 2 and WAL 3 freeze into `immutable_wals` before the next pass.
         writer
             .append(&[make_entry("k1", "v1", 1, None)])
             .await
             .unwrap();
-        let flush1 = writer.request_flush().await.unwrap();
+        let flush1 = writer.flush().await.unwrap();
         wait_for_put_arrivals(&gated, 1).await;
 
         writer
             .append(&[make_entry("k2", "v2", 2, None)])
             .await
             .unwrap();
-        let flush2 = writer.request_flush().await.unwrap();
+        let eager2 = writer.flush().await.unwrap();
+        let req2 = writer.request_flush().await.unwrap();
 
-        // Admit WAL 1 successfully, then fail WAL 2 before polling `flush1`.
+        writer
+            .append(&[make_entry("k3", "v3", 3, None)])
+            .await
+            .unwrap();
+        let eager3 = writer.flush().await.unwrap();
+        let req3 = writer.request_flush().await.unwrap();
+        assert_eq!(writer.inner.read().immutable_wals.len(), 3);
+
+        // Admit WAL 1, then admit WAL 2 inside the single `[WAL 2, WAL 3]` pass, then fail WAL 3.
         gated.put_opts_gate.admit(1);
         wait_for_put_arrivals(&gated, 2).await;
+        gated.put_opts_gate.admit(1);
+        wait_for_put_arrivals(&gated, 3).await;
 
         gated
             .put_opts_gate
             .set_error(|| object_store::Error::Generic {
                 store: "memory",
-                source: Box::new(std::io::Error::other("wal 2 io error")),
+                source: Box::new(std::io::Error::other("wal 3 io error")),
             });
         gated.put_opts_gate.release();
 
-        assert!(matches!(flush2.await, Err(WalError::Unavailable(_))));
-        assert!(flush1.await.is_ok());
+        assert!(matches!(
+            eager3.completion.await,
+            Err(WalError::Unavailable(_))
+        ));
+        assert!(matches!(req3.await, Err(WalError::Unavailable(_))));
+        assert!(flush1.completion.await.is_ok());
+        assert!(eager2.completion.await.is_ok());
+        assert!(req2.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_scheduled_tick_does_not_clear_queued_flush_flag() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let table_store = Arc::new(WalTableStore::new(
+            gated.clone(),
+            SsTableFormat::default(),
+            Path::from("/root"),
+            TableStoreKind::Main,
+        ));
+        let status_manager = Arc::new(DbStatusManager::new(0));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let helper = MetricsRecorderHelper::new(recorder, MetricLevel::default());
+        let (flush_tx, _flush_rx) = SafeSender::unbounded_channel(status_manager.result_reader());
+        let (flush_progress_tx, _) = watch::channel(WalFlushProgress {
+            last_flushed_wal_id: 0,
+            last_flushed_seq: None,
+            closed_reason: None,
+        });
+        let inner = Arc::new(parking_lot::RwLock::new(SlateDbWalWriterInner {
+            current_wal: WalBuffer::new(),
+            immutable_wals: VecDeque::new(),
+            freeze_and_flush_queued: true,
+            last_appended_seq: Some(1),
+            last_flushed_wal_id: 0,
+            next_wal_id: 1,
+            last_flushed_seq: None,
+            flush_task_exited_reason: None,
+            flush_tx,
+        }));
+        inner
+            .write()
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .unwrap();
+        let mut handler = WalFlushHandler {
+            max_flush_interval: None,
+            inner: inner.clone(),
+            table_store,
+            stats: Arc::new(WalBufferStats::new(&helper)),
+            flush_progress_tx,
+            flush_error: None,
+            listener: None,
+        };
+
+        // Interval tick flushes WAL 1 without clearing the queued channel flag.
+        handler
+            .handle(WalFlushWork::ScheduledFreezeAndFlush)
+            .await
+            .unwrap();
+        assert_eq!(inner.read().last_flushed_wal_id, 1);
+        assert!(inner.read().freeze_and_flush_queued);
+
+        // Consuming the queued `FreezeAndFlush` clears the flag.
+        handler.handle(WalFlushWork::FreezeAndFlush).await.unwrap();
+        assert!(!inner.read().freeze_and_flush_queued);
     }
 
     #[tokio::test]
@@ -1976,15 +2081,13 @@ mod tests {
         let (mut wal_buffer, _, _, recorder) =
             setup_wal_buffer_with_flush_interval(Duration::MAX).await;
 
-        // Simulate many writers each appending a small entry and calling
-        // maybe_trigger_flush, just like the real write path does. Under
-        // load the WAL stays over the size threshold across many calls,
-        // and each one would send a redundant flush request without the fix.
+        // Simulate many writers appending small entries through `append()`. Under load the WAL
+        // stays over the size threshold across many calls, and each one would queue a redundant
+        // flush request without deduplication.
         let num_writes: u64 = 100;
         for seq in 1..=num_writes {
             let entry = make_entry(&format!("key{}", seq), &format!("value{}", seq), seq, None);
             wal_buffer.append(&[entry]).await.unwrap();
-            wal_buffer.maybe_trigger_flush().unwrap();
         }
 
         let size_triggered_requests =
