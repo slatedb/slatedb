@@ -39,7 +39,8 @@ use tokio::runtime::Runtime;
 const VIEWS_PER_PUBLICATION: usize = 1_000;
 const BATCH_ROWS: usize = 4_096;
 const ROWS: usize = 8_000_000;
-const MIN_COMPACTION_SOURCES: usize = 8;
+const COMPACTION_SOURCES: usize = 8;
+const L0_BACKLOG: usize = 4;
 const COMPACTION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn report_line(line: Arguments<'_>) {
@@ -163,8 +164,8 @@ async fn ordinary_writes(keys: &[u64], label: &str, report: bool) -> Duration {
                 commit_compacted_interval: COMPACTION_POLL_INTERVAL,
                 max_concurrent_compactions: 2,
                 scheduler_options: SizeTieredCompactionSchedulerOptions {
-                    min_compaction_sources: MIN_COMPACTION_SOURCES,
-                    max_compaction_sources: 32,
+                    min_compaction_sources: COMPACTION_SOURCES,
+                    max_compaction_sources: COMPACTION_SOURCES,
                     ..Default::default()
                 }
                 .into(),
@@ -185,8 +186,14 @@ async fn ordinary_writes(keys: &[u64], label: &str, report: bool) -> Duration {
         .build()
         .await
         .expect("open database");
+    // `DbBuilder::new` creates the default caches before they are disabled. Keep that out of the
+    // timers.
+    let reopen = Db::builder(path, store.clone())
+        .with_settings(settings)
+        .with_sst_block_size(SstBlockSize::Block16Kib)
+        .with_db_cache_disabled();
 
-    let admin = Admin::builder(path, store.clone()).build();
+    let admin = Admin::builder(path, store).build();
     let start = clock.now();
     timeout(
         clock.clone(),
@@ -236,8 +243,7 @@ async fn ordinary_writes(keys: &[u64], label: &str, report: bool) -> Duration {
                     .expect("read latest manifest")
                     .expect("latest manifest exists");
                 let l0 = manifest.l0().len();
-                // The scheduler can leave a tail with too few SSTs for another L0 compaction.
-                if l0 < MIN_COMPACTION_SOURCES {
+                if l0 < COMPACTION_SOURCES {
                     return Ok(l0);
                 }
                 clock.sleep(COMPACTION_POLL_INTERVAL).await;
@@ -246,18 +252,14 @@ async fn ordinary_writes(keys: &[u64], label: &str, report: bool) -> Duration {
     )
     .await
     .expect("wait for L0 compaction");
+    // RFC 0036 compares both load paths with the same L0 backlog.
+    assert_eq!(l0_remaining, L0_BACKLOG, "L0 backlog at handoff");
     let close_start = clock.now();
     db.close().await.expect("close database");
     drop(db);
 
     let reopen_start = clock.now();
-    let db = Db::builder(path, store)
-        .with_settings(settings)
-        .with_sst_block_size(SstBlockSize::Block16Kib)
-        .with_db_cache_disabled()
-        .build()
-        .await
-        .expect("reopen database");
+    let db = reopen.build().await.expect("reopen database");
     let write = db.put(b"resumed", b"yes").await.expect("resume writes");
     db.flush_with_options(FlushOptions {
         flush_type: FlushType::Wal,
