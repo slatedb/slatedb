@@ -403,9 +403,17 @@ impl DbInner {
         &self,
         target: FlushTarget,
     ) -> Result<FlushResult, SlateDBError> {
-        // flush the batch writer to freeze the active memtable and flush all WALs to unblock
-        // memtable flush
-        self.request_batch_writer_flush(true).await?;
+        // Flush the batch writer to freeze the active memtable and flush all WALs to unblock
+        // memtable flush. Bound `FlushTarget::All` to the writer barrier sequence so later
+        // size-triggered memtable freezes without a WAL flush never stall this flush.
+        let through_seq = self
+            .request_batch_writer_flush(true)
+            .await?
+            .expect("freeze_memtable=true always returns a sequence bound");
+        let target = match target {
+            FlushTarget::All => FlushTarget::ThroughSeq(through_seq),
+            FlushTarget::ThroughSeq(seq) => FlushTarget::ThroughSeq(seq),
+        };
         self.flush_imm_memtables(target).await
     }
 
@@ -441,7 +449,7 @@ impl DbInner {
                 if !self.wal_enabled {
                     return Err(SlateDBError::WalDisabled);
                 }
-                self.request_batch_writer_flush(false).await
+                self.request_batch_writer_flush(false).await.map(|_| ())
             }
             FlushType::MemTable => self.flush_memtables(FlushTarget::All).await.map(|_| ()),
         }
@@ -5643,6 +5651,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_wal_flushes_coalesce() {
+        use crate::wal::slatedb::writer::stats;
+
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder("/tmp/test_concurrent_wal_flushes_coalesce", gated.clone())
+                .with_settings(settings)
+                .with_metrics_recorder(recorder.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        let initial_wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+        let initial_puts = gated.put_opts_gate.arrivals();
+        gated.put_opts_gate.close();
+
+        // Start caller 0 so WAL 1 blocks at the object store gate.
+        let db0 = db.clone();
+        let caller0 = tokio::spawn(async move {
+            db0.put(b"k0", b"v0").await.unwrap();
+            db0.flush().await.unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for WAL 1 PUT");
+
+        // Launch 15 concurrent callers while WAL 1 uploads.
+        let mut others = Vec::new();
+        for i in 1..16 {
+            let db_i = db.clone();
+            others.push(tokio::spawn(async move {
+                db_i.put(format!("k{i}"), format!("v{i}")).await.unwrap();
+                db_i.flush().await.unwrap();
+            }));
+        }
+
+        // Wait until all 16 callers submit their WAL flush request.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS) == Some(16) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for 16 flush requests");
+
+        // Admit WAL 1, wait for caller 0, and wait for WAL 2.
+        gated.put_opts_gate.admit(1);
+        tokio::time::timeout(Duration::from_secs(5), caller0)
+            .await
+            .expect("caller 0 timed out")
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(initial_puts + 2),
+        )
+        .await
+        .expect("timed out waiting for WAL 2 PUT");
+
+        // Write one more row without flushing while WAL 2 blocks at the gate.
+        // Without coalescing, leftover `FreezeAndFlush` messages would start WAL 3 and hang.
+        db.put(b"k16", b"v16").await.unwrap();
+
+        // Admit only WAL 2. All 15 remaining callers resolve without starting a third PUT.
+        gated.put_opts_gate.admit(1);
+        for handle in others {
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("coalesced caller timed out")
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(gated.put_opts_gate.arrivals(), initial_puts + 2);
+        let final_wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+        assert_eq!(final_wal_id - initial_wal_id, 2);
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        for i in 0..=16 {
+            assert_eq!(
+                db.get(format!("k{i}")).await.unwrap(),
+                Some(Bytes::from(format!("v{i}")))
+            );
+        }
+
+        gated.put_opts_gate.release();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_memtable_flush_does_not_hang_on_later_size_freeze() {
+        use crate::wal::slatedb::writer::stats;
+
+        let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 160, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_memtable_flush_does_not_hang_on_later_size_freeze",
+                main_store,
+            )
+            .with_wal_object_store(wal_gated.clone())
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_wal_puts = wal_gated.put_opts_gate.arrivals();
+        wal_gated.put_opts_gate.close();
+
+        // Write row 1 and block WAL 1 mid-upload so `current_wal` is empty.
+        db.put(b"k", b"v").await.unwrap();
+        let db_wal = db.clone();
+        let wal_flush = tokio::spawn(async move { db_wal.flush().await.unwrap() });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wal_gated
+                .put_opts_gate
+                .wait_for_arrivals(initial_wal_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for WAL 1 PUT");
+
+        // Request a MemTable flush while `current_wal` is empty and WAL 1 is uploading.
+        let requests_before_mem =
+            lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS).unwrap();
+        let db_mem = db.clone();
+        let mem_flush = tokio::spawn(async move {
+            db_mem
+                .flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await
+                .unwrap();
+        });
+
+        // Wait until `mem_flush` crosses the writer barrier (`request_flush` + memtable freeze).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS)
+                    == Some(requests_before_mem + 1)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for memtable flush to cross writer barrier");
+
+        // Append a small row that triggers a second memtable freeze (`l0_sst_size_bytes = 160`)
+        // without triggering a WAL flush (`max_wal_bytes_size` estimate stays below threshold).
+        db.put(b"a", b"b").await.unwrap();
+        assert_eq!(db.inner.state.read().state().imm_memtable.len(), 2);
+
+        // Admit only WAL 1. `mem_flush` must complete without waiting on row 2's unflushed WAL.
+        wal_gated.put_opts_gate.admit(1);
+        tokio::time::timeout(Duration::from_secs(5), wal_flush)
+            .await
+            .expect("wal flush timed out")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), mem_flush)
+            .await
+            .expect("memtable flush hung waiting for later size-frozen memtable")
+            .unwrap();
+
+        wal_gated.put_opts_gate.release();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     #[cfg(feature = "wal_disable")]
     async fn test_flush_with_options_wal_disabled_error() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -7225,9 +7416,11 @@ mod tests {
         .unwrap();
 
         // Close triggers the WAL flush, which should fail due to the io error
-        db.close()
+        let err = db
+            .close()
             .await
             .expect_err("close should error out due to WAL IO error");
+        assert_eq!(err.kind(), crate::ErrorKind::Unavailable);
     }
 
     #[tokio::test]
