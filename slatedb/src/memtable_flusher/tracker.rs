@@ -484,6 +484,7 @@ impl TrackedImmFrontier {
     fn resolve_target(&self, target: FlushTarget) -> Option<u64> {
         match target {
             FlushTarget::All => self.tracked.back().map(|t| t.last_seq),
+            FlushTarget::ThroughSeq(seq) => Some(seq),
         }
     }
 
