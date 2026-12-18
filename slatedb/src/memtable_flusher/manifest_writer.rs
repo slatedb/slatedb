@@ -16,6 +16,7 @@ use log::debug;
 
 use super::tracker::TrackerMessage;
 use super::uploader::UploadedMemtable;
+use super::L0FlushProgress;
 use crate::checkpoint::{
     CheckpointCreateResult, CheckpointLifecycle, CheckpointRequest, CheckpointResult,
 };
@@ -110,6 +111,7 @@ pub(crate) struct ManifestWriter {
 
 impl ManifestWriter {
     /// Starts the manifest_writer subsystem by registering with the executor.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         db: Arc<DbInner>,
         manifest: FenceableManifest,
@@ -119,6 +121,7 @@ impl ManifestWriter {
         tokio_handle: &Handle,
         tracker_tx: SafeSender<TrackerMessage>,
         l0_stall_rx: watch::Receiver<u64>,
+        progress_tx: watch::Sender<L0FlushProgress>,
     ) -> Result<Self, SlateDBError> {
         let (commands_tx, commands_rx) =
             SafeSender::unbounded_channel(closed_result.result_reader());
@@ -128,6 +131,7 @@ impl ManifestWriter {
             manifest_poll_interval,
             tracker_tx,
             l0_stall_rx,
+            progress_tx,
         );
         executor.add_handler(
             MANIFEST_WRITER_TASK_NAME.to_string(),
@@ -250,6 +254,10 @@ struct ManifestWriterHandler {
     /// Watches the flush tracker's L0 stall state so the manifest is polled
     /// while a writer is stalled. See [`L0StallPollNotifier`].
     l0_stall_rx: watch::Receiver<u64>,
+    /// Publishes durable L0 progress and terminal errors to coalesced flush callers.
+    progress_tx: watch::Sender<L0FlushProgress>,
+    /// Preserves the handler's own error if `Db::close` already wrote `Ok(())` to `closed_result`.
+    last_error: Option<SlateDBError>,
     pending_flushes: Vec<PendingFlush>,
     pending_checkpoints: Vec<PendingCheckpoint>,
     pending_manifest_refreshes: Vec<oneshot::Sender<Result<(), SlateDBError>>>,
@@ -278,6 +286,85 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
     }
 
     async fn handle(&mut self, command: ManifestWriterCommand) -> Result<(), SlateDBError> {
+        let result = self.handle_command(command).await;
+        if let Err(ref err) = result {
+            self.last_error = Some(err.clone());
+        }
+        result
+    }
+
+    async fn cleanup(
+        &mut self,
+        commands: BoxStream<'async_trait, ManifestWriterCommand>,
+        result: Result<(), SlateDBError>,
+    ) -> Result<(), SlateDBError> {
+        let effective_result = match self.last_error.take() {
+            Some(err) => Err(err),
+            None => result,
+        };
+        let mut commands = commands.fuse();
+        let close_result = self
+            .try_graceful_cleanup(&mut commands, &effective_result)
+            .await;
+        let error = effective_result
+            .and(close_result.clone())
+            .err()
+            .unwrap_or(SlateDBError::Closed);
+        while let Some(command) = commands.next().await {
+            self.collect_pending_waiter(command, &error);
+        }
+        self.fail_pending_flushes(&error);
+        self.fail_pending_checkpoints(&error);
+        self.fail_pending_manifest_refreshes(&error);
+        self.progress_tx.send_if_modified(|progress| {
+            if progress.closed.is_none() {
+                progress.closed = Some(error.clone());
+                true
+            } else {
+                false
+            }
+        });
+        close_result
+    }
+}
+
+impl ManifestWriterHandler {
+    fn new(
+        db: Arc<DbInner>,
+        manifest: FenceableManifest,
+        manifest_poll_interval: Duration,
+        tracker_tx: SafeSender<TrackerMessage>,
+        l0_stall_rx: watch::Receiver<u64>,
+        progress_tx: watch::Sender<L0FlushProgress>,
+    ) -> Self {
+        let durable_seq = db.state.read().state().core().last_l0_seq;
+        progress_tx.send_if_modified(|progress| {
+            if durable_seq > progress.durable_seq {
+                progress.durable_seq = durable_seq;
+                true
+            } else {
+                false
+            }
+        });
+        let db_status_rx = db.status_manager.subscribe();
+        Self {
+            db,
+            manifest,
+            manifest_poll_interval,
+            tracker_tx,
+            pending_flushes: Vec::new(),
+            ready: BTreeMap::new(),
+            durable_seq,
+            db_status_rx,
+            l0_stall_rx,
+            progress_tx,
+            last_error: None,
+            pending_checkpoints: Vec::new(),
+            pending_manifest_refreshes: Vec::new(),
+        }
+    }
+
+    async fn handle_command(&mut self, command: ManifestWriterCommand) -> Result<(), SlateDBError> {
         match command {
             ManifestWriterCommand::Uploaded(uploaded_memtable) => {
                 self.handle_uploaded(*uploaded_memtable).await?;
@@ -297,52 +384,6 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
             ManifestWriterCommand::DurableSeqAdvanced => {}
         }
         self.process_ready_work().await
-    }
-
-    async fn cleanup(
-        &mut self,
-        commands: BoxStream<'async_trait, ManifestWriterCommand>,
-        result: Result<(), SlateDBError>,
-    ) -> Result<(), SlateDBError> {
-        let mut commands = commands.fuse();
-        let close_result = self.try_graceful_cleanup(&mut commands, &result).await;
-        let error = result
-            .and(close_result.clone())
-            .err()
-            .unwrap_or(SlateDBError::Closed);
-        while let Some(command) = commands.next().await {
-            self.collect_pending_waiter(command, &error);
-        }
-        self.fail_pending_flushes(&error);
-        self.fail_pending_checkpoints(&error);
-        self.fail_pending_manifest_refreshes(&error);
-        close_result
-    }
-}
-
-impl ManifestWriterHandler {
-    fn new(
-        db: Arc<DbInner>,
-        manifest: FenceableManifest,
-        manifest_poll_interval: Duration,
-        tracker_tx: SafeSender<TrackerMessage>,
-        l0_stall_rx: watch::Receiver<u64>,
-    ) -> Self {
-        let durable_seq = db.oracle.last_remote_persisted_seq();
-        let db_status_rx = db.status_manager.subscribe();
-        Self {
-            db,
-            manifest,
-            manifest_poll_interval,
-            tracker_tx,
-            pending_flushes: Vec::new(),
-            ready: BTreeMap::new(),
-            durable_seq,
-            db_status_rx,
-            l0_stall_rx,
-            pending_checkpoints: Vec::new(),
-            pending_manifest_refreshes: Vec::new(),
-        }
     }
 
     async fn handle_uploaded(
@@ -1001,6 +1042,14 @@ impl ManifestWriterHandler {
             uploaded.imm_memtable.table().notify_durable(Ok(()));
             self.db.oracle.advance_durable_seq(uploaded.last_seq);
         }
+        self.progress_tx.send_if_modified(|progress| {
+            if through_seq > progress.durable_seq {
+                progress.durable_seq = through_seq;
+                true
+            } else {
+                false
+            }
+        });
         self.resolve_pending_flushes();
         Self::complete_checkpoints(attached_checkpoints, checkpoint_results);
         let _ = self
@@ -1392,6 +1441,7 @@ mod tests {
         let (tracker_tx, tracker_rx) =
             crate::utils::SafeSender::unbounded_channel(closed_result.result_reader());
         let (l0_stall_tx, l0_stall_rx) = watch::channel(0);
+        let (progress_tx, _progress_rx) = watch::channel(super::L0FlushProgress::default());
         let writer = ManifestWriter::start(
             inner,
             manifest,
@@ -1401,6 +1451,7 @@ mod tests {
             &Handle::current(),
             tracker_tx,
             l0_stall_rx,
+            progress_tx,
         )
         .unwrap();
         executor.monitor_on(&Handle::current()).unwrap();
@@ -1594,12 +1645,14 @@ mod tests {
         let closed_result = WatchableOnceCell::new();
         let (tracker_tx, _) =
             crate::utils::SafeSender::unbounded_channel(closed_result.result_reader());
+        let (progress_tx, _progress_rx) = watch::channel(super::L0FlushProgress::default());
         ManifestWriterHandler::new(
             harness.inner,
             harness.manifest,
             Duration::from_secs(3600),
             tracker_tx,
             watch::channel(0).1,
+            progress_tx,
         )
     }
 

@@ -52,17 +52,31 @@ pub(crate) const WRITE_BATCH_TASK_NAME: &str = "writer";
 
 pub(crate) type WriteBatchResult = Result<WriteHandle, SlateDBError>;
 
+/// Result returned by [`BatchWriterMessage::RequestFlush`].
+pub(crate) struct RequestFlushResult {
+    /// Resolves when the WAL flush requested by the writer completes.
+    pub(crate) wal_flush: FlushResultFuture,
+    /// Highest sequence number in immutable memtables or L0 after freezing.
+    /// Present when `freeze_memtable` is true.
+    pub(crate) through_seq: Option<u64>,
+}
+
 /// A message processed by the batch writer event loop.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum BatchWriterMessage {
     /// Apply a write batch to the WAL and memtable. This may trigger freezing the memtable.
     WriteBatch(WriteBatchRequest),
+    /// Wait for all earlier queued writes to apply, then return the latest written sequence.
+    FlushBarrier {
+        /// Sends the latest sequence number in memory or L0 after earlier writes apply.
+        done: oneshot::Sender<Result<u64, SlateDBError>>,
+    },
     /// Request a deferred WAL flush and optionally freeze the active memtable.
     RequestFlush {
         /// If true, freeze the active memtable.
         freeze_memtable: bool,
-        /// Sends the flush handle after the writer processes this message.
-        done: oneshot::Sender<Result<FlushResultFuture, SlateDBError>>,
+        /// Sends the flush handle and optional frozen sequence bound after processing.
+        done: oneshot::Sender<Result<RequestFlushResult, SlateDBError>>,
     },
     /// Cut the WAL immediately, optionally freeze the active memtable, and return the cursor.
     ForceFlush {
@@ -91,6 +105,7 @@ impl std::fmt::Debug for BatchWriterMessage {
                 .field("batch", batch)
                 .field("options", options)
                 .finish(),
+            BatchWriterMessage::FlushBarrier { .. } => f.debug_struct("FlushBarrier").finish(),
             BatchWriterMessage::RequestFlush {
                 freeze_memtable, ..
             } => f
@@ -147,6 +162,10 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
                     }
                 }
             }
+            BatchWriterMessage::FlushBarrier { done } => {
+                let _ = done.send(Ok(self.db_inner.latest_written_seq()));
+                Ok(())
+            }
             BatchWriterMessage::RequestFlush {
                 freeze_memtable,
                 done,
@@ -198,6 +217,9 @@ impl MessageHandler<BatchWriterMessage> for WriteBatchEventHandler {
             match msg {
                 BatchWriterMessage::WriteBatch(req) => {
                     let _ = req.done.send(Err(error.clone()));
+                }
+                BatchWriterMessage::FlushBarrier { done } => {
+                    let _ = done.send(Err(error.clone()));
                 }
                 BatchWriterMessage::RequestFlush {
                     freeze_memtable: _,
@@ -376,32 +398,59 @@ impl DbInner {
             return Ok(());
         }
 
-        self.freeze_current_memtable()
+        self.freeze_current_memtable().map(|_| ())
     }
 
-    fn freeze_current_memtable(&self) -> Result<(), SlateDBError> {
+    /// Reads the highest sequence number present in L0, immutable memtables, or the active
+    /// memtable. Excludes `oracle.last_committed_seq()` because empty batches advance the oracle
+    /// without inserting table entries.
+    fn latest_written_seq(&self) -> u64 {
+        let guard = self.state.read();
+        let l0_seq = guard.state().core().last_l0_seq;
+        let mem_seq = guard.memtable().table().last_seq().unwrap_or(0);
+        let imm_seq = guard
+            .state()
+            .imm_memtable
+            .front()
+            .and_then(|imm| imm.table().last_seq())
+            .unwrap_or(0);
+        l0_seq.max(mem_seq).max(imm_seq)
+    }
+
+    fn freeze_current_memtable(&self) -> Result<u64, SlateDBError> {
         let replay_after_wal_id = self.wal_observer.status()?.last_flushed_wal_id;
         let mut guard = self.state.write();
         self.freeze_current_memtable_with_state_guard(&mut guard, replay_after_wal_id);
-        Ok(())
+        let through_seq = guard
+            .state()
+            .imm_memtable
+            .front()
+            .and_then(|imm| imm.table().last_seq())
+            .unwrap_or_else(|| guard.state().core().last_l0_seq);
+        Ok(through_seq)
     }
 
     async fn request_flush(
         &self,
         freeze_memtable: bool,
         wal_writer: Option<&mut Box<dyn WalWriter>>,
-    ) -> Result<FlushResultFuture, SlateDBError> {
-        let flush_rx = if let Some(wal_writer) = wal_writer {
+    ) -> Result<RequestFlushResult, SlateDBError> {
+        let wal_flush = if let Some(wal_writer) = wal_writer {
             wal_writer.request_flush().await?
         } else {
             async { Ok(()) }.boxed()
         };
-        if freeze_memtable {
+        let through_seq = if freeze_memtable {
             // `last_flushed_wal_id` may not include the flush above because we do not wait for it.
             // Any earlier WAL is still a safe replay point.
-            self.freeze_current_memtable()?;
-        }
-        Ok(flush_rx)
+            Some(self.freeze_current_memtable()?)
+        } else {
+            None
+        };
+        Ok(RequestFlushResult {
+            wal_flush,
+            through_seq,
+        })
     }
 
     async fn force_flush(
@@ -439,19 +488,31 @@ impl DbInner {
         let _ = self.memtable_flusher().notify_memtable_frozen();
     }
 
+    /// Waits for all earlier writes queued on the writer task to apply and returns the latest
+    /// written sequence number.
+    #[instrument(level = "trace", skip_all, err(level = tracing::Level::DEBUG))]
+    pub(crate) async fn batch_writer_barrier(&self) -> Result<u64, SlateDBError> {
+        let (done, rx) = oneshot::channel();
+        self.write_notifier
+            .send(BatchWriterMessage::FlushBarrier { done })?;
+        rx.await?
+    }
+
     /// Requests a flush from the writer task. Sends [`BatchWriterMessage::RequestFlush`] to the
     /// writer event loop and waits for the WAL flush to finish.
     #[instrument(level = "trace", skip_all, err(level = tracing::Level::DEBUG))]
     pub(crate) async fn request_batch_writer_flush(
         &self,
         freeze_memtable: bool,
-    ) -> Result<(), SlateDBError> {
+    ) -> Result<Option<u64>, SlateDBError> {
         let (done, rx) = oneshot::channel();
         self.write_notifier.send(BatchWriterMessage::RequestFlush {
             freeze_memtable,
             done,
         })?;
-        Ok(rx.await??.await?)
+        let result = rx.await??;
+        result.wal_flush.await?;
+        Ok(result.through_seq)
     }
 
     /// Forces an immediate WAL cut on the writer task. Sends [`BatchWriterMessage::ForceFlush`] to
@@ -786,7 +847,7 @@ mod tests {
             })
             .await
             .unwrap();
-        done_rx.await.unwrap().unwrap().await.unwrap();
+        done_rx.await.unwrap().unwrap().wal_flush.await.unwrap();
         assert_eq!(request_flush_calls.load(Ordering::SeqCst), 1);
         assert_eq!(flush_calls.load(Ordering::SeqCst), 0);
         assert!(!db.inner.state.read().memtable().is_empty());
