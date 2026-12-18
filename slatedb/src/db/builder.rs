@@ -2091,6 +2091,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
             self.system_clock,
             self.rand,
             recorder,
+            latest_manifest,
         )
         .await
         .map_err(crate::Error::from)
