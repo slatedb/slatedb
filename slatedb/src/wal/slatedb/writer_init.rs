@@ -129,6 +129,7 @@ impl wal::WriterInit for SlateDbWalWriterInit {
                     self.closed_result_reader.clone(),
                     &self.recorder,
                     empty_wal_id,
+                    writer_manifest.epoch(),
                     self.table_store.clone(),
                     self.max_wal_bytes_size,
                     self.max_wal_flushes_before_l0_flush,

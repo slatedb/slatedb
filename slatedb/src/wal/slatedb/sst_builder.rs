@@ -103,6 +103,7 @@ pub(crate) struct EncodedWalSsTableBuilder {
     first_seq: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'static, u8>>>,
     entries_count: usize,
     entries_size_bytes: usize,
+    writer_epoch: Option<u64>,
 }
 
 impl EncodedWalSsTableBuilder {
@@ -122,6 +123,7 @@ impl EncodedWalSsTableBuilder {
             first_seq: None,
             entries_count: 0,
             entries_size_bytes: 0,
+            writer_epoch: None,
         }
     }
 
@@ -134,6 +136,12 @@ impl EncodedWalSsTableBuilder {
     /// Sets the block transformer for transforming data blocks and index blocks
     pub(crate) fn with_block_transformer(mut self, transformer: Arc<dyn BlockTransformer>) -> Self {
         self.block_transformer = Some(transformer);
+        self
+    }
+
+    /// Sets the writer epoch stored in the WAL SST metadata.
+    pub(crate) fn with_writer_epoch(mut self, writer_epoch: u64) -> Self {
+        self.writer_epoch = Some(writer_epoch);
         self
     }
 
@@ -270,6 +278,9 @@ impl EncodedWalSsTableBuilder {
         }
         if let Some(transformer) = self.block_transformer.clone() {
             footer_builder = footer_builder.with_block_transformer(transformer);
+        }
+        if let Some(writer_epoch) = self.writer_epoch {
+            footer_builder = footer_builder.with_writer_epoch(writer_epoch);
         }
         let footer = footer_builder.build().await?;
 
@@ -1011,5 +1022,55 @@ mod tests {
             // Then - encode should still be called (1 data block + 1 index block)
             assert_eq!(transformer.encode_call_count(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn should_encode_writer_epoch_in_wal_sst_info() {
+        use crate::blob::ReadOnlyBlob;
+        use std::ops::Range;
+
+        struct BytesBlob(Bytes);
+
+        impl ReadOnlyBlob for BytesBlob {
+            async fn len(&self) -> Result<u64, SlateDBError> {
+                Ok(self.0.len() as u64)
+            }
+
+            async fn read_range(&self, range: Range<u64>) -> Result<Bytes, SlateDBError> {
+                Ok(self.0.slice(range.start as usize..range.end as usize))
+            }
+
+            async fn read(&self) -> Result<Bytes, SlateDBError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let format = SsTableFormat::default();
+
+        let mut with_epoch = format.wal_table_builder().with_writer_epoch(9);
+        with_epoch
+            .add_value(b"k1", b"v1", 1, None, None)
+            .await
+            .unwrap();
+        let encoded_with_epoch = with_epoch.build().await.unwrap();
+        assert_eq!(encoded_with_epoch.info.writer_epoch, Some(9));
+        let (decoded_with_epoch, _) = format
+            .read_info_and_version(&BytesBlob(encoded_with_epoch.remaining_as_bytes()))
+            .await
+            .unwrap();
+        assert_eq!(decoded_with_epoch.writer_epoch, Some(9));
+
+        let mut without_epoch = format.wal_table_builder();
+        without_epoch
+            .add_value(b"k1", b"v1", 1, None, None)
+            .await
+            .unwrap();
+        let encoded_without_epoch = without_epoch.build().await.unwrap();
+        assert_eq!(encoded_without_epoch.info.writer_epoch, None);
+        let (decoded_without_epoch, _) = format
+            .read_info_and_version(&BytesBlob(encoded_without_epoch.remaining_as_bytes()))
+            .await
+            .unwrap();
+        assert_eq!(decoded_without_epoch.writer_epoch, None);
     }
 }

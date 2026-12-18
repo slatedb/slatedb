@@ -212,6 +212,7 @@ impl DbInner {
         let Some(mut prefix) = prefixes.next() else {
             return Ok(Vec::new());
         };
+        let writer_epoch = self.state.read().state().manifest.value.writer_epoch;
         let mut entries = self.iter_imm_table(imm_table, min_retention_seq).await?;
         let mut uploads = PendingSstUploads::new(upload_slots);
         let mut active: Option<(EncodedSsTableWriter, OwnedSemaphorePermit)> = None;
@@ -231,7 +232,8 @@ impl DbInner {
                     let permit = uploads.acquire().await?;
                     active = Some((
                         self.table_store
-                            .table_writer(SsTableId::from(id), Some(prefix.clone())),
+                            .table_writer(SsTableId::from(id), Some(prefix.clone()))
+                            .with_writer_epoch(writer_epoch),
                         permit,
                     ));
                 }
