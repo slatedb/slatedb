@@ -183,7 +183,7 @@ harness = false
 [[bench]]
 name = "bulk_load_baseline"
 harness = false
-required-features = ["bench-internal"]
+required-features = ["bench-internal", "wal_disable", "lz4", "zstd"]
 
 [lints]
 workspace = true

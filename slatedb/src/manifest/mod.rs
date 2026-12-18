@@ -1683,6 +1683,8 @@ impl Manifest {
 #[cfg(feature = "bench-internal")]
 pub mod benches {
     use bytes::Bytes;
+    use rand::RngExt;
+    use slatedb_common::DbRand;
     use slatedb_txn_obj::ObjectCodec;
     use ulid::Ulid;
     use uuid::Uuid;
@@ -1725,12 +1727,17 @@ pub mod benches {
         }
 
         pub fn append(&mut self, view_count: usize) {
+            const FIRST_TIMESTAMP_MS: u64 = 1_765_756_800_000;
             let start = self.view_count();
+            let rand = DbRand::new(start as u64);
+            let mut rng = rand.rng();
             let core = &mut self.manifest.core;
             for index in start..start + view_count {
                 let tenant = index % core.segments.len();
                 let segment = &mut core.segments[tenant];
-                let id = SsTableId::new(Ulid::from(index as u128 + 1));
+                let timestamp_ms = FIRST_TIMESTAMP_MS + index as u64;
+                let id = SsTableId::new(Ulid::from_parts(timestamp_ms, rng.random()));
+                let view_id = Ulid::from_parts(timestamp_ms, rng.random());
                 let info = SsTableInfo {
                     first_entry: Some(Bytes::from(format!(
                         "tenant-{tenant}/orders/{index:016}/0000"
@@ -1749,7 +1756,7 @@ pub mod benches {
                 let handle = SsTableHandle::new(id, SST_FORMAT_VERSION_LATEST, info);
                 Arc::make_mut(&mut segment.tree)
                     .l0
-                    .push_front(SsTableView::identity(handle));
+                    .push_front(SsTableView::new(view_id, handle));
             }
             core.last_l0_seq += view_count as u64 * 1024;
         }

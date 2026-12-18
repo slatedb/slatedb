@@ -2,26 +2,32 @@
 #![cfg(not(windows))]
 
 //! Measures manifest growth and the ordinary write baseline for bulk loading.
+//!
+//! Run with `cargo bench -p slatedb --bench bulk_load_baseline` and the
+//! `bench-internal,wal_disable,lz4,zstd` features.
 
 use std::{
+    cell::OnceCell,
     fmt::Arguments,
     io::{stderr, Write},
     sync::Arc,
     time::Duration,
 };
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{
+    black_box, criterion_group, criterion_main, BenchmarkId, Criterion, SamplingMode, Throughput,
+};
 use object_store::{memory::InMemory, ObjectStore};
 use pprof::criterion::{Output, PProfProfiler};
 use rand::seq::SliceRandom;
 use slatedb::{
     admin::Admin,
     config::{
-        CompactionWorkerOptions, CompactorOptions, FlushOptions, FlushType, Settings,
-        SizeTieredCompactionSchedulerOptions,
+        CompactionWorkerOptions, CompactorOptions, CompressionCodec, FlushOptions, FlushType,
+        Settings, SizeTieredCompactionSchedulerOptions,
     },
     manifest_benches::ManifestFixture,
-    Db, DbRand, WriteBatch,
+    Db, DbRand, SstBlockSize, WriteBatch,
 };
 use slatedb_common::{
     clock::{DefaultSystemClock, SystemClock},
@@ -29,11 +35,12 @@ use slatedb_common::{
 };
 use sysinfo::{get_current_pid, ProcessesToUpdate, System};
 use tokio::runtime::Runtime;
-use tokio_util::sync::CancellationToken;
 
 const VIEWS_PER_PUBLICATION: usize = 1_000;
-const BATCH_ROWS: usize = 1_024;
-const ROWS: usize = 16_000;
+const BATCH_ROWS: usize = 4_096;
+const ROWS: usize = 8_000_000;
+const MIN_COMPACTION_SOURCES: usize = 8;
+const COMPACTION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn report_line(line: Arguments<'_>) {
     writeln!(stderr().lock(), "{line}").expect("write benchmark result");
@@ -58,8 +65,14 @@ fn measure_manifest_traffic() {
         // Include a final partial batch when measuring the 10,000-view policy.
         let uploaded_10k = uploaded_10k + if step % 10 == 0 { 0 } else { encoded.len() };
         report_line(format_args!(
-            "views={views} encoded_bytes={} upload_1k={uploaded_1k} upload_10k={uploaded_10k}",
+            concat!(
+                "views={views} encoded_bytes={} ",
+                "estimated_upload_1k_bytes={uploaded_1k} estimated_upload_10k_bytes={uploaded_10k}"
+            ),
             encoded.len(),
+            views = views,
+            uploaded_1k = uploaded_1k,
+            uploaded_10k = uploaded_10k,
         ));
     }
 }
@@ -68,7 +81,7 @@ fn bench_manifest(c: &mut Criterion) {
     let mut group = c.benchmark_group("manifest_growth");
     for views in [1_000, 10_000, 100_000] {
         group.throughput(Throughput::Elements(views as u64));
-        let fixture = std::cell::OnceCell::new();
+        let fixture = OnceCell::new();
         let fixture = || {
             fixture.get_or_init(|| {
                 let mut fixture = ManifestFixture::new();
@@ -115,111 +128,136 @@ fn measure_decode_rss(views: usize) {
     ));
 }
 
-fn elapsed_us(clock: &DefaultSystemClock, start: chrono::DateTime<chrono::Utc>) -> i64 {
-    (clock.now() - start)
-        .num_microseconds()
-        .expect("elapsed time")
+fn key(index: u64) -> [u8; 20] {
+    let mut key = [b'k'; 20];
+    key[12..].copy_from_slice(&index.to_be_bytes());
+    key
 }
 
-async fn ordinary_writes(keys: &[u64], flushes: usize, label: &str, report: bool) -> Duration {
+fn value(index: u64) -> [u8; 12] {
+    let mut value = [0; 12];
+    value[..8].copy_from_slice(&index.wrapping_mul(0x9e3779b97f4a7c15).to_be_bytes());
+    value[8..].copy_from_slice(&(index as u32).to_be_bytes());
+    value
+}
+
+async fn ordinary_writes(keys: &[u64], label: &str, report: bool) -> Duration {
     let clock = Arc::new(DefaultSystemClock::new());
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let path = "bulk-load-baseline";
     let settings = Settings {
         compactor_options: None,
-        l0_max_ssts: flushes + 1,
-        l0_max_ssts_per_key: flushes + 1,
+        garbage_collector_options: None,
+        l0_sst_size_bytes: 16 * 1024 * 1024,
+        max_unflushed_bytes: 64 * 1024 * 1024,
+        l0_max_ssts: 16,
+        min_filter_keys: u32::MAX,
+        compression_codec: Some(CompressionCodec::Lz4),
         ..Settings::default()
     };
     let db = Db::builder(path, store.clone())
-        .with_settings(settings.clone())
+        .with_settings(Settings {
+            wal_enabled: false,
+            compactor_options: Some(CompactorOptions {
+                poll_interval: COMPACTION_POLL_INTERVAL,
+                commit_compacted_interval: COMPACTION_POLL_INTERVAL,
+                max_concurrent_compactions: 2,
+                scheduler_options: SizeTieredCompactionSchedulerOptions {
+                    min_compaction_sources: MIN_COMPACTION_SOURCES,
+                    max_compaction_sources: 32,
+                    ..Default::default()
+                }
+                .into(),
+                worker: Some(CompactionWorkerOptions {
+                    compactions_poll_interval: COMPACTION_POLL_INTERVAL,
+                    max_concurrent_compactions: 2,
+                    max_subcompactions: 2,
+                    min_filter_keys: u32::MAX,
+                    compression_codec: Some(CompressionCodec::Zstd),
+                    ..Default::default()
+                }),
+                ..CompactorOptions::default()
+            }),
+            ..settings.clone()
+        })
+        .with_sst_block_size(SstBlockSize::Block16Kib)
+        .with_db_cache_disabled()
         .build()
         .await
         .expect("open database");
 
-    let start = clock.now();
-    let value = [b'v'; 128];
-    for flush in keys.chunks_exact(keys.len() / flushes) {
-        for chunk in flush.chunks(BATCH_ROWS) {
-            let mut batch = WriteBatch::new();
-            for key in chunk {
-                batch.put(key.to_be_bytes(), value);
-            }
-            db.write(batch).await.expect("write batch");
-        }
-        db.flush_with_options(FlushOptions {
-            flush_type: FlushType::MemTable,
-        })
-        .await
-        .expect("flush memtable");
-    }
-    let handoff_start = clock.now();
-    let write_elapsed = (handoff_start - start)
-        .num_microseconds()
-        .expect("write time");
-    db.close().await.expect("close database");
-    let close_elapsed = elapsed_us(&clock, handoff_start);
     let admin = Admin::builder(path, store.clone()).build();
-    let initial = admin
-        .read_manifest(None)
-        .await
-        .expect("read latest manifest")
-        .expect("latest manifest exists");
-    assert_eq!(initial.l0().len(), flushes);
-
-    let compact_start = clock.now();
-    let stop = CancellationToken::new();
-    let compactor = admin.run_compactor_with_options(
-        stop.clone(),
-        CompactorOptions {
-            poll_interval: Duration::from_millis(1),
-            commit_compacted_interval: Duration::from_millis(1),
-            scheduler_options: SizeTieredCompactionSchedulerOptions {
-                min_compaction_sources: 2,
-                ..Default::default()
-            }
-            .into(),
-            worker: Some(CompactionWorkerOptions {
-                compactions_poll_interval: Duration::from_millis(1),
-                ..CompactionWorkerOptions::default()
-            }),
-            ..CompactorOptions::default()
-        },
-    );
-    let drain = async {
-        timeout(
-            clock.clone(),
-            Duration::from_secs(90),
-            || "L0 did not drain",
-            async {
-                loop {
+    let start = clock.now();
+    timeout(
+        clock.clone(),
+        Duration::from_secs(120),
+        || "load timed out",
+        async {
+            let last_batch = keys.len().div_ceil(BATCH_ROWS) - 1;
+            for (index, chunk) in keys.chunks(BATCH_ROWS).enumerate() {
+                if index == last_batch {
                     let manifest = admin
                         .read_manifest(None)
                         .await
                         .expect("read latest manifest")
                         .expect("latest manifest exists");
-                    if manifest.l0().is_empty() {
-                        return Ok(());
-                    }
-                    clock.sleep(Duration::from_millis(1)).await;
+                    assert!(
+                        manifest.last_compacted_l0_sst_view_id().is_some(),
+                        "expected compaction before the last batch"
+                    );
                 }
-            },
-        )
-        .await
-        .expect("compactor did not drain L0");
-        stop.cancel();
-    };
-    let (compactor, ()) = tokio::join!(compactor, drain);
-    compactor.expect("run compactor");
-    let compact_elapsed = elapsed_us(&clock, compact_start);
+                let mut batch = WriteBatch::new();
+                for &index in chunk {
+                    batch.put(key(index), value(index));
+                }
+                db.write(batch).await.expect("write batch");
+            }
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .expect("flush memtable");
+            Ok(())
+        },
+    )
+    .await
+    .expect("load and flush input");
+    let load_end = clock.now();
+
+    let l0_remaining = timeout(
+        clock.clone(),
+        Duration::from_secs(120),
+        || "L0 did not catch up",
+        async {
+            loop {
+                let manifest = admin
+                    .read_manifest(None)
+                    .await
+                    .expect("read latest manifest")
+                    .expect("latest manifest exists");
+                let l0 = manifest.l0().len();
+                // The scheduler can leave a tail with too few SSTs for another L0 compaction.
+                if l0 < MIN_COMPACTION_SOURCES {
+                    return Ok(l0);
+                }
+                clock.sleep(COMPACTION_POLL_INTERVAL).await;
+            }
+        },
+    )
+    .await
+    .expect("wait for L0 compaction");
+    let close_start = clock.now();
+    db.close().await.expect("close database");
+    drop(db);
 
     let reopen_start = clock.now();
     let db = Db::builder(path, store)
         .with_settings(settings)
+        .with_sst_block_size(SstBlockSize::Block16Kib)
+        .with_db_cache_disabled()
         .build()
         .await
         .expect("reopen database");
-    assert!(db.manifest().l0().is_empty());
     let write = db.put(b"resumed", b"yes").await.expect("resume writes");
     db.flush_with_options(FlushOptions {
         flush_type: FlushType::Wal,
@@ -228,29 +266,33 @@ async fn ordinary_writes(keys: &[u64], flushes: usize, label: &str, report: bool
     .expect("flush WAL");
     write.await_durable().await.expect("resume durable writes");
     let end = clock.now();
-    let handoff_elapsed = (end - handoff_start)
-        .num_microseconds()
-        .expect("handoff time");
-    let reopen_elapsed = (end - reopen_start)
-        .num_microseconds()
-        .expect("reopen time");
-    db.close().await.expect("close database");
     if report {
+        for index in [0, ROWS as u64 / 2, ROWS as u64 - 1] {
+            let stored = db.get(key(index)).await.expect("read bulk-loaded key");
+            assert_eq!(stored.as_deref(), Some(value(index).as_slice()));
+        }
         report_line(format_args!(
             concat!(
-                "input={} l0_views={} rows={} batch_and_flush_us={} close_us={} compact_us={} ",
-                "reopen_and_write_us={} handoff_us={}"
+                "input={} rows={} load_and_flush_us={} compaction_catchup_us={} l0_remaining={} ",
+                "close_us={} reopen_and_write_us={} total_us={}"
             ),
             label,
-            flushes,
             ROWS,
-            write_elapsed,
-            close_elapsed,
-            compact_elapsed,
-            reopen_elapsed,
-            handoff_elapsed,
+            (load_end - start).num_microseconds().expect("load time"),
+            (close_start - load_end)
+                .num_microseconds()
+                .expect("catch-up time"),
+            l0_remaining,
+            (reopen_start - close_start)
+                .num_microseconds()
+                .expect("close time"),
+            (end - reopen_start)
+                .num_microseconds()
+                .expect("reopen time"),
+            (end - start).num_microseconds().expect("workload time"),
         ));
     }
+    db.close().await.expect("close database");
     (end - start).to_std().expect("workload time")
 }
 
@@ -263,11 +305,12 @@ fn input_keys(shuffle: bool) -> Vec<u64> {
 }
 
 fn bench_ordinary_writes(c: &mut Criterion) {
-    let runtime = Runtime::new().expect("create runtime");
-    let shuffled = input_keys(true);
+    let runtime = OnceCell::new();
+    let shuffled = OnceCell::new();
     let mut group = c.benchmark_group("ordinary_writes");
     group.throughput(Throughput::Elements(ROWS as u64));
     group.bench_function("sort_keys", |b| {
+        let shuffled = shuffled.get_or_init(|| input_keys(true));
         b.iter_batched(
             || shuffled.clone(),
             |mut keys| {
@@ -277,19 +320,20 @@ fn bench_ordinary_writes(c: &mut Criterion) {
             criterion::BatchSize::LargeInput,
         );
     });
-    let inputs = [("sorted", input_keys(false)), ("shuffled", shuffled)];
-    for (label, keys) in &inputs {
-        for flushes in [4, 1000] {
-            group.bench_function(BenchmarkId::new(*label, flushes), |b| {
-                b.to_async(&runtime).iter_custom(|iters| async move {
-                    let mut total = Duration::ZERO;
-                    for _ in 0..iters {
-                        total += ordinary_writes(keys, flushes, label, false).await;
-                    }
-                    total
-                });
+    group.sampling_mode(SamplingMode::Flat);
+    let sorted = OnceCell::new();
+    for (label, input) in [("sorted", &sorted), ("shuffled", &shuffled)] {
+        group.bench_function(label, |b| {
+            let keys = input.get_or_init(|| input_keys(label == "shuffled"));
+            let runtime = runtime.get_or_init(|| Runtime::new().expect("create runtime"));
+            b.to_async(runtime).iter_custom(|iters| async move {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    total += ordinary_writes(keys, label, false).await;
+                }
+                total
             });
-        }
+        });
     }
     group.finish();
 }
@@ -302,10 +346,8 @@ fn measure_phases() {
     ];
     for _ in 0..5 {
         for (label, keys) in &inputs {
-            for flushes in [4, 1000] {
-                #[allow(clippy::disallowed_methods)]
-                runtime.block_on(ordinary_writes(keys, flushes, label, true));
-            }
+            #[allow(clippy::disallowed_methods)]
+            runtime.block_on(ordinary_writes(keys, label, true));
         }
     }
 }
@@ -322,7 +364,7 @@ fn baseline(c: &mut Criterion) {
             #[allow(clippy::disallowed_methods)]
             Runtime::new()
                 .expect("create runtime")
-                .block_on(ordinary_writes(&keys, 1000, label, true));
+                .block_on(ordinary_writes(&keys, label, true));
         }
         Ok(size) => {
             let views = size.parse().expect("parse L0 view count");
