@@ -431,6 +431,8 @@ pub(crate) struct EncodedSsTableFooterBuilder<'a, 'b> {
     sst_format_version: u16,
     /// type of SST (Compacted or Wal)
     sst_type: SstType,
+    /// Writer epoch that created this SST, if set.
+    writer_epoch: Option<u64>,
 }
 
 impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
@@ -457,6 +459,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
             stats: None,
             sst_format_version,
             sst_type,
+            writer_epoch: None,
         }
     }
 
@@ -481,6 +484,12 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
     /// Adds filters to the footer as a composite block.
     pub(crate) fn with_filters(mut self, filters: Arc<[NamedFilter]>) -> Self {
         self.filters = filters;
+        self
+    }
+
+    /// Sets the writer epoch that created this SST.
+    pub(crate) fn with_writer_epoch(mut self, writer_epoch: u64) -> Self {
+        self.writer_epoch = Some(writer_epoch);
         self
     }
 
@@ -567,6 +576,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
             stats_offset,
             stats_len,
             filter_format,
+            writer_epoch: self.writer_epoch,
         };
         SsTableInfo::encode(&info, &mut buf, self.sst_info_codec);
 

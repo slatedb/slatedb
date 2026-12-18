@@ -585,6 +585,8 @@ pub struct SsTableInfo {
     pub stats_len: u64,
     /// Filter block format.
     pub filter_format: FilterFormat,
+    /// Writer epoch that created this SST, if set.
+    pub writer_epoch: Option<u64>,
 }
 
 impl SsTableInfo {

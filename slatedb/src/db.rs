@@ -12620,4 +12620,126 @@ mod tests {
         assert!(puts > 0);
         db.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn test_should_encode_writer_epoch_in_wal_and_l0_ssts() {
+        let path = "/tmp/test_writer_epoch_in_ssts";
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        let db1 = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .build()
+            .await
+            .unwrap();
+        db1.put(b"k1", b"v1").await.unwrap();
+        db1.flush_with_options(FlushOptions {
+            flush_type: FlushType::Wal,
+        })
+        .await
+        .unwrap();
+        db1.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db1.close().await.unwrap();
+
+        let should_compact = Arc::new(AtomicBool::new(false));
+        let flag = should_compact.clone();
+        let scheduler = Arc::new(OnDemandCompactionSchedulerSupplier::new(Arc::new(
+            move |_state| flag.swap(false, Ordering::SeqCst),
+        )));
+        let db2 = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_compactor_builder(
+                CompactorBuilder::new(path, object_store.clone())
+                    .with_scheduler_supplier(scheduler)
+                    .with_options(fast_compactor_options()),
+            )
+            .build()
+            .await
+            .unwrap();
+        db2.put(b"k2", b"v2").await.unwrap();
+        db2.flush_with_options(FlushOptions {
+            flush_type: FlushType::Wal,
+        })
+        .await
+        .unwrap();
+        db2.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+
+        // Check WAL SST footers from epoch 1 and epoch 2.
+        let wal_store = WalTableStore::new(
+            object_store.clone(),
+            SsTableFormat::default(),
+            path,
+            TableStoreKind::Reader,
+        );
+        let wal_epochs: Vec<Option<u64>> = {
+            let mut epochs = Vec::new();
+            for meta in wal_store.list_wal_ssts(..).await.unwrap() {
+                if meta.metadata.size == 0 {
+                    continue;
+                }
+                let handle = wal_store.open_sst(meta.id).await.unwrap();
+                epochs.push(handle.info.writer_epoch);
+            }
+            epochs
+        };
+        assert_eq!(wal_epochs, vec![Some(1), Some(2)]);
+
+        // Check L0 SST metadata in the persisted manifest and SST footers.
+        let sst_reader = crate::SstReader::new(path, object_store.clone(), None, None);
+        let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
+        let manifest = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(manifest.l0().len(), 2);
+        assert_eq!(manifest.l0()[0].sst.info.writer_epoch, Some(2));
+        assert_eq!(manifest.l0()[1].sst.info.writer_epoch, Some(1));
+        assert_eq!(
+            sst_reader
+                .open(manifest.l0()[0].sst.id.value())
+                .await
+                .unwrap()
+                .info()
+                .writer_epoch,
+            Some(2)
+        );
+        assert_eq!(
+            sst_reader
+                .open(manifest.l0()[1].sst.id.value())
+                .await
+                .unwrap()
+                .info()
+                .writer_epoch,
+            Some(1)
+        );
+
+        // Compact L0s and check that compacted SSTs omit writer_epoch.
+        should_compact.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while db2.manifest().compacted().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("compaction did not land within timeout");
+
+        let compacted_manifest = manifest_store.read_latest_manifest().await.unwrap();
+        let sr_sst = &compacted_manifest.compacted()[0].sst_views()[0].sst;
+        assert_eq!(sr_sst.info.writer_epoch, None);
+        assert_eq!(
+            sst_reader
+                .open(sr_sst.id.value())
+                .await
+                .unwrap()
+                .info()
+                .writer_epoch,
+            None
+        );
+
+        db2.close().await.unwrap();
+    }
 }

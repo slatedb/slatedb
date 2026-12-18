@@ -1136,6 +1136,12 @@ pub(crate) struct EncodedSsTableWriter {
 }
 
 impl EncodedSsTableWriter {
+    /// Sets the writer epoch stored in the SST metadata.
+    pub(crate) fn with_writer_epoch(mut self, writer_epoch: u64) -> Self {
+        self.builder = self.builder.with_writer_epoch(writer_epoch);
+        self
+    }
+
     /// Adds an entry to the SSTable and returns the size of the block that was finished if any.
     /// The block size is calculated after applying any compression if enabled.
     /// The block size is None if the builder has not finished compacting a block yet.

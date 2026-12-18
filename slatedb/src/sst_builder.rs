@@ -145,6 +145,7 @@ pub(crate) struct EncodedSsTableBuilder {
     sst_codec: Box<dyn SsTableInfoCodec>,
     compression_codec: Option<CompressionCodec>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
+    writer_epoch: Option<u64>,
 }
 
 impl EncodedSsTableBuilder {
@@ -183,6 +184,7 @@ impl EncodedSsTableBuilder {
             sst_codec,
             compression_codec: None,
             block_transformer: None,
+            writer_epoch: None,
         }
     }
 
@@ -249,6 +251,12 @@ impl EncodedSsTableBuilder {
         self.block_format = block_format;
         self.sst_format_version = block_format.sst_format_version();
         self.builder = self.new_block_builder();
+        self
+    }
+
+    /// Sets the writer epoch stored in the SST metadata.
+    pub(crate) fn with_writer_epoch(mut self, writer_epoch: u64) -> Self {
+        self.writer_epoch = Some(writer_epoch);
         self
     }
 
@@ -426,6 +434,9 @@ impl EncodedSsTableBuilder {
         }
         if let Some(transformer) = self.block_transformer.clone() {
             footer_builder = footer_builder.with_block_transformer(transformer);
+        }
+        if let Some(writer_epoch) = self.writer_epoch {
+            footer_builder = footer_builder.with_writer_epoch(writer_epoch);
         }
         // Build all filters if enough keys
         if self.stats.num_rows() >= self.min_filter_keys as u64 && !self.filter_builders.is_empty()
@@ -2601,5 +2612,42 @@ mod tests {
             "unknown policy sub-filter should be silently dropped"
         );
         assert_eq!(partial[0].name, "_bf");
+    }
+
+    #[tokio::test]
+    async fn should_encode_writer_epoch_in_sst_info() {
+        let format = SsTableFormat::default();
+
+        let mut with_epoch = format.table_builder().with_writer_epoch(7);
+        with_epoch
+            .add_value(b"k1", b"v1", None, None)
+            .await
+            .unwrap();
+        let encoded_with_epoch = with_epoch.build().await.unwrap();
+        assert_eq!(encoded_with_epoch.info.writer_epoch, Some(7));
+        let blob_with_epoch = BytesBlob {
+            bytes: encoded_with_epoch.remaining_as_bytes(),
+        };
+        let (decoded_with_epoch, _) = format
+            .read_info_and_version(&blob_with_epoch)
+            .await
+            .unwrap();
+        assert_eq!(decoded_with_epoch.writer_epoch, Some(7));
+
+        let mut without_epoch = format.table_builder();
+        without_epoch
+            .add_value(b"k1", b"v1", None, None)
+            .await
+            .unwrap();
+        let encoded_without_epoch = without_epoch.build().await.unwrap();
+        assert_eq!(encoded_without_epoch.info.writer_epoch, None);
+        let blob_without_epoch = BytesBlob {
+            bytes: encoded_without_epoch.remaining_as_bytes(),
+        };
+        let (decoded_without_epoch, _) = format
+            .read_info_and_version(&blob_without_epoch)
+            .await
+            .unwrap();
+        assert_eq!(decoded_without_epoch.writer_epoch, None);
     }
 }
