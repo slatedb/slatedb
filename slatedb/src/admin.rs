@@ -221,24 +221,19 @@ impl Admin {
         reader.read_view().await.map_err(crate::Error::from)
     }
 
-    /// Generate a compaction from a spec and submit it.
+    /// Submits a compaction. List all SST views before sorted runs.
     ///
     /// ## Returns
     /// - `Ok(Compaction)`: The submitted compaction.
-    /// - `Err`: If there was an error during submission or reading the submitted compaction.
+    /// - `Err`: If submission fails or garbage collection prevents confirmation of the write.
+    ///   Rejects an SST view after a sorted run and a second active drain on the same segment.
     pub async fn submit_compaction(
         &self,
         spec: CompactionSpec,
     ) -> Result<Compaction, crate::Error> {
         let compactions_store = Arc::new(self.compactions_store());
         let rand = Arc::new(DbRand::new(self.rand.rng().next_u64()));
-        let compaction_id =
-            Compactor::submit(spec, compactions_store, rand, self.system_clock.clone()).await?;
-        let Some(compaction) = self.read_compaction(compaction_id, None).await? else {
-            return Err(crate::Error::from(SlateDBError::InvalidDBState));
-        };
-
-        Ok(compaction)
+        Compactor::submit(spec, compactions_store, rand, self.system_clock.clone()).await
     }
 
     /// List compactions files within a range.
@@ -1898,8 +1893,6 @@ mod tests {
         let gated = Arc::new(GatedObjectStore::new(raw_os.clone()));
         gated.put_opts_gate.close();
 
-        // Share a fixed clock so both job ids carry the same timestamp. A CAS loser keeps its
-        // id on retry, so an id older than the winner's would fail the job id cutoff.
         let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
         let admin_a = AdminBuilder::new(path.clone(), gated.clone())
             .with_system_clock(clock.clone())
@@ -1937,9 +1930,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_admin_submit_compaction_cas_loser_with_older_id_fails() {
+    async fn test_admin_submit_compaction_cas_loser_retries_with_new_id() {
         let raw_os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = Path::from("/tmp/test_admin_submit_compaction_cas_loser_with_older_id");
+        let path = Path::from("/tmp/test_admin_submit_compaction_cas_loser_retries_with_new_id");
         let compactions_store = Arc::new(CompactionsStore::new(&path, raw_os.clone()));
         StoredCompactions::create(compactions_store.clone(), 0)
             .await
@@ -1979,19 +1972,18 @@ mod tests {
         let winner = task_new.await.unwrap().unwrap();
         assert_eq!(winner.status(), CompactionStatus::Submitted);
 
-        // The loser keeps its older id, so its retry fails instead of minting a new id.
+        // The retry allocates an ID above the new watermark.
         gated_old.put_opts_gate.release();
-        let loser_err = task_old.await.unwrap().unwrap_err();
-        assert_eq!(loser_err.kind(), ErrorKind::Invalid);
-        assert!(
-            loser_err.to_string().contains("clock"),
-            "unexpected error: {loser_err}"
-        );
+        let retried = task_old.await.unwrap().unwrap();
+        assert_eq!(retried.status(), CompactionStatus::Submitted);
+        assert!(retried.id() > winner.id());
+        assert_eq!(gated_old.put_opts_gate.arrivals(), 2);
 
         let latest = compactions_store.read_latest_compactions().await.unwrap();
-        assert_eq!(latest.id, 2);
-        assert_eq!(latest.compactions.iter().count(), 1);
-        assert!(latest.compactions.get(&winner.id()).is_some());
+        assert_eq!(latest.id, 3);
+        assert_eq!(latest.compactions.iter().count(), 2);
+        assert_eq!(latest.compactions.get(&winner.id()), Some(&winner));
+        assert_eq!(latest.compactions.get(&retried.id()), Some(&retried));
     }
 
     #[cfg(feature = "compaction_filters")]
