@@ -2620,14 +2620,12 @@ mod tests {
             .await
             .unwrap();
         let encoded_writer = writer_sst.build().await.unwrap();
-        assert_eq!(encoded_writer.info.writer_epoch, Some(7));
-        assert_eq!(encoded_writer.info.compactor_epoch, None);
+        assert_eq!(encoded_writer.info.epoch, Some(SstEpoch::Writer(7)));
         let blob_writer = BytesBlob {
             bytes: encoded_writer.remaining_as_bytes(),
         };
         let (decoded_writer, _) = format.read_info_and_version(&blob_writer).await.unwrap();
-        assert_eq!(decoded_writer.writer_epoch, Some(7));
-        assert_eq!(decoded_writer.compactor_epoch, None);
+        assert_eq!(decoded_writer.epoch, Some(SstEpoch::Writer(7)));
 
         let mut compactor_sst = format.table_builder(SstEpoch::Compactor(11));
         compactor_sst
@@ -2635,13 +2633,11 @@ mod tests {
             .await
             .unwrap();
         let encoded_compactor = compactor_sst.build().await.unwrap();
-        assert_eq!(encoded_compactor.info.writer_epoch, None);
-        assert_eq!(encoded_compactor.info.compactor_epoch, Some(11));
+        assert_eq!(encoded_compactor.info.epoch, Some(SstEpoch::Compactor(11)));
         let blob_compactor = BytesBlob {
             bytes: encoded_compactor.remaining_as_bytes(),
         };
         let (decoded_compactor, _) = format.read_info_and_version(&blob_compactor).await.unwrap();
-        assert_eq!(decoded_compactor.writer_epoch, None);
-        assert_eq!(decoded_compactor.compactor_epoch, Some(11));
+        assert_eq!(decoded_compactor.epoch, Some(SstEpoch::Compactor(11)));
     }
 }

@@ -1051,13 +1051,11 @@ mod tests {
             .await
             .unwrap();
         let encoded_with_epoch = with_epoch.build().await.unwrap();
-        assert_eq!(encoded_with_epoch.info.writer_epoch, Some(9));
-        assert_eq!(encoded_with_epoch.info.compactor_epoch, None);
+        assert_eq!(encoded_with_epoch.info.epoch, Some(SstEpoch::Writer(9)));
         let (decoded_with_epoch, _) = format
             .read_info_and_version(&BytesBlob(encoded_with_epoch.remaining_as_bytes()))
             .await
             .unwrap();
-        assert_eq!(decoded_with_epoch.writer_epoch, Some(9));
-        assert_eq!(decoded_with_epoch.compactor_epoch, None);
+        assert_eq!(decoded_with_epoch.epoch, Some(SstEpoch::Writer(9)));
     }
 }

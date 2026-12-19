@@ -3210,14 +3210,12 @@ mod tests {
             "expected multiple output SSTs to exercise writer rollover"
         );
         for view in result.sst_views() {
-            assert_eq!(view.sst.info.writer_epoch, None);
-            assert_eq!(view.sst.info.compactor_epoch, Some(9));
+            assert_eq!(view.sst.info.epoch, Some(SstEpoch::Compactor(9)));
             let reopened = table_store
                 .open_sst(&view.sst.id, Some(Bytes::new()))
                 .await
                 .unwrap();
-            assert_eq!(reopened.info.writer_epoch, None);
-            assert_eq!(reopened.info.compactor_epoch, Some(9));
+            assert_eq!(reopened.info.epoch, Some(SstEpoch::Compactor(9)));
         }
     }
 

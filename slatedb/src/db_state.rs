@@ -555,9 +555,9 @@ pub enum FilterFormat {
     Composite,
 }
 
-/// Epoch of the fenced actor that created an SST.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SstEpoch {
+/// Epoch of the fenced actor associated with an SST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum SstEpoch {
     /// Epoch of the writer that created a WAL or L0 SST.
     Writer(u64),
     /// Compactor epoch when the worker claimed the compaction job.
@@ -594,10 +594,8 @@ pub struct SsTableInfo {
     pub stats_len: u64,
     /// Filter block format.
     pub filter_format: FilterFormat,
-    /// Writer epoch that created this SST, if set.
-    pub writer_epoch: Option<u64>,
-    /// Compactor epoch when the worker claimed the compaction job, if set.
-    pub compactor_epoch: Option<u64>,
+    /// Epoch of the writer or compactor associated with this SST, if set.
+    pub epoch: Option<SstEpoch>,
 }
 
 impl SsTableInfo {

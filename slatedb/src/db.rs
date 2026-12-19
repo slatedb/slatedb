@@ -12678,40 +12678,54 @@ mod tests {
             path,
             TableStoreKind::Reader,
         );
-        let wal_epochs: Vec<(Option<u64>, Option<u64>)> = {
+        let wal_epochs: Vec<Option<crate::manifest::SstEpoch>> = {
             let mut epochs = Vec::new();
             for meta in wal_store.list_wal_ssts(..).await.unwrap() {
                 if meta.metadata.size == 0 {
                     continue;
                 }
                 let handle = wal_store.open_sst(meta.id).await.unwrap();
-                epochs.push((handle.info.writer_epoch, handle.info.compactor_epoch));
+                epochs.push(handle.info.epoch);
             }
             epochs
         };
-        assert_eq!(wal_epochs, vec![(Some(1), None), (Some(2), None)]);
+        assert_eq!(
+            wal_epochs,
+            vec![
+                Some(crate::manifest::SstEpoch::Writer(1)),
+                Some(crate::manifest::SstEpoch::Writer(2)),
+            ]
+        );
 
         // Check L0 SST metadata in the persisted manifest and SST footers.
         let sst_reader = crate::SstReader::new(path, object_store.clone(), None, None);
         let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
         let manifest = manifest_store.read_latest_manifest().await.unwrap();
         assert_eq!(manifest.l0().len(), 2);
-        assert_eq!(manifest.l0()[0].sst.info.writer_epoch, Some(2));
-        assert_eq!(manifest.l0()[0].sst.info.compactor_epoch, None);
-        assert_eq!(manifest.l0()[1].sst.info.writer_epoch, Some(1));
-        assert_eq!(manifest.l0()[1].sst.info.compactor_epoch, None);
+        assert_eq!(
+            manifest.l0()[0].sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Writer(2))
+        );
+        assert_eq!(
+            manifest.l0()[1].sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Writer(1))
+        );
         let l0_footer_0 = sst_reader
             .open(manifest.l0()[0].sst.id.value())
             .await
             .unwrap();
-        assert_eq!(l0_footer_0.info().writer_epoch, Some(2));
-        assert_eq!(l0_footer_0.info().compactor_epoch, None);
+        assert_eq!(
+            l0_footer_0.info().epoch,
+            Some(crate::manifest::SstEpoch::Writer(2))
+        );
         let l0_footer_1 = sst_reader
             .open(manifest.l0()[1].sst.id.value())
             .await
             .unwrap();
-        assert_eq!(l0_footer_1.info().writer_epoch, Some(1));
-        assert_eq!(l0_footer_1.info().compactor_epoch, None);
+        assert_eq!(
+            l0_footer_1.info().epoch,
+            Some(crate::manifest::SstEpoch::Writer(1))
+        );
 
         // Compact L0s under compactor epoch 1 and check compacted SST metadata.
         should_compact.store(true, Ordering::SeqCst);
@@ -12725,11 +12739,15 @@ mod tests {
 
         let compacted_manifest = manifest_store.read_latest_manifest().await.unwrap();
         let sr_sst = &compacted_manifest.compacted()[0].sst_views()[0].sst;
-        assert_eq!(sr_sst.info.writer_epoch, None);
-        assert_eq!(sr_sst.info.compactor_epoch, Some(1));
+        assert_eq!(
+            sr_sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Compactor(1))
+        );
         let sr_footer = sst_reader.open(sr_sst.id.value()).await.unwrap();
-        assert_eq!(sr_footer.info().writer_epoch, None);
-        assert_eq!(sr_footer.info().compactor_epoch, Some(1));
+        assert_eq!(
+            sr_footer.info().epoch,
+            Some(crate::manifest::SstEpoch::Compactor(1))
+        );
         let first_sr_sst_id = sr_sst.id;
 
         db2.close().await.unwrap();
@@ -12784,11 +12802,15 @@ mod tests {
             .expect("missing SST from second compaction")
             .sst
             .clone();
-        assert_eq!(sr_sst_2.info.writer_epoch, None);
-        assert_eq!(sr_sst_2.info.compactor_epoch, Some(2));
+        assert_eq!(
+            sr_sst_2.info.epoch,
+            Some(crate::manifest::SstEpoch::Compactor(2))
+        );
         let sr_footer_2 = sst_reader.open(sr_sst_2.id.value()).await.unwrap();
-        assert_eq!(sr_footer_2.info().writer_epoch, None);
-        assert_eq!(sr_footer_2.info().compactor_epoch, Some(2));
+        assert_eq!(
+            sr_footer_2.info().epoch,
+            Some(crate::manifest::SstEpoch::Compactor(2))
+        );
 
         db3.close().await.unwrap();
     }

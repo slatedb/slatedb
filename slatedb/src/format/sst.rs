@@ -560,10 +560,6 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
 
         let meta_offset = self.blocks_size + buf.len() as u64;
         let filter_format = FilterFormat::Composite;
-        let (writer_epoch, compactor_epoch) = match self.epoch {
-            SstEpoch::Writer(epoch) => (Some(epoch), None),
-            SstEpoch::Compactor(epoch) => (None, Some(epoch)),
-        };
         let info = SsTableInfo {
             first_entry: self.first_entry,
             last_entry: self.last_entry,
@@ -576,8 +572,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
             stats_offset,
             stats_len,
             filter_format,
-            writer_epoch,
-            compactor_epoch,
+            epoch: Some(self.epoch),
         };
         SsTableInfo::encode(&info, &mut buf, self.sst_info_codec);
 
