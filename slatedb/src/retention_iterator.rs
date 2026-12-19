@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use smallvec::SmallVec;
 use std::sync::Arc;
 
 use crate::error::SlateDBError;
@@ -25,7 +24,7 @@ pub(crate) struct RetentionMetrics {
 
 /// Filters key versions by snapshot sequence and handles expired entries and tombstones.
 ///
-/// The upstream iterator must group entries by key, with newer sequence numbers first.
+/// The upstream iterator must return keys in ascending order and versions newest first.
 pub(crate) struct RetentionIterator<T: RowEntryIterator> {
     /// The upstream iterator providing entries in decreasing order of sequence numbers
     inner: T,
@@ -63,99 +62,48 @@ impl<T: RowEntryIterator> RetentionIterator<T> {
         })
     }
 
-    /// Applies retention filtering to a collection of versions for the same key
-    ///
-    /// This function implements the following retention logic:
-    ///
-    /// - Keeps the versions needed by active snapshots and merge operations.
-    /// - Converts expired values to tombstones and drops expired merge entries.
-    /// - Removes trailing tombstones when `filter_tombstone` is true.
+    /// Keep all versions above the snapshot boundary and the first base at or below it.
+    /// Without a snapshot, stop at the first base. A value or tombstone ends a merge chain.
     fn apply_retention_filter(
-        versions: BTreeMap<Reverse<u64>, RowEntry>,
+        versions: &mut CurrentVersions,
         compaction_start_ts: i64,
         retention_min_seq: Option<u64>,
         filter_tombstone: bool,
         metrics: Option<&RetentionMetrics>,
-    ) -> BTreeMap<Reverse<u64>, RowEntry> {
-        let mut filtered_versions = BTreeMap::new();
-        for (_, entry) in versions.into_iter() {
-            let Some(entry) = Self::apply_expiry(entry, compaction_start_ts, metrics) else {
-                continue;
-            };
-            let is_merge = matches!(&entry.value, ValueDeletable::Merge(_));
-
-            let entry_seq = entry.seq;
-
-            // always keep the entry with latest version.
-            filtered_versions.insert(Reverse(entry.seq), entry);
-
-            // Keep versions newer than the minimum snapshot sequence and the first version
-            // at or below it. Snapshots need that boundary version when sequences do not match.
-            // Keep merge entries until their base value or tombstone is available.
-            //
-            // Example:
-            //   1. Write a = 'v0' (seq=1).
-            //   2. Write a = 'v1' (seq=2).
-            //   3. Write b = 'v2' (seq=3), then create snapshot s1.
-            //   4. Delete a (seq=4).
-            //   5. Compact with retention_min_seq=3.
-            //
-            // Keep the tombstone (seq=4) and 'v1' (seq=2). Drop 'v0' (seq=1).
-            // Snapshot s1 needs 'v1', the first value at or below its sequence.
-            // Without it, s1 would lose the value that existed before the delete.
-            let continue_retain_by_seq = retention_min_seq
-                .map(|min_seq| entry_seq > min_seq)
-                .unwrap_or(false);
-
-            let continue_retain = continue_retain_by_seq || is_merge;
-            if !continue_retain {
-                // Drop versions older than the boundary value.
-                break;
+    ) {
+        let mut need_base = true;
+        versions.retain_mut(|entry| {
+            // Older versions must not contribute to the expiry counters.
+            if !need_base {
+                return false;
             }
-        }
-
-        if filter_tombstone {
-            // remove the tombstones in the tail
-            while filtered_versions
-                .iter()
-                .last()
-                .map(|(_, entry)| entry.value.is_tombstone())
-                .unwrap_or(false)
-            {
-                filtered_versions.pop_last();
-            }
-        }
-
-        filtered_versions
-    }
-
-    /// Applies the same expiry rules to single-version and multi-version keys.
-    fn apply_expiry(
-        entry: RowEntry,
-        compaction_start_ts: i64,
-        metrics: Option<&RetentionMetrics>,
-    ) -> Option<RowEntry> {
-        match entry.expire_ts {
-            Some(expire_ts) if expire_ts <= compaction_start_ts => {
-                if matches!(&entry.value, ValueDeletable::Merge(_)) {
+            if entry.expire_ts.is_some_and(|ts| ts <= compaction_start_ts) {
+                if matches!(entry.value, ValueDeletable::Merge(_)) {
                     if let Some(metrics) = metrics {
                         metrics.expired_entries_purged_merge.increment(1);
                     }
-                    return None;
+                    return false;
                 }
-                // A tombstone prevents an older value in another SST from becoming visible.
+                // Hide older values in other SSTs.
                 if let Some(metrics) = metrics {
                     metrics.expired_entries_purged_value.increment(1);
                 }
-                Some(RowEntry {
-                    key: entry.key,
-                    value: Tombstone,
-                    seq: entry.seq,
-                    expire_ts: None,
-                    create_ts: entry.create_ts,
-                })
+                entry.value = Tombstone;
+                entry.expire_ts = None;
             }
-            _ => Some(entry),
+
+            need_base = retention_min_seq.is_some_and(|min_seq| entry.seq > min_seq)
+                || matches!(entry.value, ValueDeletable::Merge(_));
+            true
+        });
+
+        if filter_tombstone {
+            while versions
+                .last()
+                .is_some_and(|entry| entry.value.is_tombstone())
+            {
+                versions.pop();
+            }
         }
     }
 }
@@ -208,28 +156,14 @@ impl<T: RowEntryIterator> RowEntryIterator for RetentionIterator<T> {
                     let retention_min_seq = self.retention_min_seq;
                     let filter_tombstone = self.filter_tombstone;
                     let metrics = self.metrics.as_ref();
-                    self.buffer.process_retention(|versions| match versions {
-                        CurrentVersions::Empty => CurrentVersions::Empty,
-                        // Skip `apply_retention_filter` for one version. It always keeps the
-                        // newest version, so snapshot retention cannot drop this entry. Only
-                        // expiry and tombstone filtering apply, with the same result.
-                        CurrentVersions::Single(entry) => {
-                            match Self::apply_expiry(entry, compaction_start_ts, metrics) {
-                                Some(entry) if !filter_tombstone || !entry.value.is_tombstone() => {
-                                    CurrentVersions::Single(entry)
-                                }
-                                _ => CurrentVersions::Empty,
-                            }
-                        }
-                        CurrentVersions::Multiple(versions) => {
-                            CurrentVersions::from_versions(Self::apply_retention_filter(
-                                versions,
-                                compaction_start_ts,
-                                retention_min_seq,
-                                filter_tombstone,
-                                metrics,
-                            ))
-                        }
+                    self.buffer.process_retention(|versions| {
+                        Self::apply_retention_filter(
+                            versions,
+                            compaction_start_ts,
+                            retention_min_seq,
+                            filter_tombstone,
+                            metrics,
+                        )
                     });
                 }
             }
@@ -253,31 +187,8 @@ impl<T: TrackedRowEntryIterator> TrackedRowEntryIterator for RetentionIterator<T
     }
 }
 
-/// The buffered versions of the current key.
-#[derive(Default)]
-enum CurrentVersions {
-    /// No versions are buffered.
-    #[default]
-    Empty,
-    /// One version is buffered. This is an optimization of `Multiple`. It avoids a map
-    /// allocation for the common case of a key with one version.
-    Single(RowEntry),
-    /// One or more versions, ordered by sequence number, newest first. The map is never empty.
-    /// The buffer uses it when a key has more than one version, and keeps it while it pops
-    /// the remaining versions.
-    Multiple(BTreeMap<Reverse<u64>, RowEntry>),
-}
-
-impl CurrentVersions {
-    /// Returns `Empty` for an empty map. Otherwise returns `Multiple`.
-    fn from_versions(versions: BTreeMap<Reverse<u64>, RowEntry>) -> Self {
-        if versions.is_empty() {
-            CurrentVersions::Empty
-        } else {
-            CurrentVersions::Multiple(versions)
-        }
-    }
-}
+/// Store one version inline and reuse heap storage across multi-version keys.
+type CurrentVersions = SmallVec<[RowEntry; 1]>;
 
 /// A buffer that collects and manages multiple versions of the same key from an iterator.
 ///
@@ -316,7 +227,7 @@ impl RetentionBuffer {
     /// Creates a new empty retention buffer
     fn new() -> Self {
         Self {
-            current_versions: CurrentVersions::Empty,
+            current_versions: CurrentVersions::new(),
             next: None,
             processed: false,
             end_of_input: false,
@@ -350,7 +261,7 @@ impl RetentionBuffer {
     ///
     /// Called when seeking to a new position in the iterator.
     fn clear(&mut self) {
-        self.current_versions = CurrentVersions::Empty;
+        self.current_versions.clear();
         self.next = None;
         self.processed = false;
         self.end_of_input = false;
@@ -370,73 +281,41 @@ impl RetentionBuffer {
     /// before moving to the next key.
     fn push(&mut self, entry: RowEntry) {
         debug_assert!(!self.processed && self.next.is_none());
-        self.current_versions = match std::mem::take(&mut self.current_versions) {
-            CurrentVersions::Empty => CurrentVersions::Single(entry),
-            CurrentVersions::Single(first) if entry.key != first.key => {
+        if let Some(last) = self.current_versions.last_mut() {
+            debug_assert!(last.key <= entry.key);
+            if last.key != entry.key {
                 self.next = Some(entry);
-                CurrentVersions::Single(first)
+                return;
             }
-            CurrentVersions::Single(first) => {
-                // Keep the map's ordering and replacement behavior for multiple versions.
-                let mut versions = BTreeMap::new();
-                versions.insert(Reverse(first.seq), first);
-                versions.insert(Reverse(entry.seq), entry);
-                CurrentVersions::Multiple(versions)
+            debug_assert!(last.seq >= entry.seq);
+            if last.seq == entry.seq {
+                // The last write wins before expiry checks or metric updates.
+                *last = entry;
+                return;
             }
-            CurrentVersions::Multiple(mut versions) => {
-                if versions
-                    .values()
-                    .next()
-                    .is_some_and(|current| entry.key != current.key)
-                {
-                    self.next = Some(entry);
-                } else {
-                    versions.insert(Reverse(entry.seq), entry);
-                }
-                CurrentVersions::Multiple(versions)
-            }
-        };
+        }
+        self.current_versions.push(entry);
     }
 
-    /// Applies retention filtering to the collected versions
-    fn process_retention(&mut self, filter: impl FnOnce(CurrentVersions) -> CurrentVersions) {
-        if self.processed {
-            return;
-        }
-        self.current_versions = filter(std::mem::take(&mut self.current_versions));
+    fn process_retention(&mut self, filter: impl FnOnce(&mut CurrentVersions)) {
+        debug_assert!(!self.processed);
+        filter(&mut self.current_versions);
+        // Pop the newest version first without shifting the remaining entries.
+        self.current_versions.reverse();
         self.processed = true;
     }
 
-    /// Pops the next entry from the current versions
-    /// When current versions are exhausted, it promotes the next entry to become the new current key.
     fn pop(&mut self) -> Option<RowEntry> {
-        let entry = match std::mem::take(&mut self.current_versions) {
-            CurrentVersions::Empty => None,
-            CurrentVersions::Single(entry) => Some(entry),
-            CurrentVersions::Multiple(mut versions) => {
-                let entry = versions.pop_first().map(|(_, entry)| entry);
-                self.current_versions = CurrentVersions::from_versions(versions);
-                entry
-            }
-        };
-        match entry {
-            Some(entry) => Some(entry),
-            None => {
-                // Current versions exhausted - promote next entry to current versions
-                let next = self.next.take();
-                if let Some(entry) = next {
-                    self.current_versions = CurrentVersions::Single(entry);
-                    self.processed = false;
-                    None // Signal that we need to continue processing
-                } else if self.end_of_input {
-                    // No next entry and at end of input - we're done
-                    None
-                } else {
-                    // No next entry but not at end of input - this shouldn't happen
-                    unreachable!("No next entry but not at end of input - this shouldn't happen");
-                }
-            }
+        if let Some(entry) = self.current_versions.pop() {
+            return Some(entry);
         }
+        if let Some(next) = self.next.take() {
+            self.current_versions.push(next);
+            self.processed = false;
+        } else {
+            debug_assert!(self.end_of_input);
+        }
+        None
     }
 }
 
@@ -445,6 +324,64 @@ mod tests {
     use super::*;
     use crate::types::RowEntry;
     use rstest::rstest;
+
+    #[tokio::test]
+    async fn single_versions_stay_inline_and_multiple_versions_reuse_capacity() {
+        use crate::test_utils::TestIterator;
+
+        let inner = TestIterator::new()
+            .with_entry(b"a", b"single", 10)
+            .with_entry(b"b", b"new", 9)
+            .with_entry(b"b", b"old", 8)
+            .with_entry(b"c", b"new", 7)
+            .with_entry(b"c", b"old", 6);
+        let mut iter = RetentionIterator::new(inner, None, false, 0, None)
+            .await
+            .unwrap();
+
+        assert_eq!(iter.next().await.unwrap().unwrap().seq, 10);
+        assert!(!iter.buffer.current_versions.spilled());
+        assert_eq!(iter.next().await.unwrap().unwrap().seq, 9);
+        let storage = iter.buffer.current_versions.as_ptr();
+        assert!(iter.buffer.current_versions.spilled());
+        assert_eq!(iter.next().await.unwrap().unwrap().seq, 7);
+        assert_eq!(iter.buffer.current_versions.as_ptr(), storage);
+        assert!(iter.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_merge_base_after_expiry_and_trims_trailing_tombstones() {
+        use crate::test_utils::TestIterator;
+
+        let latest = RowEntry::new_value(b"a", b"new", 9);
+        let operand = RowEntry::new_merge(b"a", b"merge", 6);
+        let base = RowEntry::new_value(b"a", b"base", 4);
+        let inner = TestIterator::new()
+            .with_row_entry(latest.clone())
+            .with_row_entry(RowEntry::new_value(b"a", b"expired", 8).with_expire_ts(100))
+            .with_row_entry(operand.clone())
+            .with_row_entry(RowEntry::new_merge(b"a", b"expired", 5).with_expire_ts(99))
+            .with_row_entry(base.clone())
+            .with_entry(b"a", b"old", 3)
+            .with_entry(b"b", b"live", 10)
+            .with_row_entry(RowEntry::new_tombstone(b"b", 8))
+            .with_row_entry(RowEntry::new_value(b"b", b"expired", 6).with_expire_ts(100))
+            .with_entry(b"b", b"old", 2);
+        let mut iter = RetentionIterator::new(inner, Some(7), true, 100, None)
+            .await
+            .unwrap();
+
+        for entry in [
+            latest,
+            RowEntry::new_tombstone(b"a", 8),
+            operand,
+            base,
+            RowEntry::new_value(b"b", b"live", 10),
+        ] {
+            assert_eq!(iter.next().await.unwrap(), Some(entry));
+        }
+        assert!(iter.next().await.unwrap().is_none());
+    }
 
     struct RetentionBufferTestCase {
         name: &'static str,
@@ -499,7 +436,7 @@ mod tests {
         build: || {
             let mut buffer = RetentionBuffer::new();
             buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
-            buffer.process_retention(|versions| versions);
+            buffer.process_retention(|_| {});
             buffer
         },
         expected_current_versions_len: 1,
@@ -514,7 +451,7 @@ mod tests {
             let mut buffer = RetentionBuffer::new();
             buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer.mark_end_of_input();
-            buffer.process_retention(|versions| versions);
+            buffer.process_retention(|_| {});
             buffer
         },
         expected_current_versions_len: 1,
@@ -527,9 +464,9 @@ mod tests {
         name: "multiple_versions_same_key",
         build: || {
             let mut buffer = RetentionBuffer::new();
-            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
-            buffer.push(RowEntry::new_value(b"key1", b"value2", 2));
             buffer.push(RowEntry::new_value(b"key1", b"value3", 3));
+            buffer.push(RowEntry::new_value(b"key1", b"value2", 2));
+            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer
         },
         expected_current_versions_len: 3,
@@ -542,9 +479,9 @@ mod tests {
         name: "pop_operation",
         build: || {
             let mut buffer = RetentionBuffer::new();
-            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer.push(RowEntry::new_value(b"key1", b"value2", 2));
-            buffer.process_retention(|versions| versions);
+            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
+            buffer.process_retention(|_| {});
             buffer.pop(); // Execute pop operation in the build function
             buffer
         },
@@ -558,9 +495,9 @@ mod tests {
         name: "pop_last_of_multiple_versions",
         build: || {
             let mut buffer = RetentionBuffer::new();
-            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer.push(RowEntry::new_value(b"key1", b"value2", 2));
-            buffer.process_retention(|versions| versions);
+            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
+            buffer.process_retention(|_| {});
             buffer.pop();
             buffer.pop();
             buffer
@@ -577,7 +514,7 @@ mod tests {
             let mut buffer = RetentionBuffer::new();
             buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer.push(RowEntry::new_value(b"key2", b"value2", 2));
-            buffer.process_retention(|versions| versions);
+            buffer.process_retention(|_| {});
             buffer.mark_end_of_input();
             buffer.clear(); // Execute clear operation in the build function
             buffer
@@ -592,8 +529,8 @@ mod tests {
         name: "tombstone_entries",
         build: || {
             let mut buffer = RetentionBuffer::new();
-            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer.push(RowEntry::new_tombstone(b"key1", 2));
+            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer
         },
         expected_current_versions_len: 2,
@@ -606,9 +543,9 @@ mod tests {
         name: "merge_entries",
         build: || {
             let mut buffer = RetentionBuffer::new();
-            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
-            buffer.push(RowEntry::new_merge(b"key1", b"merge1", 2));
             buffer.push(RowEntry::new_tombstone(b"key1", 3));
+            buffer.push(RowEntry::new_merge(b"key1", b"merge1", 2));
+            buffer.push(RowEntry::new_value(b"key1", b"value1", 1));
             buffer
         },
         expected_current_versions_len: 3,
@@ -622,18 +559,7 @@ mod tests {
 
         // Verify expected state
         assert_eq!(
-            match &buffer.current_versions {
-                CurrentVersions::Empty => 0,
-                CurrentVersions::Single(_) => 1,
-                CurrentVersions::Multiple(versions) => {
-                    assert!(
-                        !versions.is_empty(),
-                        "Test case '{}': Multiple must not be empty",
-                        test_case.name
-                    );
-                    versions.len()
-                }
-            },
+            buffer.current_versions.len(),
             test_case.expected_current_versions_len,
             "Test case '{}': current_versions_len mismatch",
             test_case.name
@@ -1060,7 +986,7 @@ mod tests {
         use slatedb_common::metrics::{
             lookup_metric_with_labels, test_recorder_helper, DefaultMetricsRecorder,
         };
-        use std::collections::BTreeMap;
+        use smallvec::smallvec;
 
         fn build_metrics() -> (Arc<DefaultMetricsRecorder>, RetentionMetrics) {
             let (recorder, helper) = test_recorder_helper();
@@ -1104,10 +1030,10 @@ mod tests {
             let inner = TestIterator::new()
                 .with_row_entry(RowEntry::new_merge(b"a", b"expired", 1).with_expire_ts(1000))
                 .with_row_entry(RowEntry::new_value(b"b", b"expired", 2).with_expire_ts(999))
-                .with_entry(b"c", b"old", 10)
-                .with_entry(b"c", b"boundary", 20)
                 .with_row_entry(RowEntry::new_merge(b"c", b"replaced", 30).with_expire_ts(500))
                 .with_entry(b"c", b"new", 30)
+                .with_entry(b"c", b"boundary", 20)
+                .with_row_entry(RowEntry::new_value(b"c", b"old", 10).with_expire_ts(500))
                 .with_row_entry(RowEntry::new_merge(b"d", b"merge", 31))
                 .with_row_entry(RowEntry::new_tombstone(b"e", 32))
                 .with_row_entry(RowEntry::new_value(b"f", b"live", 33).with_expire_ts(1001));
@@ -1141,11 +1067,10 @@ mod tests {
         fn apply_retention_filter_increments_for_expired_value() {
             let (recorder, metrics) = build_metrics();
             let entry = RowEntry::new_value(b"k", b"v", 1).with_expire_ts(500);
-            let mut versions = BTreeMap::new();
-            versions.insert(Reverse(entry.seq), entry);
+            let mut filtered = smallvec![entry];
 
-            let filtered = RetentionIterator::<TestIterator>::apply_retention_filter(
-                versions,
+            RetentionIterator::<TestIterator>::apply_retention_filter(
+                &mut filtered,
                 1_000,
                 None,
                 false,
@@ -1153,7 +1078,7 @@ mod tests {
             );
 
             assert_eq!(filtered.len(), 1);
-            let only = filtered.values().next().unwrap();
+            let only = filtered.first().unwrap();
             assert!(
                 matches!(only.value, Tombstone),
                 "expired value should become a tombstone, got {:?}",
@@ -1171,11 +1096,10 @@ mod tests {
         fn apply_retention_filter_increments_for_expired_merge() {
             let (recorder, metrics) = build_metrics();
             let entry = RowEntry::new_merge(b"k", b"v", 1).with_expire_ts(500);
-            let mut versions = BTreeMap::new();
-            versions.insert(Reverse(entry.seq), entry);
+            let mut filtered = smallvec![entry];
 
-            let filtered = RetentionIterator::<TestIterator>::apply_retention_filter(
-                versions,
+            RetentionIterator::<TestIterator>::apply_retention_filter(
+                &mut filtered,
                 1_000,
                 None,
                 false,
@@ -1191,11 +1115,10 @@ mod tests {
         fn apply_retention_filter_no_increment_when_not_expired() {
             let (recorder, metrics) = build_metrics();
             let entry = RowEntry::new_value(b"k", b"v", 1).with_expire_ts(2_000);
-            let mut versions = BTreeMap::new();
-            versions.insert(Reverse(entry.seq), entry);
+            let mut filtered = smallvec![entry];
 
-            let filtered = RetentionIterator::<TestIterator>::apply_retention_filter(
-                versions,
+            RetentionIterator::<TestIterator>::apply_retention_filter(
+                &mut filtered,
                 1_000,
                 None,
                 false,
@@ -1209,19 +1132,21 @@ mod tests {
 
         #[test]
         fn apply_retention_filter_no_panic_when_metrics_none() {
-            let merge_entry = RowEntry::new_merge(b"k1", b"v", 1).with_expire_ts(500);
-            let value_entry = RowEntry::new_value(b"k2", b"v", 2).with_expire_ts(500);
-            let mut versions = BTreeMap::new();
-            versions.insert(Reverse(merge_entry.seq), merge_entry);
-            versions.insert(Reverse(value_entry.seq), value_entry);
-
-            let filtered = RetentionIterator::<TestIterator>::apply_retention_filter(
-                versions, 1_000, None, false, None,
+            let mut filtered = smallvec![
+                RowEntry::new_merge(b"k", b"v", 2).with_expire_ts(500),
+                RowEntry::new_value(b"k", b"v", 1).with_expire_ts(500),
+            ];
+            RetentionIterator::<TestIterator>::apply_retention_filter(
+                &mut filtered,
+                1_000,
+                None,
+                false,
+                None,
             );
 
             // merge dropped, value kept as tombstone
             assert_eq!(filtered.len(), 1);
-            let kept = filtered.values().next().unwrap();
+            let kept = filtered.first().unwrap();
             assert!(matches!(kept.value, Tombstone));
         }
     }
