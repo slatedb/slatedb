@@ -18,10 +18,11 @@ SlateDB is implemented in Rust and ships official bindings for Go, Java, Node.js
   </TabItem>
   <TabItem label="Go">
     ```bash
-    go get slatedb.io/slatedb-go
+    go get slatedb.io/slatedb-go/uniffi
     ```
 
-    The Go binding uses cgo and links against the `slatedb_uniffi` shared library. You need Go 1.25+, `CGO_ENABLED=1`, a C toolchain, and the `slatedb_uniffi` library on your loader path.
+    The Go binding requires Go 1.25+, `CGO_ENABLED=1`, a C toolchain, and the UniFFI shared library
+    from the matching SlateDB release. Follow the [native library installation instructions](https://github.com/slatedb/slatedb/blob/main/bindings/go/README.md#install-the-shared-library).
   </TabItem>
   <TabItem label="Java">
     Gradle:

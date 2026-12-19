@@ -81,8 +81,7 @@ impl Admin {
         Ok((&view).into())
     }
 
-    /// Submits a compaction. The stored spec lists SST views before sorted runs
-    /// and keeps the order within each group.
+    /// Submits a compaction. List all SST views before sorted runs.
     ///
     /// ## Returns
     /// - `Ok(Compaction)`: The submitted compaction.

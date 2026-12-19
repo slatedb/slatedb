@@ -145,6 +145,7 @@ pub(crate) struct EncodedSsTableBuilder {
     sst_codec: Box<dyn SsTableInfoCodec>,
     compression_codec: Option<CompressionCodec>,
     block_transformer: Option<Arc<dyn BlockTransformer>>,
+    writer_epoch: Option<u64>,
 }
 
 impl EncodedSsTableBuilder {
@@ -183,6 +184,7 @@ impl EncodedSsTableBuilder {
             sst_codec,
             compression_codec: None,
             block_transformer: None,
+            writer_epoch: None,
         }
     }
 
@@ -249,6 +251,12 @@ impl EncodedSsTableBuilder {
         self.block_format = block_format;
         self.sst_format_version = block_format.sst_format_version();
         self.builder = self.new_block_builder();
+        self
+    }
+
+    /// Sets the writer epoch stored in the SST metadata.
+    pub(crate) fn with_writer_epoch(mut self, writer_epoch: u64) -> Self {
+        self.writer_epoch = Some(writer_epoch);
         self
     }
 
@@ -427,6 +435,9 @@ impl EncodedSsTableBuilder {
         if let Some(transformer) = self.block_transformer.clone() {
             footer_builder = footer_builder.with_block_transformer(transformer);
         }
+        if let Some(writer_epoch) = self.writer_epoch {
+            footer_builder = footer_builder.with_writer_epoch(writer_epoch);
+        }
         // Build all filters if enough keys
         if self.stats.num_rows() >= self.min_filter_keys as u64 && !self.filter_builders.is_empty()
         {
@@ -481,8 +492,9 @@ mod tests {
     use crate::bytes_range::BytesRange;
     use crate::db_state::{SsTableId, SsTableView};
     use crate::filter_policy::{BloomFilterPolicy, FilterQuery};
-    use crate::flatbuffer_types::{SsTableIndex, SsTableIndexArgs, SsTableIndexOwned};
+    use crate::flatbuffer_types::{SsTableIndex, SsTableIndexArgs};
     use crate::format::block::Block;
+    use crate::format::sst_index::SsTableIndexOwned;
     use crate::prefix_extractor::PrefixExtractor;
     use crate::read_trace::ReadTrace;
     use crate::sst_iter::{SstIterator, SstIteratorOptions};
@@ -826,11 +838,10 @@ mod tests {
 
         let bytes = sst.remaining_as_bytes();
         let index = format.read_index_raw(&sst.info, &bytes).await.unwrap();
-        let block_metas = index.borrow().block_meta();
-        assert_eq!(block_metas.len(), sst.unconsumed_blocks.len());
-        for i in 0..block_metas.len() {
+        assert_eq!(index.len(), sst.unconsumed_blocks.len());
+        for i in 0..index.len() {
             let encoded_block = sst.unconsumed_blocks.get(i).unwrap();
-            assert_eq!(block_metas.get(i).offset(), encoded_block.offset);
+            assert_eq!(index.offset(i), encoded_block.offset);
             let read_block = format
                 .read_block_raw(&sst.info, &index, i, &bytes)
                 .await
@@ -842,15 +853,14 @@ mod tests {
     /// Rebuilds `index` with every `encoded_len` zeroed, as an SST written
     /// before that field existed reports it.
     fn index_without_encoded_len(index: &SsTableIndexOwned) -> SsTableIndexOwned {
-        let borrowed = index.borrow();
         let mut builder = flatbuffers::FlatBufferBuilder::new();
         let mut block_metas = Vec::new();
-        for block_meta in borrowed.block_meta().iter() {
-            let first_key = builder.create_vector(block_meta.first_key().bytes());
+        for block in 0..index.len() {
+            let first_key = builder.create_vector(index.first_key(block));
             block_metas.push(BlockMeta::create(
                 &mut builder,
                 &BlockMetaArgs {
-                    offset: block_meta.offset(),
+                    offset: index.offset(block),
                     first_key: Some(first_key),
                     encoded_len: 0,
                 },
@@ -886,8 +896,7 @@ mod tests {
 
         let bytes = sst.remaining_as_bytes();
         let index = format.read_index_raw(&sst.info, &bytes).await.unwrap();
-        let block_metas = index.borrow().block_meta();
-        assert_eq!(block_metas.len(), sst.unconsumed_blocks.len());
+        assert_eq!(index.len(), sst.unconsumed_blocks.len());
         for (i, block) in sst.unconsumed_blocks.iter().enumerate() {
             assert_eq!(block.offset % ALIGNMENT as u64, 0);
             assert_eq!(
@@ -897,13 +906,13 @@ mod tests {
             assert!(block.padded_bytes[block.encoded_len..]
                 .iter()
                 .all(|byte| *byte == 0));
-            assert_eq!(block_metas.get(i).offset(), block.offset);
+            assert_eq!(index.offset(i), block.offset);
             let recorded_len = if block.padded_len() == block.encoded_len {
                 0
             } else {
                 u32::try_from(block.encoded_len).unwrap()
             };
-            assert_eq!(block_metas.get(i).encoded_len(), recorded_len);
+            assert_eq!(index.encoded_len(i), recorded_len);
             let read_block = format
                 .read_block_raw(&sst.info, &index, i, &bytes)
                 .await
@@ -1101,7 +1110,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let num_blocks = index.borrow().block_meta().len();
+        let num_blocks = index.len();
         assert!(num_blocks > 1);
 
         // Read once with the index as written, then with `encoded_len`
@@ -1335,7 +1344,7 @@ mod tests {
             .await
             .unwrap();
         let sst_info_from_store = sst_handle_from_store.info;
-        assert_eq!(1, index.borrow().block_meta().len());
+        assert_eq!(1, index.len());
         assert_eq!(
             b"key1",
             sst_info_from_store.first_entry.unwrap().as_ref(),
@@ -1343,7 +1352,7 @@ mod tests {
         );
         assert_eq!(
             b"",
-            index.borrow().block_meta().get(0).first_key().bytes(),
+            index.first_key(0),
             "index key in block meta should be correct after reading from store"
         );
 
@@ -1423,7 +1432,7 @@ mod tests {
         assert!(filter.might_match(&FilterQuery::point(Bytes::from_static(b"key1"))));
         assert!(filter.might_match(&FilterQuery::point(Bytes::from_static(b"key2"))));
         assert_eq!(encoded_info, sst_handle.info);
-        assert_eq!(1, index.borrow().block_meta().len());
+        assert_eq!(1, index.len());
         assert_eq!(
             b"key1",
             sst_handle.info.first_entry.unwrap().as_ref(),
@@ -1527,7 +1536,7 @@ mod tests {
         assert!(filter.might_match(&FilterQuery::point(Bytes::from_static(b"key1"))));
         assert!(filter.might_match(&FilterQuery::point(Bytes::from_static(b"key2"))));
         assert_eq!(encoded_info, sst_handle.info);
-        assert_eq!(1, index.borrow().block_meta().len());
+        assert_eq!(1, index.len());
         assert_eq!(
             b"key1",
             sst_handle.info.first_entry.unwrap().as_ref(),
@@ -1674,7 +1683,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(88, index.size());
+        // The FlatBuffer form, and the memory of the decoded arrays. The arrays
+        // and the tree metadata use 184 bytes, and the tree has one node.
+        assert_eq!(88, index.data().len());
+        assert_eq!(184 + crate::format::sst_index::NODE_BYTES, index.size());
     }
 
     #[tokio::test]
@@ -1939,7 +1951,7 @@ mod tests {
         assert!(filter.might_match(&FilterQuery::point(Bytes::from_static(b"key1"))));
         assert!(filter.might_match(&FilterQuery::point(Bytes::from_static(b"key2"))));
         assert_eq!(encoded_info, sst_handle.info);
-        assert_eq!(1, index.borrow().block_meta().len());
+        assert_eq!(1, index.len());
         assert_eq!(
             b"key1",
             sst_handle.info.first_entry.unwrap().as_ref(),
@@ -2001,7 +2013,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(1, index.borrow().block_meta().len());
+        assert_eq!(1, index.len());
         assert_eq!(
             b"key1",
             sst_handle.info.first_entry.unwrap().as_ref(),
@@ -2600,5 +2612,42 @@ mod tests {
             "unknown policy sub-filter should be silently dropped"
         );
         assert_eq!(partial[0].name, "_bf");
+    }
+
+    #[tokio::test]
+    async fn should_encode_writer_epoch_in_sst_info() {
+        let format = SsTableFormat::default();
+
+        let mut with_epoch = format.table_builder().with_writer_epoch(7);
+        with_epoch
+            .add_value(b"k1", b"v1", None, None)
+            .await
+            .unwrap();
+        let encoded_with_epoch = with_epoch.build().await.unwrap();
+        assert_eq!(encoded_with_epoch.info.writer_epoch, Some(7));
+        let blob_with_epoch = BytesBlob {
+            bytes: encoded_with_epoch.remaining_as_bytes(),
+        };
+        let (decoded_with_epoch, _) = format
+            .read_info_and_version(&blob_with_epoch)
+            .await
+            .unwrap();
+        assert_eq!(decoded_with_epoch.writer_epoch, Some(7));
+
+        let mut without_epoch = format.table_builder();
+        without_epoch
+            .add_value(b"k1", b"v1", None, None)
+            .await
+            .unwrap();
+        let encoded_without_epoch = without_epoch.build().await.unwrap();
+        assert_eq!(encoded_without_epoch.info.writer_epoch, None);
+        let blob_without_epoch = BytesBlob {
+            bytes: encoded_without_epoch.remaining_as_bytes(),
+        };
+        let (decoded_without_epoch, _) = format
+            .read_info_and_version(&blob_without_epoch)
+            .await
+            .unwrap();
+        assert_eq!(decoded_without_epoch.writer_epoch, None);
     }
 }

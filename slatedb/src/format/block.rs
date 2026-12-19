@@ -1,4 +1,5 @@
 use crate::error::SlateDBError;
+use crate::format::compute_prefix;
 use crate::format::row::{SstRowCodecV0, SstRowEntry};
 use crate::format::sst::{CHECKSUM_SIZE, OFFSET_SIZE};
 use crate::types::RowEntry;
@@ -87,21 +88,6 @@ pub(super) struct BlockBuilderV1 {
     data: Vec<u8>,
     block_size: usize,
     first_key: Bytes,
-}
-
-// Details can be found: https://users.rust-lang.org/t/how-to-find-common-prefix-of-two-byte-slices-effectively/25815/4
-fn compute_prefix(lhs: &[u8], rhs: &[u8]) -> usize {
-    compute_prefix_chunks::<128>(lhs, rhs)
-}
-
-fn compute_prefix_chunks<const N: usize>(lhs: &[u8], rhs: &[u8]) -> usize {
-    let off = std::iter::zip(lhs.chunks_exact(N), rhs.chunks_exact(N))
-        .take_while(|(a, b)| a == b)
-        .count()
-        * N;
-    off + std::iter::zip(&lhs[off..], &rhs[off..])
-        .take_while(|(a, b)| a == b)
-        .count()
 }
 
 impl BlockBuilderV1 {
@@ -349,13 +335,6 @@ mod tests {
         assert_eq!(block_data, &decoded.data);
         assert_eq!(block_offsets, &decoded.offsets);
         assert_debug_snapshot!(test_case.name, (block.size(), block.data, block.offsets));
-    }
-
-    #[test]
-    fn test_prefix_computing() {
-        assert_eq!(compute_prefix(b"1", b"11"), 1);
-        assert_eq!(compute_prefix(b"222", b"111"), 0);
-        assert_eq!(compute_prefix(b"1234567", b"123456789"), 7);
     }
 
     fn row_entries(n: u64) -> Vec<RowEntry> {

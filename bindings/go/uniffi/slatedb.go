@@ -558,7 +558,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_admin_submit_compaction()
 		})
-		if checksum != 55514 {
+		if checksum != 17662 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_admin_submit_compaction: UniFFI API checksum mismatch")
 		}
@@ -2662,8 +2662,7 @@ type AdminInterface interface {
 	//
 	// When `options` is `None`, SlateDB's default garbage collector options are used.
 	RunGcOnce(options *GarbageCollectorOptions) error
-	// Submits a compaction. The stored spec lists SST views before sorted runs
-	// and keeps the order within each group.
+	// Submits a compaction. List all SST views before sorted runs.
 	//
 	// ## Returns
 	// - `Ok(Compaction)`: The submitted compaction.
@@ -3298,8 +3297,7 @@ func (_self *Admin) RunGcOnce(options *GarbageCollectorOptions) error {
 	return err
 }
 
-// Submits a compaction. The stored spec lists SST views before sorted runs
-// and keeps the order within each group.
+// Submits a compaction. List all SST views before sorted runs.
 //
 // ## Returns
 // - `Ok(Compaction)`: The submitted compaction.

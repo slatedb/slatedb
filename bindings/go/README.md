@@ -5,7 +5,7 @@ Official Go binding for SlateDB.
 ## Install
 
 ```bash
-go get slatedb.io/slatedb-go
+go get slatedb.io/slatedb-go/uniffi
 ```
 
 ## Runtime Requirements
@@ -16,12 +16,48 @@ build and run code that imports it you need:
 - Go 1.25 or newer
 - `CGO_ENABLED=1`
 - a working C toolchain
-- the `slatedb_uniffi` shared library on your platform loader path
+- the `slatedb_uniffi` shared library on the build-time linker path and the runtime loader path
 
-If you are working from this repository, that usually means building
-`slatedb-uniffi` and pointing `LD_LIBRARY_PATH` or `DYLD_LIBRARY_PATH` at
-`target/debug` or `target/release`. See [DEVELOPMENT.md](DEVELOPMENT.md) for
-more details.
+### Install the shared library
+
+Download the archive from the [SlateDB release](https://github.com/slatedb/slatedb/releases)
+whose tag matches your Go module version. Each archive contains the shared library for one target.
+The Linux builds use glibc from Ubuntu 22.04.
+
+| Platform | x86-64 target | ARM64 target |
+| --- | --- | --- |
+| Linux (glibc) | `x86_64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` |
+| macOS | `x86_64-apple-darwin` | `aarch64-apple-darwin` |
+| Windows | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` |
+
+On x86-64 Linux, run these commands in your Go module directory.
+
+```bash
+tag=$(go list -m -f '{{.Version}}' slatedb.io/slatedb-go)
+archive="slatedb-uniffi-${tag}-x86_64-unknown-linux-gnu.tar.gz"
+url="https://github.com/slatedb/slatedb/releases/download/${tag}"
+curl -fLO "$url/$archive"
+curl -fLO "$url/SHA256SUMS"
+mkdir -p lib
+awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c - && tar -xzf "$archive" -C lib
+
+export CGO_ENABLED=1
+export CGO_LDFLAGS="-L$PWD/lib${CGO_LDFLAGS:+ $CGO_LDFLAGS}"
+export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+On macOS, select the Darwin target and verify with `shasum -a 256 -c -`. Build with
+`CGO_LDFLAGS="-L<library-directory> -Wl,-rpath,<library-directory>"` so the binary finds the dylib
+at runtime, or set `DYLD_LIBRARY_PATH` to the extracted library directory. On Windows, compare
+`Get-FileHash -Algorithm SHA256 <archive>` with the archive's entry in `SHA256SUMS`. Build with
+`CGO_LDFLAGS=-L<library-directory>`, and add the extracted DLL directory to `PATH` or put the DLL
+beside your executable. The Windows archives include the DLL's import library twice:
+`libslatedb_uniffi.dll.a`, which the MinGW linkers that cgo uses find for `-lslatedb_uniffi`, and
+`slatedb_uniffi.dll.lib` for MSVC linkers.
+
+To build the native library from source, see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+### Runtime configuration
 
 Writable databases and readers enter a dedicated multi-threaded Tokio runtime
 while opening so SlateDB's long-lived background tasks capture a multi-threaded
