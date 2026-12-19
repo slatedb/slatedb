@@ -66,6 +66,11 @@ enum ManifestWriterCommand {
         options: CheckpointOptions,
         request: CheckpointRequest,
     },
+    /// Delete a checkpoint from the manifest.
+    DeleteCheckpoint {
+        id: Uuid,
+        sender: oneshot::Sender<Result<(), SlateDBError>>,
+    },
     /// Periodic manifest poll to pick up remote changes (e.g. compaction).
     PollManifest {
         done: Option<oneshot::Sender<Result<(), SlateDBError>>>,
@@ -90,6 +95,7 @@ impl std::fmt::Debug for ManifestWriterCommand {
             Self::CreateCheckpoint { request, .. } => {
                 write!(f, "CreateCheckpoint({})", request.id)
             }
+            Self::DeleteCheckpoint { id, .. } => write!(f, "DeleteCheckpoint({id})"),
             Self::PollManifest { .. } => write!(f, "PollManifest"),
             Self::DurableSeqAdvanced => write!(f, "DurableSeqAdvanced"),
         }
@@ -213,6 +219,22 @@ impl ManifestWriter {
         result
     }
 
+    /// Enqueues a checkpoint deletion; the result is delivered to `sender` on completion.
+    pub(crate) fn send_delete_checkpoint(
+        &self,
+        id: Uuid,
+        sender: oneshot::Sender<Result<(), SlateDBError>>,
+    ) -> Result<(), SlateDBError> {
+        self.commands_tx.send_or_handle_closed(
+            ManifestWriterCommand::DeleteCheckpoint { id, sender },
+            |message, err| {
+                if let ManifestWriterCommand::DeleteCheckpoint { sender, .. } = message {
+                    let _ = sender.send(Err(err.clone()));
+                }
+            },
+        )
+    }
+
     /// Enqueues a manifest poll; the result is delivered to `sender` on completion.
     pub(crate) fn send_poll(
         &self,
@@ -290,6 +312,11 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
             }
             ManifestWriterCommand::CreateCheckpoint { options, request } => {
                 self.handle_create_checkpoint(options, request)?;
+            }
+            ManifestWriterCommand::DeleteCheckpoint { id, sender } => {
+                let result = self.delete_checkpoint(id).await;
+                let _ = sender.send(result.clone());
+                result?;
             }
             ManifestWriterCommand::PollManifest { done } => {
                 self.refresh_manifest_progress(done).await?;
@@ -878,6 +905,15 @@ impl ManifestWriterHandler {
         Ok(())
     }
 
+    /// Deletes a checkpoint. The manifest rejects the update if a newer writer took over.
+    async fn delete_checkpoint(&mut self, id: Uuid) -> Result<(), SlateDBError> {
+        self.manifest.refresh().await?;
+        self.manifest.delete_checkpoint(id).await?;
+        let remote_dirty = self.manifest.prepare_dirty()?;
+        self.merge_remote_manifest(remote_dirty);
+        Ok(())
+    }
+
     async fn refresh_manifest_progress(
         &mut self,
         done: Option<oneshot::Sender<Result<(), SlateDBError>>>,
@@ -1082,6 +1118,9 @@ impl ManifestWriterHandler {
             }
             ManifestWriterCommand::CreateCheckpoint { request, .. } => {
                 request.lifecycle.fail(error.clone());
+            }
+            ManifestWriterCommand::DeleteCheckpoint { sender, .. } => {
+                let _ = sender.send(Err(error.clone()));
             }
             ManifestWriterCommand::PollManifest { done: Some(sender) } => {
                 self.pending_manifest_refreshes.push(sender);

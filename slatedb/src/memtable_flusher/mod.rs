@@ -117,6 +117,14 @@ impl MemtableFlusher {
         rx.await.map_err(SlateDBError::ReadChannelError)?
     }
 
+    /// Deletes a checkpoint and waits until the manifest is stored.
+    pub(crate) async fn delete_checkpoint(&self, id: Uuid) -> Result<(), SlateDBError> {
+        let (tx, rx) = oneshot::channel();
+        self.messages_tx
+            .send(TrackerMessage::DeleteCheckpoint { id, sender: tx })?;
+        rx.await.map_err(SlateDBError::ReadChannelError)?
+    }
+
     /// Processes one flush request using the requested target.
     pub(crate) async fn flush(&self, target: FlushTarget) -> Result<FlushResult, SlateDBError> {
         let (tx, rx) = oneshot::channel();
