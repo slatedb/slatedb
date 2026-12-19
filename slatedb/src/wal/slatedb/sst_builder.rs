@@ -53,7 +53,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::config::CompressionCodec;
-use crate::db_state::{SsTableInfoCodec, SstType};
+use crate::db_state::{SsTableInfoCodec, SstEpoch, SstType};
 use crate::error::SlateDBError;
 use crate::flatbuffer_types::{BlockMeta, BlockMetaArgs};
 use crate::format::sst::{
@@ -70,8 +70,9 @@ use flatbuffers::DefaultAllocator;
 const WAL_BLOCK_SIZE: usize = u16::MAX as usize;
 
 impl SsTableFormat {
-    pub(crate) fn wal_table_builder(&self) -> EncodedWalSsTableBuilder {
-        let mut builder = EncodedWalSsTableBuilder::new(WAL_BLOCK_SIZE, self.sst_codec.clone());
+    pub(crate) fn wal_table_builder(&self, writer_epoch: u64) -> EncodedWalSsTableBuilder {
+        let mut builder =
+            EncodedWalSsTableBuilder::new(WAL_BLOCK_SIZE, self.sst_codec.clone(), writer_epoch);
         if let Some(codec) = self.compression_codec {
             builder = builder.with_compression_codec(codec);
         }
@@ -103,12 +104,16 @@ pub(crate) struct EncodedWalSsTableBuilder {
     first_seq: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'static, u8>>>,
     entries_count: usize,
     entries_size_bytes: usize,
-    writer_epoch: Option<u64>,
+    writer_epoch: u64,
 }
 
 impl EncodedWalSsTableBuilder {
     /// Create a builder based on target block size.
-    pub(crate) fn new(block_size: usize, sst_codec: Box<dyn SsTableInfoCodec>) -> Self {
+    pub(crate) fn new(
+        block_size: usize,
+        sst_codec: Box<dyn SsTableInfoCodec>,
+        writer_epoch: u64,
+    ) -> Self {
         Self {
             data_size: 0,
             blocks: VecDeque::new(),
@@ -123,7 +128,7 @@ impl EncodedWalSsTableBuilder {
             first_seq: None,
             entries_count: 0,
             entries_size_bytes: 0,
-            writer_epoch: None,
+            writer_epoch,
         }
     }
 
@@ -136,12 +141,6 @@ impl EncodedWalSsTableBuilder {
     /// Sets the block transformer for transforming data blocks and index blocks
     pub(crate) fn with_block_transformer(mut self, transformer: Arc<dyn BlockTransformer>) -> Self {
         self.block_transformer = Some(transformer);
-        self
-    }
-
-    /// Sets the writer epoch stored in the WAL SST metadata.
-    pub(crate) fn with_writer_epoch(mut self, writer_epoch: u64) -> Self {
-        self.writer_epoch = Some(writer_epoch);
         self
     }
 
@@ -272,15 +271,13 @@ impl EncodedWalSsTableBuilder {
             self.block_meta,
             format_version,
             SstType::Wal,
+            SstEpoch::Writer(self.writer_epoch),
         );
         if let Some(codec) = self.compression_codec {
             footer_builder = footer_builder.with_compression_codec(codec);
         }
         if let Some(transformer) = self.block_transformer.clone() {
             footer_builder = footer_builder.with_block_transformer(transformer);
-        }
-        if let Some(writer_epoch) = self.writer_epoch {
-            footer_builder = footer_builder.with_writer_epoch(writer_epoch);
         }
         let footer = footer_builder.build().await?;
 
@@ -322,7 +319,7 @@ mod tests {
     async fn should_make_blocks_available_and_report_size() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}), 0);
 
         // When
         let result1 = builder
@@ -374,7 +371,7 @@ mod tests {
     async fn should_build_without_bloom_filter() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"key1", b"value1", 1, None, None)
             .await
@@ -396,7 +393,7 @@ mod tests {
     async fn should_store_entries_in_insertion_order() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(4096, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(4096, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"zebra", b"val1", 5, Some(100), None)
             .await
@@ -432,7 +429,7 @@ mod tests {
     async fn should_handle_tombstones() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         let tombstone = RowEntry::new(
             Bytes::from_static(b"key1"),
             ValueDeletable::Tombstone,
@@ -463,7 +460,7 @@ mod tests {
     async fn should_handle_merge() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         let merge = RowEntry::new(
             Bytes::from_static(b"key1"),
             ValueDeletable::Merge(Bytes::from_static(b"merge_value")),
@@ -494,7 +491,7 @@ mod tests {
     async fn should_store_first_seq_in_index() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(&[b'a'; 8], &[b'1'; 8], 10, None, None)
             .await
@@ -522,7 +519,8 @@ mod tests {
     #[tokio::test]
     async fn should_build_empty_sst_when_no_entries() {
         // Given
-        let builder = EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+        let builder =
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         assert!(builder.is_drained());
 
         // When
@@ -538,7 +536,7 @@ mod tests {
     async fn should_handle_empty_value() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"key1", b"", 1, Some(1), None)
             .await
@@ -565,7 +563,7 @@ mod tests {
     async fn should_handle_large_value() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(64, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(64, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         let large_value = vec![b'x'; 256];
         builder
             .add_value(b"key1", &large_value, 1, Some(1), None)
@@ -586,7 +584,7 @@ mod tests {
     async fn should_handle_single_entry_sst() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"only_key", b"only_value", 42, Some(100), None)
             .await
@@ -612,7 +610,7 @@ mod tests {
     async fn should_handle_max_seq_number() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"key1", b"value1", u64::MAX, Some(1), None)
             .await
@@ -629,7 +627,7 @@ mod tests {
     async fn should_handle_duplicate_keys_different_seqs() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"key1", b"value1", 1, Some(1), None)
             .await
@@ -661,7 +659,7 @@ mod tests {
     async fn should_handle_entries_with_expire_ts() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"key1", b"value1", 1, Some(100), Some(200))
             .await
@@ -690,7 +688,7 @@ mod tests {
     async fn should_verify_block_checksums() {
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"key1", b"value1", 1, None, None)
             .await
@@ -716,7 +714,7 @@ mod tests {
 
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}))
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0)
                 .with_compression_codec(CompressionCodec::Snappy);
         builder
             .add_value(b"key1", b"value1", 1, Some(100), None)
@@ -758,7 +756,7 @@ mod tests {
 
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}))
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0)
                 .with_compression_codec(CompressionCodec::Lz4);
         builder
             .add_value(b"key1", b"value1", 1, Some(100), None)
@@ -795,7 +793,7 @@ mod tests {
 
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}))
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0)
                 .with_compression_codec(CompressionCodec::Zstd);
         builder
             .add_value(b"key1", b"value1", 1, Some(100), None)
@@ -833,7 +831,7 @@ mod tests {
 
         // Given
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}))
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0)
                 .with_compression_codec(CompressionCodec::Zlib);
         builder
             .add_value(b"key1", b"value1", 1, Some(100), None)
@@ -869,7 +867,7 @@ mod tests {
     async fn should_set_sst_type_to_wal() {
         // given:
         let mut builder =
-            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         builder
             .add_value(b"key1", b"value1", 1, None, None)
             .await
@@ -929,7 +927,7 @@ mod tests {
             // Given
             let transformer = MockBlockTransformer::new();
             let mut builder =
-                EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}))
+                EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0)
                     .with_block_transformer(Arc::clone(&transformer) as Arc<dyn BlockTransformer>);
             builder
                 .add_value(b"key1", b"value1", 1, Some(100), None)
@@ -948,7 +946,7 @@ mod tests {
             // Given - use small block size to force multiple blocks
             let transformer = MockBlockTransformer::new();
             let mut builder =
-                EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}))
+                EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}), 0)
                     .with_block_transformer(Arc::clone(&transformer) as Arc<dyn BlockTransformer>);
             builder
                 .add_value(&[b'a'; 8], &[b'1'; 8], 1, Some(1), None)
@@ -978,7 +976,7 @@ mod tests {
             // Given
             let transformer = MockBlockTransformer::new();
             let mut builder =
-                EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}))
+                EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0)
                     .with_block_transformer(transformer as Arc<dyn BlockTransformer>);
             builder
                 .add_value(b"key1", b"value1", 1, Some(100), None)
@@ -1008,7 +1006,7 @@ mod tests {
             // Given
             let transformer = MockBlockTransformer::new();
             let mut builder =
-                EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}))
+                EncodedWalSsTableBuilder::new(1024, Box::new(FlatBufferSsTableInfoCodec {}), 0)
                     .with_compression_codec(CompressionCodec::Lz4)
                     .with_block_transformer(Arc::clone(&transformer) as Arc<dyn BlockTransformer>);
             builder
@@ -1047,30 +1045,19 @@ mod tests {
 
         let format = SsTableFormat::default();
 
-        let mut with_epoch = format.wal_table_builder().with_writer_epoch(9);
+        let mut with_epoch = format.wal_table_builder(9);
         with_epoch
             .add_value(b"k1", b"v1", 1, None, None)
             .await
             .unwrap();
         let encoded_with_epoch = with_epoch.build().await.unwrap();
         assert_eq!(encoded_with_epoch.info.writer_epoch, Some(9));
+        assert_eq!(encoded_with_epoch.info.compactor_epoch, None);
         let (decoded_with_epoch, _) = format
             .read_info_and_version(&BytesBlob(encoded_with_epoch.remaining_as_bytes()))
             .await
             .unwrap();
         assert_eq!(decoded_with_epoch.writer_epoch, Some(9));
-
-        let mut without_epoch = format.wal_table_builder();
-        without_epoch
-            .add_value(b"k1", b"v1", 1, None, None)
-            .await
-            .unwrap();
-        let encoded_without_epoch = without_epoch.build().await.unwrap();
-        assert_eq!(encoded_without_epoch.info.writer_epoch, None);
-        let (decoded_without_epoch, _) = format
-            .read_info_and_version(&BytesBlob(encoded_without_epoch.remaining_as_bytes()))
-            .await
-            .unwrap();
-        assert_eq!(decoded_without_epoch.writer_epoch, None);
+        assert_eq!(decoded_with_epoch.compactor_epoch, None);
     }
 }

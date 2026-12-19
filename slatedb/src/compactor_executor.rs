@@ -18,7 +18,7 @@ use crate::compaction_filter_iterator::CompactionFilterIterator;
 use crate::compaction_worker::WorkerMessage;
 use crate::compactor_state::CompactionContext;
 use crate::config::CompactionWorkerOptions;
-use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableView};
+use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableView, SstEpoch};
 use crate::error::SlateDBError;
 use crate::iter::{
     row_entry_iterator_enum, IterationOrder, RowEntryIterator, TrackedRowEntryIterator,
@@ -125,6 +125,8 @@ pub(crate) struct StartCompactionJobArgs {
     pub(crate) retention_min_seq: Option<u64>,
     /// Optional resume context to use for resuming a compaction job
     pub(crate) ctx: Option<CompactionContext>,
+    /// Compactor epoch that owns this compaction job.
+    pub(crate) compactor_epoch: u64,
 }
 
 impl std::fmt::Debug for StartCompactionJobArgs {
@@ -139,6 +141,7 @@ impl std::fmt::Debug for StartCompactionJobArgs {
             .field("compaction_clock_tick", &self.compaction_clock_tick)
             .field("is_dest_last_run", &self.is_dest_last_run)
             .field("ctx", &self.ctx)
+            .field("compactor_epoch", &self.compactor_epoch)
             .finish()
     }
 }
@@ -159,6 +162,7 @@ struct SubcompactionArgs {
     is_dest_last_run: bool,
     retention_min_seq: Option<u64>,
     output_ssts: Vec<SsTableHandle>,
+    compactor_epoch: u64,
 }
 
 /// A compaction that has been planned and is ready to be executed
@@ -556,6 +560,7 @@ impl TokioCompactionExecutorInner {
                 is_dest_last_run: args.is_dest_last_run,
                 retention_min_seq: ctx.retention_min_seq(),
                 output_ssts: s.output_ssts().clone(),
+                compactor_epoch: args.compactor_epoch,
             })
             .collect::<Vec<_>>();
         Ok(PlannedCompaction {
@@ -820,6 +825,7 @@ impl TokioCompactionExecutorInner {
         let mut current_writer = self.table_store.table_writer(
             SsTableId::from(self.rand.rng().gen_ulid(self.clock.as_ref())),
             Some(args.segment.clone()),
+            SstEpoch::Compactor(args.compactor_epoch),
         );
         let mut bytes_written = 0usize;
         // Estimate bytes processed within this range before the resume point,
@@ -879,6 +885,7 @@ impl TokioCompactionExecutorInner {
                     self.table_store.table_writer(
                         SsTableId::from(self.rand.rng().gen_ulid(self.clock.as_ref())),
                         Some(args.segment.clone()),
+                        SstEpoch::Compactor(args.compactor_epoch),
                     ),
                 );
                 pending_close = Some(AbortOnDropHandle::new(spawn_bg_task(
@@ -1080,7 +1087,11 @@ mod tests {
         // Write entries into one or more SSTs, splitting on the same block-size
         // accounting used by the compactor's output writer.
         let mut output_ssts = Vec::new();
-        let mut writer = table_store.table_writer(SsTableId::from(Ulid::new()), Some(Bytes::new()));
+        let mut writer = table_store.table_writer(
+            SsTableId::from(Ulid::new()),
+            Some(Bytes::new()),
+            SstEpoch::Compactor(0),
+        );
         let mut bytes_written = 0usize;
 
         for (index, entry) in entries.iter().cloned().enumerate() {
@@ -1093,8 +1104,11 @@ mod tests {
                 bytes_written = 0;
 
                 if index + 1 < entries.len() {
-                    writer =
-                        table_store.table_writer(SsTableId::from(Ulid::new()), Some(Bytes::new()));
+                    writer = table_store.table_writer(
+                        SsTableId::from(Ulid::new()),
+                        Some(Bytes::new()),
+                        SstEpoch::Compactor(0),
+                    );
                 } else {
                     return output_ssts;
                 }
@@ -1588,6 +1602,7 @@ mod tests {
             is_dest_last_run: false,
             retention_min_seq,
             output_ssts,
+            compactor_epoch: 0,
         };
 
         // Verify the resumed iterator yields all remaining rows, starting immediately
@@ -1756,6 +1771,7 @@ mod tests {
                             vec![Subcompaction::new(BytesRange::unbounded())],
                             retention_min_seq,
                         )),
+                        compactor_epoch: 0,
                     })
                     .await
                     .unwrap();
@@ -1809,6 +1825,7 @@ mod tests {
                                     .with_output_ssts(output_ssts)],
                                 retention_min_seq,
                             )),
+                            compactor_epoch: 0,
                         })
                         .await
                         .unwrap();
@@ -1915,6 +1932,7 @@ mod tests {
             is_dest_last_run: false,
             retention_min_seq: Some(0),
             ctx: Some(CompactionContext::new(subcompactions, Some(0))),
+            compactor_epoch: 0,
         }
     }
 
@@ -2496,6 +2514,7 @@ mod tests {
             is_dest_last_run: false,
             retention_min_seq: Some(0),
             ctx: None,
+            compactor_epoch: 0,
         };
 
         // when/then: a fresh job with no inputs plans a single unbounded range.
@@ -2584,6 +2603,7 @@ mod tests {
             is_dest_last_run: false,
             retention_min_seq: Some(0),
             ctx: None,
+            compactor_epoch: 0,
         };
 
         // when: planning the job.
@@ -2677,6 +2697,7 @@ mod tests {
                 vec![Subcompaction::new(BytesRange::unbounded())],
                 Some(0),
             )),
+            compactor_epoch: 0,
         });
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -2709,6 +2730,7 @@ mod tests {
                 vec![Subcompaction::new(BytesRange::unbounded())],
                 Some(0),
             )),
+            compactor_epoch: 0,
         });
 
         // then: the second job completes, and the stopped job never reports a
@@ -2812,6 +2834,7 @@ mod tests {
                 vec![Subcompaction::new(BytesRange::unbounded())],
                 Some(0),
             )),
+            compactor_epoch: 0,
         });
 
         // when: the first output SST's flush is parked at the closed gate.
@@ -2995,6 +3018,7 @@ mod tests {
                     vec![Subcompaction::new(BytesRange::unbounded())],
                     retention_min_seq,
                 )),
+                compactor_epoch: 0,
             };
             self.run_job(compaction).await
         }
@@ -3092,6 +3116,7 @@ mod tests {
                     vec![Subcompaction::new(BytesRange::unbounded())],
                     retention_min_seq,
                 )),
+                compactor_epoch: 0,
             })
             .await
             .unwrap();
@@ -3110,6 +3135,90 @@ mod tests {
             }
         }
         assert_eq!(rows, vec![live]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_compaction_encodes_compactor_epoch_across_output_ssts() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let table_store = Arc::new(TableStore::new(
+            object_store,
+            SsTableFormat {
+                block_size: 64,
+                ..SsTableFormat::default()
+            },
+            Path::from("testdb_compactor_epoch"),
+            None,
+            TableStoreKind::Compactor,
+            BlockCachePolicy::default(),
+        ));
+        let (tx, _rx) = async_channel::unbounded();
+        let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
+        let executor = TokioCompactionExecutor::new(TokioCompactionExecutorOptions {
+            handle: tokio::runtime::Handle::current(),
+            options: Arc::new(CompactionWorkerOptions {
+                max_sst_size: 128,
+                ..CompactionWorkerOptions::default()
+            }),
+            worker_tx: tx,
+            table_store: table_store.clone(),
+            rand: Arc::new(DbRand::new(100u64)),
+            stats: Arc::new(CompactionStats::new(&recorder)),
+            worker_stats: WorkerStats::noop(),
+            clock: Arc::new(DefaultSystemClock::new()),
+            merge_operator: None,
+            #[cfg(feature = "compaction_filters")]
+            compaction_filter_supplier: None,
+        });
+        let entries: Vec<RowEntry> = (0..16u8)
+            .map(|i| {
+                RowEntry::new_value(
+                    format!("key-{i:02}").as_bytes(),
+                    &[b'v'; 32],
+                    (i as u64) + 1,
+                )
+            })
+            .collect();
+        let l0_sst_views = write_sst(&table_store, &entries, 1024 * 1024)
+            .await
+            .into_iter()
+            .map(SsTableView::identity)
+            .collect();
+
+        let result = executor
+            .inner
+            .plan_and_execute_compaction_job(StartCompactionJobArgs {
+                id: Ulid::new(),
+                compaction_id: Ulid::new(),
+                segment: Bytes::new(),
+                destination: 0,
+                l0_sst_views,
+                sorted_runs: vec![],
+                compaction_clock_tick: 0,
+                is_dest_last_run: true,
+                retention_min_seq: Some(0),
+                ctx: Some(CompactionContext::new(
+                    vec![Subcompaction::new(BytesRange::unbounded())],
+                    Some(0),
+                )),
+                compactor_epoch: 9,
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            result.sst_views().len() >= 2,
+            "expected multiple output SSTs to exercise writer rollover"
+        );
+        for view in result.sst_views() {
+            assert_eq!(view.sst.info.writer_epoch, None);
+            assert_eq!(view.sst.info.compactor_epoch, Some(9));
+            let reopened = table_store
+                .open_sst(&view.sst.id, Some(Bytes::new()))
+                .await
+                .unwrap();
+            assert_eq!(reopened.info.writer_epoch, None);
+            assert_eq!(reopened.info.compactor_epoch, Some(9));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

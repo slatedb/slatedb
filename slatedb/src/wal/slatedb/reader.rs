@@ -705,7 +705,7 @@ mod tests {
             if self.write_fence {
                 self.wal_store.write_wal_fence(self.wal_id.into()).await?;
             } else {
-                let encoded_sst = self.wal_store.table_builder().build().await?;
+                let encoded_sst = self.wal_store.table_builder(0).build().await?;
                 self.wal_store
                     .write_sst(self.wal_id.into(), &encoded_sst)
                     .await?;
@@ -755,7 +755,7 @@ mod tests {
             Path::from("/last_wal_file_id_gc_slot_reused_as_fence"),
             TableStoreKind::Reader,
         ));
-        let encoded_sst = wal_store.table_builder().build().await.unwrap();
+        let encoded_sst = wal_store.table_builder(0).build().await.unwrap();
         wal_store.write_sst(1.into(), &encoded_sst).await.unwrap();
         wal_store.write_sst(3.into(), &encoded_sst).await.unwrap();
         assert!(wal_store.head_wal_sst(2.into()).await.unwrap().is_none());
@@ -794,7 +794,7 @@ mod tests {
             Path::from("/last_wal_file_id_non_empty_wal_below_replay_point"),
             TableStoreKind::Reader,
         ));
-        let encoded_sst = wal_store.table_builder().build().await.unwrap();
+        let encoded_sst = wal_store.table_builder(0).build().await.unwrap();
         wal_store.write_sst(1.into(), &encoded_sst).await.unwrap();
         let wal_reader = SlateDbWalReaderBuilder::new()
             .with_wal_store(Arc::clone(&wal_store))
@@ -829,7 +829,7 @@ mod tests {
             path.clone(),
             TableStoreKind::Reader,
         ));
-        let encoded_sst = wal_store.table_builder().build().await.unwrap();
+        let encoded_sst = wal_store.table_builder(0).build().await.unwrap();
         wal_store.write_sst(1.into(), &encoded_sst).await.unwrap();
 
         let mut core = ManifestCore::new();

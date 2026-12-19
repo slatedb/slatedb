@@ -318,10 +318,11 @@ impl CompactionWorkerHandler {
         // spec's sources against the manifest happens after the claim
         // succeeds, since only a manifest read after the claim is guaranteed
         // to be consistent with the claimed compaction.
-        let claimed = loop {
+        let (claimed, compactor_epoch) = loop {
             let stored = self.stored.as_mut().expect(Self::EXPECT_LOADED);
             stored.refresh().await?;
             let mut dirty_compactions = stored.prepare_dirty()?;
+            let compactor_epoch = dirty_compactions.value.compactor_epoch;
 
             let mut to_claim: Vec<Compaction> = Vec::new();
             for c in dirty_compactions
@@ -370,7 +371,7 @@ impl CompactionWorkerHandler {
                 );
             }
             match stored.update(dirty_compactions).await {
-                Ok(()) => break to_claim,
+                Ok(()) => break (to_claim, compactor_epoch),
                 Err(e) if e.is_sequenced_write_conflict() => {
                     debug!("claim conflict on .compactions; refreshing and retrying");
                     continue;
@@ -390,7 +391,12 @@ impl CompactionWorkerHandler {
         let manifest = self.manifest_store.read_latest_manifest().await?;
 
         for compaction in claimed {
-            match Self::build_job_args(&compaction, manifest.core(), &self.worker_id) {
+            match Self::build_job_args(
+                &compaction,
+                manifest.core(),
+                compactor_epoch,
+                &self.worker_id,
+            ) {
                 Ok(args) => {
                     info!(
                         "claimed compaction [worker_id={}, id={}]",
@@ -438,6 +444,7 @@ impl CompactionWorkerHandler {
     fn build_job_args(
         compaction: &Compaction,
         db_state: &ManifestCore,
+        compactor_epoch: u64,
         _worker_id: &str,
     ) -> Result<StartCompactionJobArgs, SlateDBError> {
         let destination = compaction
@@ -499,6 +506,7 @@ impl CompactionWorkerHandler {
             // the same SST list and the progress it reports next still extends
             // the persisted one
             ctx: compaction.ctx().cloned(),
+            compactor_epoch,
         })
     }
 
@@ -1691,5 +1699,27 @@ mod tests {
         assert_eq!(ctx.subcompactions().len(), 1);
         assert_eq!(ctx.subcompactions()[0].output_ssts().len(), 1);
         assert_eq!(ctx.subcompactions()[0].output_ssts()[0].id, sst1.id);
+    }
+
+    #[tokio::test]
+    async fn test_worker_propagates_compactor_epoch_from_compactions() {
+        let mut fx = WorkerFixture::new("worker-epoch").await;
+        let id = Ulid::from_parts(5, 0);
+        let spec = CompactionSpec::new(vec![SourceId::SstView(fx.l0_view.id)], 0);
+        let compaction = Compaction::new(id, spec).with_status(CompactionStatus::Scheduled);
+        let mut stored = StoredCompactions::try_load(fx.compactions_store.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut dirty = stored.prepare_dirty().unwrap();
+        dirty.value.compactor_epoch = 7;
+        dirty.value.insert(compaction);
+        stored.update(dirty).await.unwrap();
+
+        fx.handler.poll_and_claim().await.unwrap();
+
+        let jobs = fx.executor.jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].compactor_epoch, 7);
     }
 }

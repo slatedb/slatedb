@@ -769,6 +769,7 @@ mod tests {
                 stats_len: 0,
                 filter_format: FilterFormat::default(),
                 writer_epoch: None,
+                compactor_epoch: None,
             },
         )
     }

@@ -1,5 +1,5 @@
 use crate::db::DbInner;
-use crate::db_state::{SsTableHandle, SsTableId};
+use crate::db_state::{SsTableHandle, SsTableId, SstEpoch};
 use crate::error::SlateDBError;
 #[cfg(test)]
 use crate::format::sst::EncodedSsTable;
@@ -231,9 +231,11 @@ impl DbInner {
                         .ok_or(SlateDBError::InvalidDBState)?;
                     let permit = uploads.acquire().await?;
                     active = Some((
-                        self.table_store
-                            .table_writer(SsTableId::from(id), Some(prefix.clone()))
-                            .with_writer_epoch(writer_epoch),
+                        self.table_store.table_writer(
+                            SsTableId::from(id),
+                            Some(prefix.clone()),
+                            SstEpoch::Writer(writer_epoch),
+                        ),
                         permit,
                     ));
                 }

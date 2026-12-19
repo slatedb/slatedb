@@ -115,6 +115,7 @@ impl FlatBufferSsTableInfoCodec {
             stats_len: info.stats_len(),
             filter_format: info.filter_format().into(),
             writer_epoch: info.writer_epoch(),
+            compactor_epoch: info.compactor_epoch(),
         }
     }
 
@@ -775,6 +776,7 @@ impl<'b> DbFlatBufferBuilder<'b> {
                 stats_len: info.stats_len,
                 filter_format: info.filter_format.into(),
                 writer_epoch: info.writer_epoch,
+                compactor_epoch: info.compactor_epoch,
             },
         )
     }
@@ -2291,11 +2293,33 @@ mod tests {
         let decoded = codec.decode(&bytes).unwrap();
 
         assert_eq!(decoded.writer_epoch, writer_epoch);
+        assert_eq!(decoded.compactor_epoch, None);
+        assert_eq!(decoded, info);
+    }
+
+    #[rstest]
+    #[case::none(None)]
+    #[case::zero(Some(0))]
+    #[case::nonzero(Some(42))]
+    fn test_should_round_trip_compactor_epoch(#[case] compactor_epoch: Option<u64>) {
+        use crate::db_state::SsTableInfoCodec;
+        let codec = super::FlatBufferSsTableInfoCodec {};
+        let info = SsTableInfo {
+            first_entry: Some(Bytes::from_static(b"key1")),
+            compactor_epoch,
+            ..Default::default()
+        };
+
+        let bytes = codec.encode(&info);
+        let decoded = codec.decode(&bytes).unwrap();
+
+        assert_eq!(decoded.writer_epoch, None);
+        assert_eq!(decoded.compactor_epoch, compactor_epoch);
         assert_eq!(decoded, info);
     }
 
     #[test]
-    fn test_should_default_writer_epoch_to_none_for_missing_field() {
+    fn test_should_default_epochs_to_none_for_missing_fields() {
         use super::root_generated::SsTableInfoBuilder;
         use crate::db_state::SsTableInfoCodec;
 
@@ -2311,6 +2335,7 @@ mod tests {
         let decoded = codec.decode(&bytes).unwrap();
 
         assert_eq!(decoded.writer_epoch, None);
+        assert_eq!(decoded.compactor_epoch, None);
     }
 
     #[test]

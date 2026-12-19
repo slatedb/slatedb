@@ -1,6 +1,6 @@
 use crate::blob::ReadOnlyBlob;
 use crate::config::CompressionCodec;
-use crate::db_state::{FilterFormat, SsTableInfo, SsTableInfoCodec, SstType};
+use crate::db_state::{FilterFormat, SsTableInfo, SsTableInfoCodec, SstEpoch, SstType};
 use crate::error::SlateDBError;
 use crate::filter_policy::{BloomFilterPolicy, FilterPolicy, NamedFilter};
 use crate::flatbuffer_types::{
@@ -431,11 +431,12 @@ pub(crate) struct EncodedSsTableFooterBuilder<'a, 'b> {
     sst_format_version: u16,
     /// type of SST (Compacted or Wal)
     sst_type: SstType,
-    /// Writer epoch that created this SST, if set.
-    writer_epoch: Option<u64>,
+    /// Epoch of the writer or compactor that created this SST.
+    epoch: SstEpoch,
 }
 
 impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         blocks_len: u64,
         sst_first_entry: Option<Bytes>,
@@ -445,6 +446,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
         block_meta: Vec<flatbuffers::WIPOffset<BlockMeta<'b>>>,
         sst_format_version: u16,
         sst_type: SstType,
+        epoch: SstEpoch,
     ) -> Self {
         Self {
             blocks_size: blocks_len,
@@ -459,7 +461,7 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
             stats: None,
             sst_format_version,
             sst_type,
-            writer_epoch: None,
+            epoch,
         }
     }
 
@@ -484,12 +486,6 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
     /// Adds filters to the footer as a composite block.
     pub(crate) fn with_filters(mut self, filters: Arc<[NamedFilter]>) -> Self {
         self.filters = filters;
-        self
-    }
-
-    /// Sets the writer epoch that created this SST.
-    pub(crate) fn with_writer_epoch(mut self, writer_epoch: u64) -> Self {
-        self.writer_epoch = Some(writer_epoch);
         self
     }
 
@@ -564,6 +560,10 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
 
         let meta_offset = self.blocks_size + buf.len() as u64;
         let filter_format = FilterFormat::Composite;
+        let (writer_epoch, compactor_epoch) = match self.epoch {
+            SstEpoch::Writer(epoch) => (Some(epoch), None),
+            SstEpoch::Compactor(epoch) => (None, Some(epoch)),
+        };
         let info = SsTableInfo {
             first_entry: self.first_entry,
             last_entry: self.last_entry,
@@ -576,7 +576,8 @@ impl<'a, 'b> EncodedSsTableFooterBuilder<'a, 'b> {
             stats_offset,
             stats_len,
             filter_format,
-            writer_epoch: self.writer_epoch,
+            writer_epoch,
+            compactor_epoch,
         };
         SsTableInfo::encode(&info, &mut buf, self.sst_info_codec);
 
@@ -1287,6 +1288,7 @@ impl SsTableFormat {
         let last_entry_size = guess_at_average_first_key_size_bytes;
         let stats_offset_length_size = 2 * SIZEOF_U64;
         let filter_format_size = SIZEOF_U8;
+        let creator_epoch_size = SIZEOF_U64;
         ans += first_entry_size
             + index_offset_length_size
             + filter_offset_length_size
@@ -1295,6 +1297,7 @@ impl SsTableFormat {
             + last_entry_size
             + stats_offset_length_size
             + filter_format_size
+            + creator_epoch_size
             + CHECKSUM_SIZE;
 
         ans += METADATA_OFFSET_SIZE + VERSION_SIZE;

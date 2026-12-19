@@ -23,7 +23,7 @@ use crate::compactor_executor::{
 };
 use crate::compactor_state::{Compaction, CompactionSpec, SourceId};
 use crate::config::{CompactionWorkerOptions, CompressionCodec};
-use crate::db_state::{SsTableHandle, SsTableId, SsTableView};
+use crate::db_state::{SsTableHandle, SsTableId, SsTableView, SstEpoch};
 use crate::error::SlateDBError;
 use crate::format::sst::SsTableFormat;
 use crate::manifest::store::{ManifestStore, StoredManifest};
@@ -168,8 +168,11 @@ impl CompactionExecuteBench {
         suffix.put_u32(i);
         let mut key_gen =
             OrderedBytesGenerator::new_with_suffix(suffix.as_ref(), key_start.as_slice());
-        let mut sst_writer =
-            table_store.table_writer(CompactionExecuteBench::sst_id(i), Some(Bytes::new()));
+        let mut sst_writer = table_store.table_writer(
+            CompactionExecuteBench::sst_id(i),
+            Some(Bytes::new()),
+            SstEpoch::Writer(0),
+        );
         for _ in 0..num_keys {
             let mut val = vec![0u8; val_bytes];
             rand.rng().fill_bytes(val.as_mut_slice());
@@ -273,6 +276,7 @@ impl CompactionExecuteBench {
             is_dest_last_run,
             retention_min_seq: Some(manifest.db_state().recent_snapshot_min_seq),
             ctx: None,
+            compactor_epoch: manifest.manifest().compactor_epoch,
         })
     }
 
@@ -314,6 +318,7 @@ impl CompactionExecuteBench {
             is_dest_last_run,
             retention_min_seq: Some(state.recent_snapshot_min_seq),
             ctx: None,
+            compactor_epoch: manifest.manifest().compactor_epoch,
         }
     }
 
