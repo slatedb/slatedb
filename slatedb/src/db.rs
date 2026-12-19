@@ -531,7 +531,11 @@ impl DbInner {
         // Reject a writer that lost its epoch during replay (#2225).
         self.memtable_flusher.refresh_manifest().await?;
 
-        let guard = self.state.read();
+        // Flush the last replay batch in the background so the next writer can skip it.
+        let mut guard = self.state.write();
+        if self.wal_enabled {
+            self.freeze_current_memtable_with_state_guard(&mut guard, current_memtable_wal_id);
+        }
         self.status_manager
             .report_memtable_segments(collect_touched_segments(&guard.view()));
 
@@ -2270,8 +2274,8 @@ mod tests {
     use crate::sst_iter::{SstIterator, SstIteratorOptions};
     use crate::tablestore::TableStoreKind;
     use crate::test_utils::{
-        assert_iterator, lookup_merge_operator_operands, GatedObjectStore,
-        OnDemandCompactionSchedulerSupplier, StringConcatMergeOperator,
+        lookup_merge_operator_operands, GatedObjectStore, OnDemandCompactionSchedulerSupplier,
+        StringConcatMergeOperator,
     };
     use crate::types::RowEntry;
     use crate::wal::slatedb::store::WalTableStore;
@@ -6390,7 +6394,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn test_restore_seq_number() {
         let fp_registry = Arc::new(FailPointRegistry::new());
         // Block L0 uploads so the data remains only in the WAL. The
@@ -6457,18 +6460,17 @@ mod tests {
             .await
             .unwrap();
 
-        let state = db_restored.inner.state.read();
-        let memtable = state.memtable();
-        let mut iter = memtable.table().iter();
-        assert_iterator(
-            &mut iter,
-            vec![
-                RowEntry::new_value(b"key1", b"val1", 1).with_create_ts(0),
-                RowEntry::new_value(b"key2", b"val2", 2).with_create_ts(0),
-                RowEntry::new_value(b"key3", b"val3", 3).with_create_ts(0),
-            ],
-        )
-        .await;
+        // Replay can publish the rows to L0 before the scan starts.
+        let mut iter = db_restored.scan(..).await.unwrap();
+        for seq in 1..=3 {
+            let entry = iter.next().await.unwrap().unwrap();
+            assert_eq!(entry.key, format!("key{seq}").as_bytes());
+            assert_eq!(entry.value, format!("val{seq}").as_bytes());
+            assert_eq!(entry.seq, seq);
+            assert_eq!(entry.create_ts, 0);
+            assert_eq!(entry.expire_ts, None);
+        }
+        assert!(iter.next().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -11275,6 +11277,58 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn wal_replay_should_stay_bounded_across_writer_handoffs() {
+        use crate::db_state::SstType;
+
+        let store = Arc::new(test_utils::RecordingObjectStore::new(Arc::new(
+            InMemory::new(),
+        )));
+        let path = Path::from("/tmp/wal_handoffs");
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let open = || Db::builder(path.clone(), store.clone()).with_settings(settings.clone());
+        let mut db = open().build().await.unwrap();
+        // A fresh open replays only its empty fence. Drain any queued work before checking L0.
+        db.inner
+            .flush_imm_memtables(FlushTarget::All)
+            .await
+            .unwrap();
+        let manifests = Arc::new(ManifestStore::new(&path, store.clone()));
+        let mut manifest = StoredManifest::load(manifests, Arc::new(DefaultSystemClock::new()))
+            .await
+            .unwrap();
+
+        assert!(manifest.db_state().tree.l0.is_empty());
+        assert_eq!(manifest.db_state().replay_after_wal_id, 0);
+
+        for key in 0..5u8 {
+            db.put([key], b"value").await.unwrap();
+            db.flush().await.unwrap();
+            let wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+            drop(db);
+
+            store.clear();
+            db = open().build().await.unwrap();
+            // Each WAL file, including an empty fence, requires one HEAD during replay.
+            let reads = store
+                .get_sst_types(true)
+                .into_iter()
+                .filter(|kind| *kind == Some(SstType::Wal))
+                .count();
+            // One data file and the new fence suffice after the first writer's initial fence.
+            assert!(reads <= 3, "handoff {key} read {reads} WAL files");
+            wait_for_manifest_condition(
+                &mut manifest,
+                |core| core.replay_after_wal_id >= wal_id,
+                Duration::from_secs(10),
+            )
+            .await;
+            assert_eq!(db.get([key]).await.unwrap().unwrap(), b"value".as_slice());
+        }
+        db.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_wal_replay_l0_boundary_does_not_skip_unflushed_replay_batches() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -12047,10 +12101,7 @@ mod tests {
         db.close().await.unwrap();
     }
 
-    /// WAL replay reconstructs segment state when the source process
-    /// dropped before flushing. After reopen, replayed entries land in
-    /// the memtable; a subsequent flush then publishes them as
-    /// per-segment L0 SSTs.
+    /// Replay reconstructs segments and publishes one L0 SST per segment.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_replay_reconstructs_segments_from_wal() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -12082,20 +12133,15 @@ mod tests {
             .await
             .unwrap();
         // Drop without close so entries stay in WAL only.
+        assert!(segment_prefixes(&source).is_empty());
         drop(source);
 
-        // Reopen — the manifest still has no segments at this point.
         let recovered = Db::builder(path, object_store)
             .with_settings(settings)
             .with_segment_extractor(extractor)
             .build()
             .await
             .unwrap();
-        assert!(
-            segment_prefixes(&recovered).is_empty(),
-            "replay should not stamp segments until the memtable flushes"
-        );
-        // Reads see the replayed data via the memtable.
         assert_eq!(
             recovered.get(b"aaa-1").await.unwrap().unwrap().as_ref(),
             b"v1"
@@ -12105,11 +12151,10 @@ mod tests {
             b"v2"
         );
 
-        // Force the memtable through, segments should appear.
+        // Wait for the background flush before checking the manifest.
         recovered
-            .flush_with_options(FlushOptions {
-                flush_type: FlushType::MemTable,
-            })
+            .inner
+            .flush_imm_memtables(FlushTarget::All)
             .await
             .unwrap();
         assert_eq!(
