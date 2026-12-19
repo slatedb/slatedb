@@ -641,7 +641,7 @@ mod tests {
     #[tokio::test]
     async fn should_continue_spawning_fetches_after_an_empty_wal() {
         let table_store = test_table_store();
-        let mut builder = table_store.table_builder();
+        let mut builder = table_store.table_builder(0);
         builder
             .add(RowEntry::new_value(b"key", b"value", 1))
             .await
@@ -805,7 +805,7 @@ mod tests {
             }
         }
         for (index, entries) in wal_entries.into_iter().enumerate() {
-            let mut builder = table_store.table_builder();
+            let mut builder = table_store.table_builder(0);
             for entry in entries {
                 builder.add(entry).await.unwrap();
             }
@@ -888,7 +888,7 @@ mod tests {
         let table_store = test_table_store();
         let mut handles = Vec::new();
         for wal_id in 1..=2 {
-            let mut builder = table_store.table_builder();
+            let mut builder = table_store.table_builder(0);
             builder
                 .add(RowEntry::new_value(
                     format!("key_{wal_id}").as_bytes(),

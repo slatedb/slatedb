@@ -7665,7 +7665,7 @@ mod tests {
 
         // 1. Seed the two committed WALs from issue #2225.
         for (id, key, value) in [(1, b"k1", b"v1"), (2, b"k2", b"v2")] {
-            let mut builder = wal_store.table_builder();
+            let mut builder = wal_store.table_builder(0);
             builder
                 .add(RowEntry::new_value(key, value, id))
                 .await
@@ -12622,7 +12622,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_should_encode_writer_epoch_in_wal_and_l0_ssts() {
+    async fn test_should_encode_creator_epoch_in_wal_l0_and_compacted_ssts() {
         let path = "/tmp/test_writer_epoch_in_ssts";
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
@@ -12678,46 +12678,56 @@ mod tests {
             path,
             TableStoreKind::Reader,
         );
-        let wal_epochs: Vec<Option<u64>> = {
+        let wal_epochs: Vec<Option<crate::manifest::SstEpoch>> = {
             let mut epochs = Vec::new();
             for meta in wal_store.list_wal_ssts(..).await.unwrap() {
                 if meta.metadata.size == 0 {
                     continue;
                 }
                 let handle = wal_store.open_sst(meta.id).await.unwrap();
-                epochs.push(handle.info.writer_epoch);
+                epochs.push(handle.info.epoch);
             }
             epochs
         };
-        assert_eq!(wal_epochs, vec![Some(1), Some(2)]);
+        assert_eq!(
+            wal_epochs,
+            vec![
+                Some(crate::manifest::SstEpoch::Writer(1)),
+                Some(crate::manifest::SstEpoch::Writer(2)),
+            ]
+        );
 
         // Check L0 SST metadata in the persisted manifest and SST footers.
         let sst_reader = crate::SstReader::new(path, object_store.clone(), None, None);
         let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
         let manifest = manifest_store.read_latest_manifest().await.unwrap();
         assert_eq!(manifest.l0().len(), 2);
-        assert_eq!(manifest.l0()[0].sst.info.writer_epoch, Some(2));
-        assert_eq!(manifest.l0()[1].sst.info.writer_epoch, Some(1));
         assert_eq!(
-            sst_reader
-                .open(manifest.l0()[0].sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            Some(2)
+            manifest.l0()[0].sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Writer(2))
         );
         assert_eq!(
-            sst_reader
-                .open(manifest.l0()[1].sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            Some(1)
+            manifest.l0()[1].sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Writer(1))
+        );
+        let l0_footer_0 = sst_reader
+            .open(manifest.l0()[0].sst.id.value())
+            .await
+            .unwrap();
+        assert_eq!(
+            l0_footer_0.info().epoch,
+            Some(crate::manifest::SstEpoch::Writer(2))
+        );
+        let l0_footer_1 = sst_reader
+            .open(manifest.l0()[1].sst.id.value())
+            .await
+            .unwrap();
+        assert_eq!(
+            l0_footer_1.info().epoch,
+            Some(crate::manifest::SstEpoch::Writer(1))
         );
 
-        // Compact L0s and check that compacted SSTs omit writer_epoch.
+        // Compact L0s under compactor epoch 1 and check compacted SST metadata.
         should_compact.store(true, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(30), async {
             while db2.manifest().compacted().is_empty() {
@@ -12729,17 +12739,79 @@ mod tests {
 
         let compacted_manifest = manifest_store.read_latest_manifest().await.unwrap();
         let sr_sst = &compacted_manifest.compacted()[0].sst_views()[0].sst;
-        assert_eq!(sr_sst.info.writer_epoch, None);
         assert_eq!(
-            sst_reader
-                .open(sr_sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            None
+            sr_sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Compactor(1))
         );
+        let sr_footer = sst_reader.open(sr_sst.id.value()).await.unwrap();
+        assert_eq!(
+            sr_footer.info().epoch,
+            Some(crate::manifest::SstEpoch::Compactor(1))
+        );
+        let first_sr_sst_id = sr_sst.id;
 
         db2.close().await.unwrap();
+
+        // Reopen with a new compactor (epoch 2) and compact again.
+        let should_compact_2 = Arc::new(AtomicBool::new(false));
+        let flag_2 = should_compact_2.clone();
+        let scheduler_2 = Arc::new(OnDemandCompactionSchedulerSupplier::new(Arc::new(
+            move |_state| flag_2.swap(false, Ordering::SeqCst),
+        )));
+        let db3 = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_compactor_builder(
+                CompactorBuilder::new(path, object_store.clone())
+                    .with_scheduler_supplier(scheduler_2)
+                    .with_options(fast_compactor_options()),
+            )
+            .build()
+            .await
+            .unwrap();
+        db3.put(b"k3", b"v3").await.unwrap();
+        db3.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+
+        should_compact_2.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let current = manifest_store.read_latest_manifest().await.unwrap();
+                if current
+                    .compacted()
+                    .iter()
+                    .flat_map(|sr| sr.sst_views().iter())
+                    .any(|v| v.sst.id != first_sr_sst_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second compaction did not land within timeout");
+
+        let compacted_manifest_2 = manifest_store.read_latest_manifest().await.unwrap();
+        let sr_sst_2 = compacted_manifest_2
+            .compacted()
+            .iter()
+            .flat_map(|sr| sr.sst_views().iter())
+            .find(|v| v.sst.id != first_sr_sst_id)
+            .expect("missing SST from second compaction")
+            .sst
+            .clone();
+        assert_eq!(
+            sr_sst_2.info.epoch,
+            Some(crate::manifest::SstEpoch::Compactor(2))
+        );
+        let sr_footer_2 = sst_reader.open(sr_sst_2.id.value()).await.unwrap();
+        assert_eq!(
+            sr_footer_2.info().epoch,
+            Some(crate::manifest::SstEpoch::Compactor(2))
+        );
+
+        db3.close().await.unwrap();
     }
 }

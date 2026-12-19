@@ -515,7 +515,7 @@ pub(crate) async fn seed_database(
 pub(crate) async fn build_test_sst(format: &SsTableFormat, num_blocks: usize) -> EncodedSsTable {
     let mut rng = rand::rng();
     let mut keygen = OrderedBytesGenerator::new_with_suffix(&[], &[0u8; 16]);
-    let mut encoded_sst_builder = format.table_builder();
+    let mut encoded_sst_builder = format.table_builder(crate::db_state::SstEpoch::Writer(0));
     while encoded_sst_builder.num_blocks() < num_blocks {
         let k = keygen.next();
         let mut val = BytesMut::with_capacity(32);
@@ -551,7 +551,11 @@ pub(crate) async fn write_ssts(
     }
 
     let mut output_ssts = Vec::new();
-    let mut writer = table_store.table_writer(SsTableId::from(Ulid::new()), Some(Bytes::new()));
+    let mut writer = table_store.table_writer(
+        SsTableId::from(Ulid::new()),
+        Some(Bytes::new()),
+        crate::db_state::SstEpoch::Writer(0),
+    );
     let mut bytes_written = 0usize;
 
     for (index, entry) in entries.iter().cloned().enumerate() {
@@ -564,7 +568,11 @@ pub(crate) async fn write_ssts(
             bytes_written = 0;
 
             if index + 1 < entries.len() {
-                writer = table_store.table_writer(SsTableId::from(Ulid::new()), Some(Bytes::new()));
+                writer = table_store.table_writer(
+                    SsTableId::from(Ulid::new()),
+                    Some(Bytes::new()),
+                    crate::db_state::SstEpoch::Writer(0),
+                );
             } else {
                 return output_ssts;
             }
