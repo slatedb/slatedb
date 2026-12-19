@@ -18,7 +18,10 @@ use slatedb::wal::{
     WalReader, WalRows, WalStatus, WalStatusListener, WalWriter, WriterInit, WriterInitResult,
     WriterManifest,
 };
-use slatedb::{Db, DbReader, DbReaderMode, GarbageCollectorBuilder, RowEntry, VersionedManifest};
+use slatedb::{
+    CloseReason, Db, DbReader, DbReaderMode, ErrorKind, GarbageCollectorBuilder, RowEntry,
+    VersionedManifest,
+};
 
 /// A deliberately small WAL implementation used to exercise the public pluggable-WAL API.
 /// Every call to `WalWriter::append` inserts one write batch under a new WAL file ID.
@@ -232,6 +235,52 @@ impl WriterInit for BTreeMapWal {
             replay_iterator,
             wal_writer: Box::new(BTreeMapWalWriter::new(self.clone())),
         })
+    }
+}
+
+/// Wraps a `BTreeMapWal` so that the writer it creates works normally until it is closed, and
+/// then fails.
+struct CloseFailingWal(BTreeMapWal);
+
+struct CloseFailingWalWriter {
+    inner: Box<dyn WalWriter>,
+}
+
+#[async_trait]
+impl WalWriter for CloseFailingWalWriter {
+    async fn append(&mut self, write_batch: &[RowEntry]) -> Result<(), WalError> {
+        self.inner.append(write_batch).await
+    }
+
+    async fn flush(&mut self) -> Result<WalFlushResult, WalError> {
+        self.inner.flush().await
+    }
+
+    fn observer(&self) -> Box<dyn WalObserver> {
+        self.inner.observer()
+    }
+
+    fn status(&self) -> Result<WalStatus, WalStatus> {
+        self.inner.status()
+    }
+
+    async fn close(&mut self) -> Result<(), WalError> {
+        self.inner.close().await?;
+        Err(WalError::Fenced)
+    }
+}
+
+#[async_trait]
+impl WriterInit for CloseFailingWal {
+    async fn fence_and_init(
+        &self,
+        manifest: &mut WriterManifest,
+    ) -> Result<WriterInitResult, WalError> {
+        let mut result = self.0.fence_and_init(manifest).await?;
+        result.wal_writer = Box::new(CloseFailingWalWriter {
+            inner: result.wal_writer,
+        });
+        Ok(result)
     }
 }
 
@@ -524,4 +573,26 @@ async fn custom_wal_clone_has_the_same_data() {
         Some(b"clone-value-2".as_slice())
     );
     close_without_memtable_flush(&clone_db).await;
+}
+
+#[tokio::test]
+async fn custom_wal_close_error_is_returned_from_db_close() {
+    let db = Db::builder("/custom-wal-close-error", Arc::new(InMemory::new()))
+        .with_settings(test_settings())
+        .with_wal_writer(Box::new(CloseFailingWal(BTreeMapWal::default())))
+        .build()
+        .await
+        .expect("failed to open database with custom WAL");
+    db.put(b"key", b"value").await.expect("put failed");
+
+    let result = db.close().await;
+
+    assert!(
+        matches!(
+            &result,
+            Err(error) if error.kind() == ErrorKind::Closed(CloseReason::Fenced)
+        ),
+        "expected close to return the WAL close error, got {:?}",
+        result
+    );
 }
