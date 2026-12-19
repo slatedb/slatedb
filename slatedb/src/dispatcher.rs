@@ -332,13 +332,14 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
     }
 
     /// Runs the full dispatcher lifecycle: [run] with panic catching, write to
-    /// `closed_result`, then [cleanup]. Returns the run error if there is one,
-    /// otherwise the cleanup error.
+    /// `closed_result`, then [cleanup]. Returns the run result. A cleanup error is
+    /// stored in `cleanup_result_cell`, unless an earlier one is already there.
     #[allow(clippy::panic)] // for failpoint
     async fn run_lifecycle(
         mut self,
         name: String,
         closed_result: Arc<dyn ClosedResultWriter>,
+        cleanup_result_cell: Arc<Mutex<Result<(), SlateDBError>>>,
         #[allow(unused_variables)] fp_registry: Arc<FailPointRegistry>,
     ) -> Result<(), SlateDBError> {
         // catch dispatcher panics using catch_unwind
@@ -367,15 +368,19 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
             .await;
         let (cleanup_result, cleanup_maybe_panic) =
             split_unwind_result(name.clone(), cleanup_unwind_result);
-        if let Err(ref err) = cleanup_result {
+        if let Err(err) = cleanup_result {
             error!(
                 "background task failed to clean up on shutdown [name={}, error={:?}, panic={:?}]",
                 name,
                 err,
                 cleanup_maybe_panic.map(|p| panic_string(&p))
             );
+            let mut first_cleanup_error = cleanup_result_cell.lock();
+            if first_cleanup_error.is_ok() {
+                *first_cleanup_error = Err(err);
+            }
         }
-        run_result.and(cleanup_result)
+        run_result
     }
 
     /// Tells the handler to clean up any resources.
@@ -642,6 +647,9 @@ pub(crate) struct MessageHandlerExecutor {
     tokens: SkipMap<String, CancellationToken>,
     /// A map of (task name, results) for dispatchers that have returned.
     results: Arc<SkipMap<String, WatchableOnceCell<Result<(), SlateDBError>>>>,
+    /// A map of (task name, first cleanup error) for each dispatcher group. Kept apart
+    /// from `results` so that a cleanup error does not fail the other tasks.
+    cleanup_results: SkipMap<String, Arc<Mutex<Result<(), SlateDBError>>>>,
     /// A wrapper that stores the final result of the database lifecycle and
     /// auto-reports the close reason. Ok(()) indicates a clean shutdown; Err(e)
     /// indicates an error.
@@ -674,6 +682,7 @@ impl MessageHandlerExecutor {
             clock,
             tokens: SkipMap::new(),
             results: Arc::new(SkipMap::new()),
+            cleanup_results: SkipMap::new(),
             fp_registry: Arc::new(FailPointRegistry::new()),
         }
     }
@@ -732,6 +741,7 @@ impl MessageHandlerExecutor {
     ) -> Result<(), SlateDBError> {
         assert!(!handlers.is_empty(), "handlers must not be empty");
         let token = CancellationToken::new();
+        let cleanup_result = Arc::new(Mutex::new(Ok(())));
         let mut futures = Vec::with_capacity(handlers.len());
 
         for (group_index, handler) in handlers.into_iter().enumerate() {
@@ -741,6 +751,7 @@ impl MessageHandlerExecutor {
             let future = dispatcher.run_lifecycle(
                 name.clone(),
                 self.closed_result.clone(),
+                cleanup_result.clone(),
                 self.fp_registry.clone(),
             );
             futures.push(MessageHandlerFuture {
@@ -758,6 +769,7 @@ impl MessageHandlerExecutor {
                 return Err(SlateDBError::BackgroundTaskExists(name));
             }
             task_definitions.extend(futures);
+            self.cleanup_results.insert(name, cleanup_result);
             Ok(())
         } else {
             Err(SlateDBError::BackgroundTaskExecutorStarted)
@@ -855,6 +867,20 @@ impl MessageHandlerExecutor {
     pub(crate) async fn shutdown_task(&self, name: &str) -> Result<(), SlateDBError> {
         self.cancel_task(name);
         self.join_task(name).await
+    }
+
+    /// Returns the first error that a task's cleanup returned, if any. Call it after
+    /// [MessageHandlerExecutor::shutdown_task] or [MessageHandlerExecutor::join_task],
+    /// when the cleanup has finished.
+    ///
+    /// ## Arguments
+    ///
+    /// * `name`: The name of the task.
+    pub(crate) fn cleanup_result(&self, name: &str) -> Result<(), SlateDBError> {
+        match self.cleanup_results.get(name) {
+            Some(entry) => entry.value().lock().clone(),
+            None => Ok(()),
+        }
     }
 
     /// Removes a task that may not have started yet, or cancels a running task and waits for it to
