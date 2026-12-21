@@ -2271,7 +2271,7 @@ mod tests {
     use crate::tablestore::TableStoreKind;
     use crate::test_utils::{
         assert_iterator, lookup_merge_operator_operands, GatedObjectStore,
-        OnDemandCompactionSchedulerSupplier, StringConcatMergeOperator,
+        OnDemandCompactionSchedulerSupplier, RecordingObjectStore, StringConcatMergeOperator,
     };
     use crate::types::RowEntry;
     use crate::wal::slatedb::store::WalTableStore;
@@ -4330,54 +4330,145 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    const BACKGROUND_TASKS_DB_PATH: &str = "/tmp/test_idle_db_reports_no_object_store_errors";
+
     // Regression test for https://github.com/slatedb/slatedb/issues/2308.
     #[tokio::test]
-    async fn test_idle_db_reports_no_object_store_errors() {
+    async fn test_idle_db_reports_no_object_store_errors_without_boundaries() {
         // given:
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
-        let path = "/tmp/test_idle_db_reports_no_object_store_errors";
-        // GC writes this boundary, and every manifest poll then reads it back unchanged.
-        let boundary = Path::from(format!("{path}/gc/manifest.boundary"));
-        object_store.put(&boundary, "0".into()).await.unwrap();
-        let db = Db::builder(path, object_store)
-            .with_settings(test_db_options(0, 1024, None))
-            .with_metrics_recorder(metrics_recorder.clone())
-            .build()
-            .await
-            .unwrap();
-        let gets = || {
-            let labels = object_store_labels("db", "main", "get", "get");
-            lookup_metric_with_labels(&metrics_recorder, OBJECT_STORE_REQUEST_COUNT, &labels)
-                .unwrap_or(0)
-        };
+        let fixture = BackgroundTasksFixture::open(object_store).await;
 
         // when:
-        let gets_at_open = gets();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while gets() < gets_at_open + 10 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the background manifest polls did not run within timeout");
+        fixture.wait_for_background_polls().await;
 
         // then:
-        let errors: u64 = metrics_recorder
-            .snapshot()
-            .by_name(OBJECT_STORE_ERROR_COUNT)
-            .iter()
-            .map(|metric| match metric.value {
-                MetricValue::Counter(count) => count,
-                ref other => panic!("expected counter metric, got {other:?}"),
-            })
-            .sum();
         assert_eq!(
-            errors, 0,
-            "an answer that the DB expects, like a NotFound on the next manifest or a \
-             NotModified on an unchanged GC boundary, is not an object store error"
+            fixture.object_store_errors(),
+            0,
+            "a NotFound on a missing GC boundary or on the next manifest is not an object store \
+             error"
         );
-        db.close().await.unwrap();
+        fixture.close().await;
+    }
+
+    // Regression test for https://github.com/slatedb/slatedb/issues/2308.
+    #[tokio::test]
+    async fn test_idle_db_reports_no_object_store_errors_with_boundaries() {
+        // given:
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        // GC writes these boundaries, and every poll then reads them back unchanged.
+        for name in ["manifest", "compactions"] {
+            let boundary = Path::from(format!("{BACKGROUND_TASKS_DB_PATH}/gc/{name}.boundary"));
+            object_store.put(&boundary, "0".into()).await.unwrap();
+        }
+        let fixture = BackgroundTasksFixture::open(object_store).await;
+
+        // when:
+        fixture.wait_for_background_polls().await;
+
+        // then:
+        assert_eq!(
+            fixture.object_store_errors(),
+            0,
+            "a NotModified on an unchanged GC boundary is not an object store error"
+        );
+        fixture.close().await;
+    }
+
+    /// A DB at [`BACKGROUND_TASKS_DB_PATH`] that runs the compactor and GC. It records the object
+    /// store calls and the metrics.
+    struct BackgroundTasksFixture {
+        db: Db,
+        recording: Arc<RecordingObjectStore>,
+        metrics_recorder: Arc<DefaultMetricsRecorder>,
+    }
+
+    impl BackgroundTasksFixture {
+        async fn open(object_store: Arc<dyn ObjectStore>) -> Self {
+            let recording = Arc::new(RecordingObjectStore::new(object_store));
+            let object_store: Arc<dyn ObjectStore> = recording.clone();
+            let metrics_recorder = Arc::new(DefaultMetricsRecorder::new());
+            // GC runs often, but with the default min_age it deletes nothing. So it never writes
+            // a boundary, and a missing boundary stays missing.
+            let fast_gc = GarbageCollectorDirectoryOptions {
+                interval: Some(Duration::from_millis(100)),
+                ..Default::default()
+            };
+            let settings = Settings {
+                garbage_collector_options: Some(GarbageCollectorOptions {
+                    manifest_options: Some(fast_gc),
+                    wal_options: Some(fast_gc),
+                    compacted_options: Some(fast_gc),
+                    compactions_options: Some(fast_gc),
+                    ..Default::default()
+                }),
+                ..test_db_options(0, 1024, Some(fast_compactor_options()))
+            };
+            let db = Db::builder(BACKGROUND_TASKS_DB_PATH, object_store)
+                .with_settings(settings)
+                .with_metrics_recorder(metrics_recorder.clone())
+                .build()
+                .await
+                .unwrap();
+            Self {
+                db,
+                recording,
+                metrics_recorder,
+            }
+        }
+
+        /// Waits until each GC boundary has 2 more reads, and GC has 1 more LIST, than at the
+        /// call.
+        async fn wait_for_background_polls(&self) {
+            let manifest_reads = self.boundary_reads("manifest");
+            let compactions_reads = self.boundary_reads("compactions");
+            let gc_lists = self.gc_lists();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.boundary_reads("manifest") < manifest_reads + 2
+                    || self.boundary_reads("compactions") < compactions_reads + 2
+                    || self.gc_lists() <= gc_lists
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the background polls and GC did not run within timeout");
+        }
+
+        /// Adds up the object store errors of all components.
+        fn object_store_errors(&self) -> u64 {
+            self.metrics_recorder
+                .snapshot()
+                .by_name(OBJECT_STORE_ERROR_COUNT)
+                .iter()
+                .map(|metric| match metric.value {
+                    MetricValue::Counter(count) => count,
+                    ref other => panic!("expected counter metric, got {other:?}"),
+                })
+                .sum()
+        }
+
+        async fn close(self) {
+            self.db.close().await.unwrap();
+        }
+
+        /// Counts the GETs of the GC boundary `name`. The DB, the compactor and GC read a boundary
+        /// each time they load the manifest or the compactions.
+        fn boundary_reads(&self, name: &str) -> usize {
+            let boundary = Path::from(format!("{BACKGROUND_TASKS_DB_PATH}/gc/{name}.boundary"));
+            self.recording
+                .get_locations(false)
+                .iter()
+                .filter(|location| **location == boundary)
+                .count()
+        }
+
+        fn gc_lists(&self) -> i64 {
+            let labels = object_store_labels("gc", "main", "get", "list");
+            lookup_metric_with_labels(&self.metrics_recorder, OBJECT_STORE_REQUEST_COUNT, &labels)
+                .unwrap_or(0)
+        }
     }
 
     async fn build_database_from_table(

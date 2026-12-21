@@ -1785,11 +1785,13 @@ mod tests {
 }
 
 /// One object store call observed by [`RecordingObjectStore`], with the
-/// `TableStoreKind` / `SstType` / `RetryReason` tags it carried, and whether
-/// a get carried the [`ExpectedNotFound`] marker.
+/// `TableStoreKind` / `SstType` / `RetryReason` tags it carried. For a get,
+/// it also has the location and whether the get carried the
+/// [`ExpectedNotFound`] marker.
 #[derive(Clone, Debug)]
 pub(crate) enum RecordedCall {
     Get {
+        location: Path,
         head: bool,
         range: Option<GetRange>,
         kind: Option<TableStoreKind>,
@@ -1828,6 +1830,19 @@ impl RecordingObjectStore {
 
     pub(crate) fn clear(&self) {
         self.calls.lock().clear();
+    }
+
+    pub(crate) fn get_locations(&self, head: bool) -> Vec<Path> {
+        self.calls
+            .lock()
+            .iter()
+            .filter_map(|c| match c {
+                RecordedCall::Get {
+                    head: h, location, ..
+                } if *h == head => Some(location.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn get_kinds(&self, head: bool) -> Vec<Option<TableStoreKind>> {
@@ -1962,6 +1977,7 @@ impl ObjectStore for RecordingObjectStore {
     ) -> object_store::Result<GetResult> {
         let tag = ObjectStoreCallTag::from_extensions(&options.extensions);
         self.calls.lock().push(RecordedCall::Get {
+            location: location.clone(),
             head: options.head,
             range: options.range.clone(),
             kind: tag.as_ref().map(|t| t.kind),
