@@ -952,6 +952,17 @@ impl DbState {
         modifier.finish();
         result
     }
+
+    /// Like [`Self::modify`], but discards every change when `fun` fails.
+    pub(crate) fn try_modify<F, R, E>(&mut self, fun: F) -> Result<R, E>
+    where
+        F: FnOnce(&mut StateModifier<'_>) -> Result<R, E>,
+    {
+        let mut modifier = StateModifier::new(self);
+        let result = fun(&mut modifier)?;
+        modifier.finish();
+        Ok(result)
+    }
 }
 
 pub(crate) struct StateModifier<'a> {

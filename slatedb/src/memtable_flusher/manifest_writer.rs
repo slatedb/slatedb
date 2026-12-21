@@ -664,7 +664,9 @@ impl ManifestWriterHandler {
     fn apply_uploaded_state(&self, staged_batch: &[UploadedMemtable]) -> Result<(), SlateDBError> {
         let segmented = self.db.segment_extractor.is_some();
         let mut guard = self.db.state.write();
-        let manifest = guard.modify(|modifier| {
+        // A failed batch must leave the state untouched: shutdown still writes
+        // the manifest, and a half-applied batch would duplicate WAL replay.
+        let manifest = guard.try_modify(|modifier| {
             for uploaded in staged_batch {
                 let uploaded_tracker = uploaded.imm_memtable.sequence_tracker();
                 let popped = modifier

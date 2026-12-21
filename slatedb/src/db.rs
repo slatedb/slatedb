@@ -12207,6 +12207,76 @@ mod tests {
         recovered.close().await.unwrap();
     }
 
+    /// A flush that the manifest rejects must leave nothing behind. Here a
+    /// bad deploy nests `z/sub/` under the persisted `z/` segment, so the
+    /// replayed batch's `a/` SST must not reach the manifest: the batch is
+    /// still in the WAL, and replaying it on top would apply the merge twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_rejected_flush_does_not_persist_partial_manifest() {
+        struct TwoByteExtractor {
+            nest_z_sub: bool,
+        }
+        impl PrefixExtractor for TwoByteExtractor {
+            fn name(&self) -> &str {
+                "two-byte"
+            }
+            fn prefix_len(&self, target: &crate::PrefixTarget) -> Option<usize> {
+                let key = match target {
+                    crate::PrefixTarget::Point(k) | crate::PrefixTarget::Prefix(k) => k,
+                };
+                if self.nest_z_sub && key.starts_with(b"z/sub/") {
+                    Some(6)
+                } else {
+                    (key.len() >= 2).then_some(2)
+                }
+            }
+        }
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "/tmp/test_rejected_flush_partial_manifest";
+        let mut settings = test_db_options(0, 16 * 1024, None);
+        settings.flush_interval = None;
+        let open = |nest_z_sub| {
+            Db::builder(path, object_store.clone())
+                .with_settings(settings.clone())
+                .with_merge_operator(Arc::new(StringConcatMergeOperator))
+                .with_segment_extractor(Arc::new(TwoByteExtractor { nest_z_sub }))
+                .build()
+        };
+        let flush_memtable = FlushOptions {
+            flush_type: FlushType::MemTable,
+        };
+
+        // Persist segment "z/", then leave one batch in the WAL only.
+        let db = open(false).await.unwrap();
+        db.put(b"z/1", b"init").await.unwrap();
+        db.flush_with_options(flush_memtable.clone()).await.unwrap();
+        let mut batch = WriteBatch::new();
+        batch.merge(b"a/1", b"X");
+        batch.put(b"z/sub/2", b"v");
+        db.write(batch).await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::Wal,
+        })
+        .await
+        .unwrap();
+        drop(db);
+
+        // The bad deploy replays the batch and fails to flush it.
+        let db = open(true).await.unwrap();
+        db.flush_with_options(flush_memtable.clone())
+            .await
+            .unwrap_err();
+        let _ = db.close().await;
+
+        // Roll back: the batch is replayed from the WAL exactly once.
+        let db = open(false).await.unwrap();
+        assert_eq!(db.get(b"a/1").await.unwrap().unwrap().as_ref(), b"X");
+        db.flush_with_options(flush_memtable).await.unwrap();
+        assert_eq!(db.get(b"a/1").await.unwrap().unwrap().as_ref(), b"X");
+        db.close().await.unwrap();
+    }
+
     /// A timeseries-style workload: hot writes to a "current" segment
     /// interleaved with occasional backfill into an "older" one. Both
     /// segments end up correctly populated and reads succeed.
