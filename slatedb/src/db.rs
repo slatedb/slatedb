@@ -533,9 +533,7 @@ impl DbInner {
 
         // Flush the last replay batch in the background so the next writer can skip it.
         let mut guard = self.state.write();
-        if self.wal_enabled {
-            self.freeze_current_memtable_with_state_guard(&mut guard, current_memtable_wal_id);
-        }
+        self.freeze_current_memtable_with_state_guard(&mut guard, current_memtable_wal_id);
         self.status_manager
             .report_memtable_segments(collect_touched_segments(&guard.view()));
 
@@ -11274,6 +11272,51 @@ mod tests {
             "expected segment_max_l0_sst_count to track the largest tree, got {:?}",
             segment_max
         );
+        db.close().await.unwrap();
+    }
+
+    #[cfg(feature = "wal_disable")]
+    #[tokio::test]
+    async fn should_flush_replayed_wal_tail_when_reopening_with_wal_disabled() {
+        let store = Arc::new(InMemory::new());
+        let open = |wal_enabled| {
+            let mut settings = test_db_options(0, 16 * 1024, None);
+            settings.wal_enabled = wal_enabled;
+            settings.flush_interval = None;
+            Db::builder("/tmp/wal_disabled_handoff", store.clone()).with_settings(settings)
+        };
+
+        let empty = open(false).build().await.unwrap();
+        empty
+            .inner
+            .flush_imm_memtables(FlushTarget::All)
+            .await
+            .unwrap();
+        assert!(empty.inner.manifest().core().tree.l0.is_empty());
+        empty.close().await.unwrap();
+
+        let writer = open(true).build().await.unwrap();
+        writer.put(b"key", b"value").await.unwrap();
+        writer.flush().await.unwrap();
+        let wal_id = writer
+            .inner
+            .wal_observer
+            .status()
+            .unwrap()
+            .last_flushed_wal_id;
+        assert!(writer.inner.manifest().core().tree.l0.is_empty());
+        drop(writer);
+
+        let db = open(false).build().await.unwrap();
+        // Drain only immutable memtables so the test cannot freeze the replayed tail itself.
+        db.inner
+            .flush_imm_memtables(FlushTarget::All)
+            .await
+            .unwrap();
+        let manifest = db.inner.manifest();
+        assert_eq!(manifest.core().tree.l0.len(), 1);
+        assert!(manifest.core().replay_after_wal_id >= wal_id);
+        assert_eq!(db.get(b"key").await.unwrap().unwrap(), b"value".as_slice());
         db.close().await.unwrap();
     }
 
