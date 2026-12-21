@@ -21,6 +21,7 @@ use slatedb_common::metrics::{CounterFn, MetricsRecorderHelper};
 use crate::checkpoint::CheckpointRequest;
 use crate::config::CheckpointOptions;
 use crate::db::DbInner;
+use crate::db_stats::WaitTimer;
 use crate::dispatcher::MessageHandler;
 use crate::error::SlateDBError;
 use crate::mem_table::ImmutableMemtable;
@@ -130,6 +131,7 @@ pub(super) struct FlushTracker {
     l0_stall_tx: watch::Sender<u64>,
     /// Number of stalls started so far; the source of stall ids.
     l0_stalls: u64,
+    l0_stall_timer: Option<WaitTimer>,
 }
 
 impl FlushTracker {
@@ -148,6 +150,7 @@ impl FlushTracker {
             stats,
             l0_stall_tx,
             l0_stalls: 0,
+            l0_stall_timer: None,
         }
     }
 }
@@ -340,7 +343,7 @@ impl FlushTracker {
     /// that clears and restarts between two reads is still seen as new.
     fn set_l0_stalled(&mut self, stalled: bool) {
         let l0_stalls = &mut self.l0_stalls;
-        self.l0_stall_tx.send_if_modified(|state| {
+        let changed = self.l0_stall_tx.send_if_modified(|state| {
             if stalled == (*state != 0) {
                 return false;
             }
@@ -352,6 +355,14 @@ impl FlushTracker {
             };
             true
         });
+        if changed {
+            self.l0_stall_timer = stalled.then(|| {
+                WaitTimer::start(
+                    &self.inner.system_clock,
+                    &self.inner.db_stats.l0_stall_duration_seconds,
+                )
+            });
+        }
     }
 
     fn dispatch_ready_memtables(&mut self) -> Result<(), SlateDBError> {
@@ -575,7 +586,8 @@ mod tests {
         FilterFormat, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstType,
     };
     use crate::db_stats::{
-        L0_STALL_COUNT, L0_STALL_TYPE_LABEL, L0_STALL_TYPE_NUM_SSTS, L0_STALL_TYPE_NUM_SSTS_PER_KEY,
+        wait_stats, L0_STALL_COUNT, L0_STALL_DURATION_SECONDS, L0_STALL_TYPE_LABEL,
+        L0_STALL_TYPE_NUM_SSTS, L0_STALL_TYPE_NUM_SSTS_PER_KEY,
     };
     use crate::db_status::{ClosedResultWriter, DbStatusManager};
     use crate::error::SlateDBError;
@@ -1322,6 +1334,8 @@ mod tests {
             Arc::new(DefaultSystemClock::new()),
         )
         .await;
+        let stalls = || wait_stats(&metrics_recorder, L0_STALL_DURATION_SECONDS);
+        assert_eq!(stalls(), (0, 0.0));
         set_local_l0_len(&harness, 1);
         set_remote_l0_len(&harness.path, Arc::clone(&harness.object_store), 1).await;
         let path = harness.path.clone();
@@ -1352,6 +1366,7 @@ mod tests {
             Some(0)
         );
 
+        assert_eq!(stalls(), (0, 0.0));
         {
             let mut guard = flusher.inner.state.write();
             guard.modify(|modifier| {
@@ -1367,6 +1382,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.durable_seq, 1);
+        let (count, seconds) = stalls();
+        assert_eq!(count, 1);
+        assert!(seconds > 0.0);
 
         flusher.shutdown().await;
     }

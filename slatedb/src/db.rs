@@ -54,7 +54,7 @@ use crate::db_common::extract_segment_prefix;
 use crate::db_iter::{DbIterator, DbRecencyIterator};
 use crate::db_snapshot::DbSnapshot;
 use crate::db_state::{collect_touched_segments, DbState, SsTableHandle, SsTableId};
-use crate::db_stats::DbStats;
+use crate::db_stats::{DbStats, WaitTimer};
 use crate::error::SlateDBError;
 use crate::manifest::{Manifest, VersionedManifest};
 use crate::mem_table::KVTableMetadata;
@@ -378,6 +378,8 @@ impl DbInner {
                     }
                 };
 
+                let _wait =
+                    WaitTimer::start(&self.system_clock, &self.db_stats.backpressure_wait_seconds);
                 tokio::select! {
                     biased;
 
@@ -5864,6 +5866,16 @@ mod tests {
             .unwrap();
         assert!(!db.inner.state.read().state().imm_memtable.is_empty());
 
+        // Flush the WAL first so only the paused upload can block the waiter.
+        db.flush().await.unwrap();
+        let waits = || {
+            crate::db_stats::wait_stats(
+                &metrics_recorder,
+                crate::db_stats::BACKPRESSURE_WAIT_SECONDS,
+            )
+        };
+        assert_eq!(waits(), (0, 0.0));
+
         // Start backpressure on a cloned inner handle. This parks the task on
         // the same wait path used by writers before they enqueue a batch.
         let inner = db.inner.clone();
@@ -5914,6 +5926,9 @@ mod tests {
             "expected fenced error, got {:?}",
             backpressure_result
         );
+        let (count, seconds) = waits();
+        assert_eq!(count, 1);
+        assert!(seconds > 0.0);
     }
 
     #[tokio::test]
