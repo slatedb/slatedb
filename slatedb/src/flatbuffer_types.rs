@@ -107,12 +107,11 @@ impl FlatBufferSsTableInfoCodec {
             (None, Some(e)) => Some(SstEpoch::Compactor(e)),
             (None, None) => None,
             (Some(writer_epoch), Some(compactor_epoch)) => {
-                warn!(
-                    "SST info sets both writer_epoch and compactor_epoch; \
-                     preferring writer_epoch [writer_epoch={}, compactor_epoch={}]",
+                unreachable!(
+                    "SST info sets both writer_epoch and compactor_epoch \
+                     [writer_epoch={}, compactor_epoch={}]",
                     writer_epoch, compactor_epoch
-                );
-                Some(SstEpoch::Writer(writer_epoch))
+                )
             }
         };
 
@@ -2338,7 +2337,8 @@ mod tests {
     }
 
     #[test]
-    fn test_should_prefer_writer_epoch_when_both_fields_set() {
+    #[should_panic(expected = "SST info sets both writer_epoch and compactor_epoch")]
+    fn test_should_panic_when_both_epoch_fields_set() {
         use super::root_generated::SsTableInfoBuilder;
         use crate::db_state::SsTableInfoCodec;
 
@@ -2353,9 +2353,7 @@ mod tests {
         let bytes = Bytes::copy_from_slice(fbb.finished_data());
 
         let codec = super::FlatBufferSsTableInfoCodec {};
-        let decoded = codec.decode(&bytes).unwrap();
-
-        assert_eq!(decoded.epoch, Some(SstEpoch::Writer(1)));
+        let _ = codec.decode(&bytes);
     }
 
     #[test]
