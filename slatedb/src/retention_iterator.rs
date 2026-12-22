@@ -277,13 +277,11 @@ impl RetentionBuffer {
         debug_assert!(!self.processed && self.next.is_none());
         let previous_seq = std::mem::replace(&mut self.last_input_seq, entry.seq);
         if let Some(last) = self.current_versions.last_mut() {
-            match last.key.cmp(&entry.key) {
-                Ordering::Less => {
-                    self.next = Some(entry);
-                    return;
-                }
-                Ordering::Equal => {}
-                Ordering::Greater => panic!("keys must be in ascending order"),
+            let order = last.key.cmp(&entry.key);
+            assert_ne!(order, Ordering::Greater, "keys must be in ascending order");
+            if order == Ordering::Less {
+                self.next = Some(entry);
+                return;
             }
             assert!(
                 previous_seq >= entry.seq,
