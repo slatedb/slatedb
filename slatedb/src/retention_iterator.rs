@@ -1,4 +1,5 @@
 use smallvec::SmallVec;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use crate::error::SlateDBError;
@@ -276,10 +277,13 @@ impl RetentionBuffer {
         debug_assert!(!self.processed && self.next.is_none());
         let previous_seq = std::mem::replace(&mut self.last_input_seq, entry.seq);
         if let Some(last) = self.current_versions.last_mut() {
-            assert!(last.key <= entry.key, "keys must be in ascending order");
-            if last.key != entry.key {
-                self.next = Some(entry);
-                return;
+            match last.key.cmp(&entry.key) {
+                Ordering::Less => {
+                    self.next = Some(entry);
+                    return;
+                }
+                Ordering::Equal => {}
+                Ordering::Greater => panic!("keys must be in ascending order"),
             }
             assert!(
                 previous_seq >= entry.seq,
