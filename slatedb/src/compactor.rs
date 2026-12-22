@@ -5614,6 +5614,7 @@ mod tests {
                     is_dest_last_run,
                     retention_min_seq: None,
                     ctx: compaction.ctx().cloned(),
+                    compactor_epoch: manifest.compactor_epoch(),
                 };
 
                 self.real_executor.start_compaction_job(args);

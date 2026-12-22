@@ -417,7 +417,7 @@ mod tests {
         wal_store.write_wal_fence(1.into()).await.unwrap();
 
         let row = RowEntry::new_value(b"key", b"value", 1);
-        let mut builder = wal_store.table_builder();
+        let mut builder = wal_store.table_builder(0);
         builder.add(row.clone()).await.unwrap();
         let encoded_sst = builder.build().await.unwrap();
         wal_store.write_sst(2.into(), &encoded_sst).await.unwrap();
@@ -547,7 +547,7 @@ mod tests {
             table_store.estimate_encoded_size_compacted(1, single_row_size) + 1;
 
         for (wal_id, entries) in wal_entries.into_iter().enumerate() {
-            let mut builder = wal_store.table_builder();
+            let mut builder = wal_store.table_builder(0);
             for entry in entries {
                 builder.add(entry).await.unwrap();
             }
@@ -615,7 +615,7 @@ mod tests {
             table_store.estimate_encoded_size_compacted(1, entries[0].estimated_size());
 
         // Use the real WAL SST builder so the fixture matches WAL flushes.
-        let mut builder = wal_store.table_builder();
+        let mut builder = wal_store.table_builder(0);
         for entry in entries {
             builder.add(entry).await.unwrap();
         }
@@ -672,7 +672,7 @@ mod tests {
 
         // Use the real WAL SST builder so replay sees the same entry order as a
         // flushed WAL.
-        let mut builder = wal_store.table_builder();
+        let mut builder = wal_store.table_builder(0);
         for entry in entries {
             builder.add(entry).await.unwrap();
         }
@@ -883,7 +883,7 @@ mod tests {
         max_entries: usize,
         wal_store: Arc<WalTableStore>,
     ) -> Result<u64, SlateDBError> {
-        let mut builder = wal_store.table_builder();
+        let mut builder = wal_store.table_builder(0);
         let mut next_seq = next_seq;
         let end_seq = next_seq + (max_entries as u64);
         while next_seq < end_seq {

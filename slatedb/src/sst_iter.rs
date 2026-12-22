@@ -2380,7 +2380,11 @@ mod tests {
         mut key_gen: OrderedBytesGenerator,
         mut val_gen: OrderedBytesGenerator,
     ) -> (SsTableView, usize) {
-        let mut writer = ts.table_writer(test_sst_id(0), Some(Bytes::new()));
+        let mut writer = ts.table_writer(
+            test_sst_id(0),
+            Some(Bytes::new()),
+            crate::db_state::SstEpoch::Writer(0),
+        );
         let mut nkeys = 0usize;
         while writer.blocks_written() < n {
             let entry = RowEntry::new_value(key_gen.next().as_ref(), val_gen.next().as_ref(), 0);
@@ -3161,7 +3165,11 @@ mod tests {
             BlockCachePolicy::default(),
         ));
 
-        let mut writer = table_store.table_writer(test_sst_id(0), Some(Bytes::new()));
+        let mut writer = table_store.table_writer(
+            test_sst_id(0),
+            Some(Bytes::new()),
+            crate::db_state::SstEpoch::Writer(0),
+        );
         writer
             .add(RowEntry::new_value(b"key_a", b"value_100", 100))
             .await
@@ -3261,7 +3269,11 @@ mod tests {
 
         // Keys spaced by 10: key_000, key_010, key_020, ..., key_190.
         // Gaps like key_035 don't exist.
-        let mut writer = table_store.table_writer(test_sst_id(0), Some(Bytes::new()));
+        let mut writer = table_store.table_writer(
+            test_sst_id(0),
+            Some(Bytes::new()),
+            crate::db_state::SstEpoch::Writer(0),
+        );
         for i in 0..20 {
             let key = format!("key_{:03}", i * 10);
             let val = format!("val_{:03}", i * 10);

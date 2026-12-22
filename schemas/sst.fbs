@@ -65,6 +65,9 @@ table SsTableInfo {
 
     // Writer epoch that created this SST. Null for compacted SSTs and older SSTs.
     writer_epoch: ulong = null;
+
+    // Compactor epoch when the worker claimed the compaction job. Null for writer and older SSTs.
+    compactor_epoch: ulong = null;
 }
 
 // Per-block statistics.

@@ -21,7 +21,9 @@ use uuid::Uuid;
 pub(crate) mod invariants;
 pub(crate) mod store;
 
-pub use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView};
+pub use crate::db_state::{
+    SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstEpoch,
+};
 
 /// The per-source trees a union merges into each segment, keyed by segment
 /// prefix and ordered within a segment by that segment's start key.

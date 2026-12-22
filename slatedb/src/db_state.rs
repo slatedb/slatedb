@@ -555,6 +555,15 @@ pub enum FilterFormat {
     Composite,
 }
 
+/// Epoch of the fenced actor associated with an SST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum SstEpoch {
+    /// Epoch of the writer that created a WAL or L0 SST.
+    Writer(u64),
+    /// Compactor epoch when the worker claimed the compaction job.
+    Compactor(u64),
+}
+
 /// Metadata information about an SSTable. See [`crate::sst_builder::EncodedSsTableBuilder`] for
 /// more information on the format of the SSTable and its metadata.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -585,8 +594,8 @@ pub struct SsTableInfo {
     pub stats_len: u64,
     /// Filter block format.
     pub filter_format: FilterFormat,
-    /// Writer epoch that created this SST, if set.
-    pub writer_epoch: Option<u64>,
+    /// Epoch of the writer or compactor associated with this SST, if set.
+    pub epoch: Option<SstEpoch>,
 }
 
 impl SsTableInfo {

@@ -3302,7 +3302,7 @@ mod tests {
         wal_id: u64,
         entries: Vec<RowEntry>,
     ) -> Result<(), SlateDBError> {
-        let mut builder = wal_store.table_builder();
+        let mut builder = wal_store.table_builder(0);
         for entry in entries {
             builder.add(entry).await?;
         }

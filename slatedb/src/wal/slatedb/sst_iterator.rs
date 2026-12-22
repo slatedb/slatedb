@@ -292,7 +292,7 @@ mod tests {
         rows: &[RowEntry],
     ) -> WalFileHandle {
         let mut builder =
-            EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}));
+            EncodedWalSsTableBuilder::new(32, Box::new(FlatBufferSsTableInfoCodec {}), 0);
         for row in rows.iter().cloned() {
             builder.add(row).await.unwrap();
         }

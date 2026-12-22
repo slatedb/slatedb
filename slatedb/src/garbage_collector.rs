@@ -958,7 +958,7 @@ mod tests {
         wal_store: Arc<WalTableStore>,
         wal_id: WalFileId,
     ) -> Result<(), SlateDBError> {
-        let mut sst = wal_store.table_builder();
+        let mut sst = wal_store.table_builder(0);
         sst.add(RowEntry::new_value(b"key", b"value", 0)).await?;
         let table = sst.build().await?;
         wal_store.write_sst(wal_id, &table).await?;

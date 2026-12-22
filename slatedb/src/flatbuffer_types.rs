@@ -15,7 +15,7 @@ use crate::compactor_state::{
     CompactionSpec as CompactorCompactionSpec, CompactionStatus,
     Compactions as CompactorCompactions, SourceId,
 };
-use crate::db_state::{self, FilterFormat, SsTableInfo, SsTableInfoCodec, SstType};
+use crate::db_state::{self, FilterFormat, SsTableInfo, SsTableInfoCodec, SstEpoch, SstType};
 use crate::db_state::{SsTableHandle, SsTableView};
 use crate::subcompaction::{Subcompaction as CompactorSubcompaction, SubcompactionStatus};
 
@@ -102,6 +102,20 @@ impl FlatBufferSsTableInfoCodec {
             .last_entry()
             .map(|entry| Bytes::copy_from_slice(entry.bytes()));
 
+        let epoch = match (info.writer_epoch(), info.compactor_epoch()) {
+            (Some(e), None) => Some(SstEpoch::Writer(e)),
+            (None, Some(e)) => Some(SstEpoch::Compactor(e)),
+            (None, None) => None,
+            (Some(writer_epoch), Some(compactor_epoch)) => {
+                warn!(
+                    "SST info sets both writer_epoch and compactor_epoch; \
+                     preferring writer_epoch [writer_epoch={}, compactor_epoch={}]",
+                    writer_epoch, compactor_epoch
+                );
+                Some(SstEpoch::Writer(writer_epoch))
+            }
+        };
+
         SsTableInfo {
             first_entry,
             last_entry,
@@ -114,7 +128,7 @@ impl FlatBufferSsTableInfoCodec {
             stats_offset: info.stats_offset(),
             stats_len: info.stats_len(),
             filter_format: info.filter_format().into(),
-            writer_epoch: info.writer_epoch(),
+            epoch,
         }
     }
 
@@ -760,6 +774,11 @@ impl<'b> DbFlatBufferBuilder<'b> {
             None => None,
             Some(last_entry_vector) => Some(self.builder.create_vector(last_entry_vector)),
         };
+        let (writer_epoch, compactor_epoch) = match info.epoch {
+            Some(SstEpoch::Writer(e)) => (Some(e), None),
+            Some(SstEpoch::Compactor(e)) => (None, Some(e)),
+            None => (None, None),
+        };
         FbSsTableInfo::create(
             &mut self.builder,
             &SsTableInfoArgs {
@@ -774,7 +793,8 @@ impl<'b> DbFlatBufferBuilder<'b> {
                 stats_offset: info.stats_offset,
                 stats_len: info.stats_len,
                 filter_format: info.filter_format.into(),
-                writer_epoch: info.writer_epoch,
+                writer_epoch,
+                compactor_epoch,
             },
         )
     }
@@ -1513,7 +1533,9 @@ mod tests {
     use crate::compactor_state::{
         Compaction, CompactionContext, CompactionSpec, CompactionStatus, Compactions, SourceId,
     };
-    use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstType};
+    use crate::db_state::{
+        SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstEpoch, SstType,
+    };
     use crate::flatbuffer_types::{FlatBufferCompactionsCodec, FlatBufferManifestCodec};
     use crate::manifest::{ExternalDb, LsmTreeState, Manifest, ManifestCore, Segment};
     use crate::subcompaction::Subcompaction;
@@ -2276,26 +2298,28 @@ mod tests {
 
     #[rstest]
     #[case::none(None)]
-    #[case::zero(Some(0))]
-    #[case::nonzero(Some(42))]
-    fn test_should_round_trip_writer_epoch(#[case] writer_epoch: Option<u64>) {
+    #[case::writer_zero(Some(SstEpoch::Writer(0)))]
+    #[case::writer_nonzero(Some(SstEpoch::Writer(42)))]
+    #[case::compactor_zero(Some(SstEpoch::Compactor(0)))]
+    #[case::compactor_nonzero(Some(SstEpoch::Compactor(42)))]
+    fn test_should_round_trip_epoch(#[case] epoch: Option<SstEpoch>) {
         use crate::db_state::SsTableInfoCodec;
         let codec = super::FlatBufferSsTableInfoCodec {};
         let info = SsTableInfo {
             first_entry: Some(Bytes::from_static(b"key1")),
-            writer_epoch,
+            epoch,
             ..Default::default()
         };
 
         let bytes = codec.encode(&info);
         let decoded = codec.decode(&bytes).unwrap();
 
-        assert_eq!(decoded.writer_epoch, writer_epoch);
+        assert_eq!(decoded.epoch, epoch);
         assert_eq!(decoded, info);
     }
 
     #[test]
-    fn test_should_default_writer_epoch_to_none_for_missing_field() {
+    fn test_should_default_epoch_to_none_for_missing_fields() {
         use super::root_generated::SsTableInfoBuilder;
         use crate::db_state::SsTableInfoCodec;
 
@@ -2310,7 +2334,28 @@ mod tests {
         let codec = super::FlatBufferSsTableInfoCodec {};
         let decoded = codec.decode(&bytes).unwrap();
 
-        assert_eq!(decoded.writer_epoch, None);
+        assert_eq!(decoded.epoch, None);
+    }
+
+    #[test]
+    fn test_should_prefer_writer_epoch_when_both_fields_set() {
+        use super::root_generated::SsTableInfoBuilder;
+        use crate::db_state::SsTableInfoCodec;
+
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let first_entry = fbb.create_vector(b"key1");
+        let mut builder = SsTableInfoBuilder::new(&mut fbb);
+        builder.add_first_entry(first_entry);
+        builder.add_writer_epoch(1);
+        builder.add_compactor_epoch(2);
+        let info = builder.finish();
+        fbb.finish(info, None);
+        let bytes = Bytes::copy_from_slice(fbb.finished_data());
+
+        let codec = super::FlatBufferSsTableInfoCodec {};
+        let decoded = codec.decode(&bytes).unwrap();
+
+        assert_eq!(decoded.epoch, Some(SstEpoch::Writer(1)));
     }
 
     #[test]

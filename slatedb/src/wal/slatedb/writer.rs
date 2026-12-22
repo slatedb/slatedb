@@ -621,10 +621,7 @@ impl WalFlushHandler {
     async fn do_flush_one_wal(&self, wal_id: u64, wal: Arc<WalBuffer>) -> Result<(), SlateDBError> {
         self.stats.flushes.increment(1);
 
-        let mut sst_builder = self
-            .table_store
-            .table_builder()
-            .with_writer_epoch(self.writer_epoch);
+        let mut sst_builder = self.table_store.table_builder(self.writer_epoch);
         let mut iter = wal.iter();
         while let Some(entry) = iter.next() {
             sst_builder.add(entry).await?;
