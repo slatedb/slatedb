@@ -7383,8 +7383,14 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::io_error("return", crate::ErrorKind::Unavailable)]
+    #[case::panic("panic", crate::ErrorKind::Internal)]
     #[tokio::test]
-    async fn test_close_should_return_error_if_wal_flush_fails() {
+    async fn test_close_should_return_error_if_wal_flush_fails(
+        #[case] failpoint_action: &str,
+        #[case] expected_kind: crate::ErrorKind,
+    ) {
         let fp_registry = Arc::new(FailPointRegistry::new());
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = "/tmp/test_kv_store";
@@ -7400,8 +7406,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Turn on the io error failpoint for WAL
-        fail_parallel::cfg(fp_registry.clone(), "write-wal-sst-io-error", "return").unwrap();
+        // Turn on the WAL write failpoint.
+        fail_parallel::cfg(
+            fp_registry.clone(),
+            "write-wal-sst-io-error",
+            failpoint_action,
+        )
+        .unwrap();
 
         // Write data without awaiting durable so it goes into the WAL buffer
         db.put_with_options(
@@ -7415,12 +7426,12 @@ mod tests {
         .await
         .unwrap();
 
-        // Close triggers the WAL flush, which should fail due to the io error
+        // Close triggers the WAL flush and returns the WAL failure.
         let err = db
             .close()
             .await
-            .expect_err("close should error out due to WAL IO error");
-        assert_eq!(err.kind(), crate::ErrorKind::Unavailable);
+            .expect_err("close should error out when WAL flush fails");
+        assert_eq!(err.kind(), expected_kind);
     }
 
     #[tokio::test]

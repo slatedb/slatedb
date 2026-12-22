@@ -155,7 +155,6 @@ impl SlateDbWalWriter {
             table_store: table_store.clone(),
             stats: stats.clone(),
             flush_progress_tx: flush_progress_tx.clone(),
-            flush_error: None,
             listener: None,
         };
         task_executor.add_handler(
@@ -572,9 +571,6 @@ struct WalFlushHandler {
     table_store: Arc<WalTableStore>,
     stats: Arc<WalBufferStats>,
     flush_progress_tx: watch::Sender<WalFlushProgress>,
-    /// Stores the first flush error from `do_flush` so `cleanup` reports it even when
-    /// `Db::close` already wrote `Ok(())` to the shared close result.
-    flush_error: Option<SlateDBError>,
     listener: Option<wal::WalStatusListener>,
 }
 
@@ -663,7 +659,7 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
     }
 
     async fn handle(&mut self, message: WalFlushWork) -> Result<(), SlateDBError> {
-        let result = match message {
+        match message {
             WalFlushWork::FreezeAndFlush => self.do_flush(true, true).await,
             WalFlushWork::ScheduledFreezeAndFlush => self.do_flush(true, false).await,
             WalFlushWork::FlushFrozen => self.do_flush(false, false).await,
@@ -673,11 +669,7 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
                 self.listener = Some(listener);
                 Ok(())
             }
-        };
-        if let Err(err) = &result {
-            self.flush_error = Some(err.clone());
         }
-        result
     }
 
     async fn cleanup(
@@ -685,12 +677,7 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
         mut messages: BoxStream<'async_trait, WalFlushWork>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
-        let error = self
-            .flush_error
-            .take()
-            .or_else(|| result.err())
-            .map(WalError::from)
-            .unwrap_or(WalError::Closed);
+        let error = result.err().map(WalError::from).unwrap_or(WalError::Closed);
 
         let final_status = self
             .inner
@@ -1950,7 +1937,6 @@ mod tests {
             table_store,
             stats: Arc::new(WalBufferStats::new(&helper)),
             flush_progress_tx,
-            flush_error: None,
             listener: None,
         };
 
