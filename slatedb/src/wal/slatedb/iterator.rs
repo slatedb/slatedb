@@ -5,11 +5,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use log::error;
 use slatedb_common::clock::SystemClock;
-use tokio::sync::watch;
 use tokio::task;
 use tokio::task::JoinHandle;
 
-use crate::db_status::DbStatus;
 use crate::error::SlateDBError;
 use crate::iter::{EmptyIterator, RowEntryIterator};
 use crate::manifest::store::ManifestStore;
@@ -25,13 +23,6 @@ use super::store::{WalFileId, WalTableStore};
 #[async_trait]
 pub(crate) trait ManifestReader: Send + Sync + 'static {
     async fn manifest(&self) -> Result<VersionedManifest, SlateDBError>;
-}
-
-#[async_trait]
-impl ManifestReader for watch::Receiver<DbStatus> {
-    async fn manifest(&self) -> Result<VersionedManifest, SlateDBError> {
-        Ok(self.borrow().current_manifest.clone())
-    }
 }
 
 #[async_trait]
@@ -542,6 +533,15 @@ mod tests {
         VersionedManifest::from_manifest(id, Manifest::initial(core))
     }
 
+    struct TestManifestReader(tokio::sync::watch::Receiver<crate::db_status::DbStatus>);
+
+    #[async_trait::async_trait]
+    impl super::ManifestReader for TestManifestReader {
+        async fn manifest(&self) -> Result<VersionedManifest, crate::error::SlateDBError> {
+            Ok(self.0.borrow().current_manifest.clone())
+        }
+    }
+
     fn status_manager(next_wal_id: u64) -> DbStatusManager {
         DbStatusManager::new_with_initial_values(
             0,
@@ -701,7 +701,7 @@ mod tests {
         let mut wal_iter = SlateDbWalIterator::range(
             1,
             WalIteratorEndBound::Unbounded {
-                manifest_reader: Arc::new(status_manager.subscribe()),
+                manifest_reader: Arc::new(TestManifestReader(status_manager.subscribe())),
                 poll_interval: Duration::from_millis(10),
                 system_clock: Arc::new(DefaultSystemClock::new()),
             },
@@ -750,7 +750,7 @@ mod tests {
         let mut wal_iter = SlateDbWalIterator::range(
             1,
             WalIteratorEndBound::Unbounded {
-                manifest_reader: Arc::new(status_manager.subscribe()),
+                manifest_reader: Arc::new(TestManifestReader(status_manager.subscribe())),
                 poll_interval: Duration::from_millis(10),
                 system_clock: Arc::new(DefaultSystemClock::new()),
             },
