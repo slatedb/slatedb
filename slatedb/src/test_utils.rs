@@ -672,9 +672,10 @@ pub(crate) struct FlakyObjectStore {
     put_multipart_attempts: AtomicUsize,
     // Put options: if set, always return Precondition error (non-retryable)
     put_precondition_always: std::sync::atomic::AtomicBool,
-    // Put options: if set, write succeeds but returns AlreadyExists error
+    // Put options: the next write succeeds but returns AlreadyExists
     // This simulates a timeout that occurs after the write completes but before the response
-    put_succeeds_but_returns_already_exists: std::sync::atomic::AtomicBool,
+    put_succeeds_but_returns_already_exists_once: std::sync::atomic::AtomicBool,
+    pub(crate) committed_put_gate: Gate,
     // Head: transient failures on first N attempts
     fail_first_head: AtomicUsize,
     head_attempts: AtomicUsize,
@@ -698,6 +699,7 @@ pub(crate) struct FlakyObjectStore {
     truncate_get_range_count: AtomicUsize,
     // Get: return NotFound on the next N GETs
     fail_first_get_not_found: AtomicUsize,
+    pub(crate) fail_get_body_once: std::sync::atomic::AtomicBool,
 }
 
 impl FlakyObjectStore {
@@ -710,7 +712,8 @@ impl FlakyObjectStore {
             max_single_put_bytes: AtomicUsize::new(0),
             put_multipart_attempts: AtomicUsize::new(0),
             put_precondition_always: std::sync::atomic::AtomicBool::new(false),
-            put_succeeds_but_returns_already_exists: std::sync::atomic::AtomicBool::new(false),
+            put_succeeds_but_returns_already_exists_once: std::sync::atomic::AtomicBool::new(false),
+            committed_put_gate: Gate::default(),
             fail_first_head: AtomicUsize::new(0),
             head_attempts: AtomicUsize::new(0),
             fail_first_list: AtomicUsize::new(0),
@@ -724,6 +727,7 @@ impl FlakyObjectStore {
             truncate_get_range_bytes: AtomicUsize::new(0),
             truncate_get_range_count: AtomicUsize::new(0),
             fail_first_get_not_found: AtomicUsize::new(0),
+            fail_get_body_once: Default::default(),
         }
     }
 
@@ -742,12 +746,10 @@ impl FlakyObjectStore {
         self
     }
 
-    /// Configure the store to write data successfully but return an AlreadyExists error.
-    /// This simulates a timeout that occurs after the write completes but before the response.
-    pub(crate) fn with_put_succeeds_but_returns_already_exists(self) -> Self {
-        self.put_succeeds_but_returns_already_exists
+    /// Makes the next write succeed but return an AlreadyExists error. Later writes succeed.
+    pub(crate) fn arm_put_succeeds_but_returns_already_exists_once(&self) {
+        self.put_succeeds_but_returns_already_exists_once
             .store(true, Ordering::SeqCst);
-        self
     }
 
     pub(crate) fn with_head_failures(self, n: usize) -> Self {
@@ -875,6 +877,19 @@ impl ObjectStore for FlakyObjectStore {
                 )),
             });
         }
+        if !options.head && self.fail_get_body_once.swap(false, Ordering::SeqCst) {
+            let result = self.inner.get_opts(location, options).await?;
+            let failure = object_store::Error::Generic {
+                store: "flaky_get_body",
+                source: Box::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            };
+            return Ok(GetResult {
+                payload: object_store::GetResultPayload::Stream(
+                    stream::once(async { Err(failure) }).boxed(),
+                ),
+                ..result
+            });
+        }
         if options.head {
             self.head_attempts.fetch_add(1, Ordering::SeqCst);
             if self
@@ -978,11 +993,12 @@ impl ObjectStore for FlakyObjectStore {
         }
         // Simulate: write succeeds but returns AlreadyExists error (timeout after write)
         if self
-            .put_succeeds_but_returns_already_exists
-            .load(Ordering::SeqCst)
+            .put_succeeds_but_returns_already_exists_once
+            .swap(false, Ordering::SeqCst)
         {
             // Actually write the data
             let _ = self.inner.put_opts(location, payload, opts).await?;
+            self.committed_put_gate.wait().await?;
             // But return an error as if we didn't get the response
             return Err(object_store::Error::AlreadyExists {
                 path: location.to_string(),
