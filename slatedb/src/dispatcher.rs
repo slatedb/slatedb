@@ -356,11 +356,14 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
         });
         // set result in db state (first writer wins)
         closed_result.write_result(run_result.clone());
-        // re-read the result since it might have already been set by another task
+        // Re-read the result because another task may have set an error first.
+        // Keep this task's error if `closed_result` already holds `Ok(())`,
+        // such as when `Db::close` runs a final flush that fails.
         let final_result = closed_result
             .result_reader()
             .read()
-            .expect("error state was unexpectedly empty");
+            .expect("error state was unexpectedly empty")
+            .and(run_result.clone());
         let cleanup_unwind_result = AssertUnwindSafe(self.cleanup(final_result))
             .catch_unwind()
             .await;
@@ -383,8 +386,9 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
     ///
     /// ## Arguments
     ///
-    /// * `result`: The value of [crate::db_state::DbState::closed_result] when
-    ///   [MessageDispatcher::run] returns.
+    /// * `result`: The shutdown result when [MessageDispatcher::run] returns:
+    ///   [crate::db_state::DbState::closed_result], or this task's error if `closed_result`
+    ///   already holds `Ok(())`.
     ///
     /// ## Returns
     ///
@@ -507,8 +511,9 @@ pub(crate) trait MessageHandler<T: Send>: Send {
     /// * `messages`: An iterator of messages still in the channel after
     ///   [MessageDispatcher::run] returns. If a handler fails, this iterator will not
     ///   include the message that triggered the failure.
-    /// * `result`: The value of [crate::db_state::DbState::closed_result] when
-    ///   [MessageDispatcher::run] returns.
+    /// * `result`: The shutdown result when [MessageDispatcher::run] returns:
+    ///   [crate::db_state::DbState::closed_result], or this task's error if `closed_result`
+    ///   already holds `Ok(())`.
     ///
     /// ## Returns
     ///
@@ -2263,5 +2268,59 @@ mod test {
             .expect("dispatcher did not stop in time")
             .expect("join failed");
         assert!(matches!(result, Ok(())));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_cleanup_receives_task_error_when_closed_result_is_ok() {
+        struct ErrorHandler {
+            cleanup_called: WatchableOnceCell<Result<(), SlateDBError>>,
+        }
+
+        #[async_trait::async_trait]
+        impl MessageHandler<u8> for ErrorHandler {
+            async fn handle(&mut self, _message: u8) -> Result<(), SlateDBError> {
+                Err(SlateDBError::InvalidDBState)
+            }
+
+            async fn cleanup(
+                &mut self,
+                mut messages: BoxStream<'async_trait, u8>,
+                result: Result<(), SlateDBError>,
+            ) -> Result<(), SlateDBError> {
+                self.cleanup_called.write(result);
+                while messages.next().await.is_some() {}
+                Ok(())
+            }
+        }
+
+        let cleanup_called = WatchableOnceCell::new();
+        let mut cleanup_reader = cleanup_called.reader();
+        let (tx, rx) = async_channel::unbounded::<u8>();
+        let closed_result = Arc::new(WatchableOnceCell::new());
+        closed_result.write_result(Ok(()));
+
+        let clock = Arc::new(DefaultSystemClock::new());
+        let executor = MessageHandlerExecutor::new(closed_result, clock);
+        executor
+            .add_handler(
+                "test".to_string(),
+                Box::new(ErrorHandler { cleanup_called }),
+                rx,
+                &Handle::current(),
+            )
+            .unwrap();
+        executor.monitor_on(&Handle::current()).unwrap();
+
+        tx.try_send(1).unwrap();
+
+        let cleanup_result = timeout(Duration::from_secs(5), cleanup_reader.await_value())
+            .await
+            .expect("timed out waiting for cleanup");
+        assert!(matches!(cleanup_result, Err(SlateDBError::InvalidDBState)));
+
+        let task_result = timeout(Duration::from_secs(5), executor.join_task("test"))
+            .await
+            .expect("timed out waiting for task");
+        assert!(matches!(task_result, Err(SlateDBError::InvalidDBState)));
     }
 }

@@ -664,9 +664,9 @@ impl ManifestWriterHandler {
     fn apply_uploaded_state(&self, staged_batch: &[UploadedMemtable]) -> Result<(), SlateDBError> {
         let segmented = self.db.segment_extractor.is_some();
         let mut guard = self.db.state.write();
-        // Roll back the whole batch on error. Each iteration updates L0 SSTs
-        // before `replay_after_wal_id` and `last_l0_seq`, and shutdown still
-        // writes the in-memory manifest on non-fenced errors.
+        // Roll back the whole batch on error. Each iteration updates L0 SSTs before
+        // `replay_after_wal_id` and `last_l0_seq`, and shutdown still writes the
+        // in-memory manifest when `last_l0_seq` has not advanced.
         let manifest = guard.try_modify(|modifier| {
             for uploaded in staged_batch {
                 let uploaded_tracker = uploaded.imm_memtable.sequence_tracker();
@@ -1093,6 +1093,13 @@ impl ManifestWriterHandler {
         }
     }
 
+    /// Returns true when in-memory L0 state is ahead of the persisted manifest.
+    fn has_unpersisted_batch(&self) -> bool {
+        let state_l0_seq = self.db.state.read().state().core().last_l0_seq;
+        let persisted_l0_seq = self.manifest.manifest().1.core.last_l0_seq;
+        state_l0_seq > persisted_l0_seq
+    }
+
     async fn try_graceful_cleanup(
         &mut self,
         commands: &mut (impl futures::Stream<Item = ManifestWriterCommand> + Unpin),
@@ -1105,11 +1112,15 @@ impl ManifestWriterHandler {
         }
 
         let unfinished_checkpoints = std::mem::take(&mut self.pending_checkpoints);
-        let write_result = if matches!(result, Err(SlateDBError::Fenced)) {
-            Ok(())
-        } else {
-            self.write_current_manifest_safely().await
-        };
+        // Skip the final manifest write when fenced or when in-memory state holds
+        // an unpersisted batch. Return `Ok(())` because `result` already contains
+        // the error, and skipping this write is not a cleanup failure.
+        let write_result =
+            if matches!(result, Err(SlateDBError::Fenced)) || self.has_unpersisted_batch() {
+                Ok(())
+            } else {
+                self.write_current_manifest_safely().await
+            };
         let error = result
             .as_ref()
             .err()
@@ -3762,5 +3773,208 @@ mod tests {
         assert_eq!(core.last_l0_seq, last_seq);
 
         started.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn should_not_persist_rejected_batch_on_non_fenced_error_cleanup() {
+        let backing_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let flaky_store = Arc::new(
+            crate::test_utils::FlakyObjectStore::new(Arc::clone(&backing_store), 0)
+                .with_put_failure_suffix(".manifest"),
+        );
+        let object_store: Arc<dyn ObjectStore> = Arc::clone(&flaky_store) as Arc<dyn ObjectStore>;
+        let harness = setup_harness_with_dependencies(
+            "/tmp/test_manifest_writer_no_persist_on_non_fenced_error",
+            Arc::new(FailPointRegistry::new()),
+            None,
+            Arc::clone(&object_store),
+            FakeWalWriter::new(0).observer(),
+        )
+        .await;
+        let manifest_store = ManifestStore::new(
+            &Path::from(harness.path.clone()),
+            Arc::clone(&backing_store),
+        );
+        let before = manifest_store.read_latest_manifest().await.unwrap();
+        let inner = Arc::clone(&harness.inner);
+        let started = start_manifest_writer(
+            Arc::clone(&inner),
+            harness.manifest,
+            Duration::from_secs(3600),
+        );
+
+        let uploaded = next_uploaded_memtable(&inner, b"k1", b"v1").await;
+        let durable = uploaded.imm_memtable.table().durable_watcher();
+
+        let (flush_tx, flush_rx) = oneshot::channel();
+        started
+            .send_flush(Some(uploaded.last_seq), flush_tx)
+            .unwrap();
+        let pending_checkpoint =
+            begin_test_checkpoint(&started, cursor(uploaded.last_seq + 1, 0), true);
+        pending_checkpoint.ready_rx.await.unwrap().unwrap();
+
+        // Fail only the first manifest write. A cleanup manifest write would succeed if attempted.
+        flaky_store.with_put_failures(1);
+        started.notify_uploaded(uploaded).await.unwrap();
+
+        let closed_result = timeout(Duration::from_secs(5), started.await_closed())
+            .await
+            .expect("timed out waiting for manifest writer failure");
+        assert!(
+            matches!(closed_result, Err(SlateDBError::ObjectStoreError(_))),
+            "expected ObjectStoreError, got {:?}",
+            closed_result
+        );
+
+        started.shutdown().await;
+
+        assert_eq!(flaky_store.remaining_put_failures(), 0);
+        let flush_result = timeout(Duration::from_secs(5), flush_rx)
+            .await
+            .expect("timed out waiting for flush waiter")
+            .expect("flush waiter channel dropped");
+        assert!(matches!(
+            flush_result,
+            Err(SlateDBError::ObjectStoreError(_))
+        ));
+        assert!(matches!(
+            durable.read(),
+            Some(Err(SlateDBError::ObjectStoreError(_)))
+        ));
+        let checkpoint_result = timeout(Duration::from_secs(5), pending_checkpoint.result_rx)
+            .await
+            .expect("timed out waiting for checkpoint waiter")
+            .expect("checkpoint waiter channel dropped");
+        assert!(matches!(
+            checkpoint_result,
+            Err(SlateDBError::ObjectStoreError(_))
+        ));
+
+        let after = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.manifest.core.last_l0_seq, 0);
+        assert!(after.manifest.core.tree.l0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_persist_wal_progress_on_non_fenced_error_cleanup_without_unpersisted_batch() {
+        let wal_end = Arc::new(AtomicU64::new(0));
+        let harness = setup_harness_with_wal_observer(
+            "/tmp/test_manifest_writer_persist_wal_on_non_fenced_error",
+            Arc::new(FailPointRegistry::new()),
+            None,
+            Box::new(MutableWalObserver {
+                last_flushed_wal_id: wal_end.clone(),
+            }),
+        )
+        .await;
+        let store = ManifestStore::new(
+            &Path::from(harness.path.clone()),
+            harness.object_store.clone(),
+        );
+        let mut handler = new_handler_from_harness(harness);
+        let (request, receivers) = new_test_checkpoint(cursor(1, 3), true);
+        handler
+            .handle_create_checkpoint(CheckpointOptions::default(), request)
+            .unwrap();
+        receivers.ready_rx.await.unwrap().unwrap();
+        wal_end.store(3, Ordering::SeqCst);
+
+        crate::dispatcher::MessageHandler::cleanup(
+            &mut handler,
+            Box::pin(futures::stream::empty()),
+            Err(SlateDBError::InvalidDBState),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            receivers.result_rx.await.unwrap(),
+            Err(SlateDBError::InvalidDBState)
+        ));
+        let latest = store.read_latest_manifest().await.unwrap();
+        assert_eq!(latest.manifest.core.next_wal_sst_id, 4);
+        assert_eq!(latest.manifest.core.last_l0_seq, 0);
+        assert!(latest.manifest.core.checkpoints.is_empty());
+    }
+
+    #[tokio::test]
+    async fn should_not_persist_manifest_on_fenced_cleanup_without_unpersisted_batch() {
+        let wal_end = Arc::new(AtomicU64::new(0));
+        let harness = setup_harness_with_wal_observer(
+            "/tmp/test_manifest_writer_no_persist_on_fenced_cleanup",
+            Arc::new(FailPointRegistry::new()),
+            None,
+            Box::new(MutableWalObserver {
+                last_flushed_wal_id: wal_end.clone(),
+            }),
+        )
+        .await;
+        let store = ManifestStore::new(
+            &Path::from(harness.path.clone()),
+            harness.object_store.clone(),
+        );
+        let before = store.read_latest_manifest().await.unwrap();
+        let mut handler = new_handler_from_harness(harness);
+        wal_end.store(3, Ordering::SeqCst);
+
+        crate::dispatcher::MessageHandler::cleanup(
+            &mut handler,
+            Box::pin(futures::stream::empty()),
+            Err(SlateDBError::Fenced),
+        )
+        .await
+        .unwrap();
+
+        let after = store.read_latest_manifest().await.unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(
+            after.manifest.core.next_wal_sst_id,
+            before.manifest.core.next_wal_sst_id
+        );
+    }
+
+    #[tokio::test]
+    async fn should_persist_wal_progress_after_rolled_back_apply_error() {
+        let wal_end = Arc::new(AtomicU64::new(0));
+        let harness = setup_harness_with_wal_observer(
+            "/tmp/test_manifest_writer_persist_wal_after_apply_error",
+            Arc::new(FailPointRegistry::new()),
+            None,
+            Box::new(MutableWalObserver {
+                last_flushed_wal_id: wal_end.clone(),
+            }),
+        )
+        .await;
+        let store = ManifestStore::new(
+            &Path::from(harness.path.clone()),
+            harness.object_store.clone(),
+        );
+        let inner = Arc::clone(&harness.inner);
+        let mut handler = new_handler_from_harness(harness);
+
+        let mut uploaded = next_uploaded_memtable(&inner, b"key", b"value").await;
+        uploaded.segments[0].prefix = Bytes::from_static(b"unexpected");
+        handler.handle_uploaded(uploaded).await.unwrap();
+        wal_end.store(3, Ordering::SeqCst);
+
+        let err = handler.process_ready_work().await.unwrap_err();
+        assert!(matches!(err, SlateDBError::InvalidSegmentPrefix { .. }));
+        assert!(!handler.has_unpersisted_batch());
+
+        crate::dispatcher::MessageHandler::cleanup(
+            &mut handler,
+            Box::pin(futures::stream::empty()),
+            Err(err),
+        )
+        .await
+        .unwrap();
+
+        let latest = store.read_latest_manifest().await.unwrap();
+        assert_eq!(latest.manifest.core.next_wal_sst_id, 4);
+        assert_eq!(latest.manifest.core.last_l0_seq, 0);
+        assert!(latest.manifest.core.tree.l0.is_empty());
+        assert!(latest.manifest.core.segments.is_empty());
     }
 }

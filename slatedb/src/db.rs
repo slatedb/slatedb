@@ -12277,6 +12277,111 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    /// A failed manifest write must not publish the rejected batch during shutdown.
+    /// With the WAL disabled, a transient manifest put error rejects the flush or close,
+    /// so reopening the database must not expose the rejected write.
+    #[cfg(feature = "wal_disable")]
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_failed_manifest_write_does_not_persist_rejected_batch_on_shutdown(
+        #[case] fail_during_close: bool,
+    ) {
+        let backing_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let flaky_store = Arc::new(
+            test_utils::FlakyObjectStore::new(Arc::clone(&backing_store), 0)
+                .with_put_failure_suffix(".manifest"),
+        );
+        let object_store: Arc<dyn ObjectStore> = Arc::clone(&flaky_store) as Arc<dyn ObjectStore>;
+        let path = format!("/tmp/test_failed_manifest_write_no_persist_{fail_during_close}");
+
+        let mut settings = test_db_options(0, 16 * 1024, None);
+        settings.wal_enabled = false;
+        settings.flush_interval = None;
+        settings.object_store_max_retries = Some(0);
+
+        let db = Db::builder(path.clone(), Arc::clone(&object_store))
+            .with_settings(settings.clone())
+            .build()
+            .await
+            .unwrap();
+        let handle = db.put(b"k1", b"v1").await.unwrap();
+
+        // Fail only the first manifest write. A cleanup manifest write would succeed if attempted.
+        flaky_store.with_put_failures(1);
+        if fail_during_close {
+            db.close().await.unwrap_err();
+        } else {
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap_err();
+            let _ = db.close().await;
+        }
+        handle.await_durable().await.unwrap_err();
+        assert_eq!(flaky_store.remaining_put_failures(), 0);
+
+        let reopened = Db::builder(path, backing_store)
+            .with_settings(settings)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(reopened.get(b"k1").await.unwrap(), None);
+        reopened.close().await.unwrap();
+    }
+
+    /// Shutdown after another task fails still persists `next_wal_sst_id` for
+    /// durable WAL-only writes when no unpersisted L0 batch exists.
+    #[tokio::test]
+    async fn test_wal_progress_persists_on_shutdown_after_wal_panic_without_l0_flush() {
+        let fp_registry = Arc::new(FailPointRegistry::new());
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "/tmp/test_wal_progress_after_wal_panic_no_l0";
+        let db = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 64 * 1024, None))
+            .with_fp_registry(fp_registry.clone())
+            .build()
+            .await
+            .unwrap();
+
+        db.put(b"foo", b"bar")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+
+        let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
+        let wal_store = WalTableStore::new(
+            object_store.clone(),
+            SsTableFormat::default(),
+            path,
+            TableStoreKind::Main,
+        );
+        let next_wal_sst_id = wal_store.next_wal_sst_id(0.into()).await.unwrap();
+        let before = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(before.manifest.core.last_l0_seq, 0);
+        assert!(before.manifest.core.next_wal_sst_id < next_wal_sst_id.value());
+
+        fail_parallel::cfg(fp_registry.clone(), "write-wal-sst-io-error", "panic").unwrap();
+        let result = db
+            .put(b"foo2", b"bar2")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap_err();
+        assert_eq!(result.kind(), crate::ErrorKind::Closed(CloseReason::Panic));
+
+        db.close().await.unwrap();
+
+        let after = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(after.manifest.core.last_l0_seq, 0);
+        assert_eq!(after.manifest.core.next_wal_sst_id, next_wal_sst_id.value());
+    }
+
     /// A timeseries-style workload: hot writes to a "current" segment
     /// interleaved with occasional backfill into an "older" one. Both
     /// segments end up correctly populated and reads succeed.
