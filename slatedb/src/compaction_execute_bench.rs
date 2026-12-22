@@ -27,6 +27,7 @@ use crate::db_state::{SsTableHandle, SsTableId, SsTableView};
 use crate::error::SlateDBError;
 use crate::format::sst::SsTableFormat;
 use crate::manifest::store::{ManifestStore, StoredManifest};
+use crate::paths::PathResolver;
 use crate::tablestore::{TableStore, TableStoreKind};
 use crate::types::RowEntry;
 use crate::types::ValueDeletable;
@@ -188,15 +189,12 @@ impl CompactionExecuteBench {
 
     #[allow(clippy::panic)]
     pub async fn run_clear(&self, num_ssts: usize) -> Result<(), crate::Error> {
+        let resolver = PathResolver::from_root(self.path.clone());
         let mut del_tasks = Vec::new();
         for i in 0u32..num_ssts as u32 {
             let os = self.object_store.clone();
-            let path = self.path.clone();
-            del_tasks.push(tokio::spawn(async move {
-                let sst_id = CompactionExecuteBench::sst_id(i);
-                os.delete(&CompactionExecuteBench::sst_path(&sst_id, &path))
-                    .await
-            }))
+            let path = resolver.sst_path(&Self::sst_id(i));
+            del_tasks.push(tokio::spawn(async move { os.delete(&path).await }));
         }
         let results = futures::future::join_all(del_tasks).await;
         for result in results {
@@ -417,9 +415,5 @@ impl CompactionExecuteBench {
             }
         }
         Ok(())
-    }
-
-    fn sst_path(id: &SsTableId, root_path: &Path) -> Path {
-        Path::from(format!("{}/compacted/{}.sst", root_path, id.value()))
     }
 }

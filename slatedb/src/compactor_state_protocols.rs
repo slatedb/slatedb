@@ -1148,7 +1148,7 @@ mod tests {
         let final_checkpoint_id = uuid::Uuid::new_v4();
         let mut dirty = stored_manifest.prepare_dirty().unwrap();
         dirty.value.external_dbs = vec![ExternalDb {
-            path: "/parent/db".to_string(),
+            path: "/parent/db".into(),
             source_checkpoint_id,
             final_checkpoint_id: Some(final_checkpoint_id),
             sst_ids: vec![stale_sst_id],

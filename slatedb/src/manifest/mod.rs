@@ -12,6 +12,7 @@ use crate::seq_tracker::SequenceTracker;
 use crate::utils::IdGenerator;
 use bytes::Bytes;
 use log::{debug, warn};
+use object_store::path::Path;
 use rand::RngExt;
 use serde::Serialize;
 use slatedb_common::DbRand;
@@ -946,7 +947,7 @@ impl VersionedManifest {
         &self.manifest.core
     }
 
-    pub(crate) fn external_ssts(&self) -> HashMap<SsTableId, object_store::path::Path> {
+    pub(crate) fn external_ssts(&self) -> HashMap<SsTableId, Path> {
         self.manifest.external_ssts()
     }
 
@@ -995,7 +996,7 @@ impl Manifest {
     /// initialization (such as copying wals).
     pub(crate) fn cloned(
         parent_manifest: &Manifest,
-        parent_path: String,
+        parent_path: Path,
         source_checkpoint_id: Uuid,
         rand: Arc<DbRand>,
     ) -> Self {
@@ -1430,7 +1431,7 @@ impl Manifest {
             let owned_ssts = manifest.owned_ssts();
             if !owned_ssts.is_empty() {
                 external_dbs.push(ExternalDb {
-                    path: source.path.clone().into(),
+                    path: source.path.clone(),
                     source_checkpoint_id: source.checkpoint.id,
                     final_checkpoint_id: None,
                     sst_ids: owned_ssts,
@@ -1557,15 +1558,15 @@ impl Manifest {
         // across generations. Identical sst_ids mean the exact same physical SSTs, already
         // pinned by any member's checkpoint, so collapsing is safe. BTreeMap/BTreeSet keep
         // iteration order — and hence manifest bytes and UUID assignment — deterministic.
-        let user_supplied_checkpoints: HashMap<String, Uuid> = ordered_sources
+        let user_supplied_checkpoints: HashMap<&Path, Uuid> = ordered_sources
             .iter()
-            .map(|source| (source.path.clone().into(), source.checkpoint.id))
+            .map(|source| (&source.path, source.checkpoint.id))
             .collect();
         let external_dbs_merged = Self::build_external_dbs(&ordered_sources)
             .into_iter()
             .fold(
                 BTreeMap::new(),
-                |mut map: BTreeMap<(String, BTreeSet<SsTableId>), Uuid>, db| {
+                |mut map: BTreeMap<(Path, BTreeSet<SsTableId>), Uuid>, db| {
                     let sst_ids: BTreeSet<SsTableId> = db.sst_ids.into_iter().collect();
                     let user_supplied_cp = user_supplied_checkpoints.get(&db.path).copied();
                     map.entry((db.path, sst_ids))
@@ -1633,19 +1634,25 @@ impl Manifest {
 
 #[derive(Clone, Serialize, PartialEq, Debug)]
 pub struct ExternalDb {
-    pub path: String,
+    /// Root of the external database in the object store.
+    #[serde(serialize_with = "serialize_path")]
+    pub path: Path,
     pub source_checkpoint_id: Uuid,
     pub final_checkpoint_id: Option<Uuid>,
     pub sst_ids: Vec<SsTableId>,
 }
 
+fn serialize_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(path.as_ref())
+}
+
 impl Manifest {
     /// Returns a map from SST ID to the external DB path for all external SSTs.
-    pub(crate) fn external_ssts(&self) -> HashMap<SsTableId, object_store::path::Path> {
+    pub(crate) fn external_ssts(&self) -> HashMap<SsTableId, Path> {
         let mut external_ssts = HashMap::new();
         for external_db in &self.external_dbs {
             for id in &external_db.sst_ids {
-                external_ssts.insert(*id, external_db.path.clone().into());
+                external_ssts.insert(*id, external_db.path.clone());
             }
         }
         external_ssts
@@ -1712,7 +1719,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
 
-        let parent_path = Path::from("/tmp/test_parent");
+        let parent_path = Path::from("/tmp/test_parent#1");
         let parent_manifest_store =
             Arc::new(ManifestStore::new(&parent_path, object_store.clone()));
         let mut parent_manifest = StoredManifest::create_new_db(
@@ -1733,7 +1740,7 @@ mod tests {
             clone_manifest_store,
             Manifest::cloned(
                 parent_manifest.manifest(),
-                parent_path.to_string(),
+                parent_path.clone(),
                 checkpoint.id,
                 Arc::new(DbRand::default()),
             ),
@@ -1746,7 +1753,9 @@ mod tests {
 
         // There should be single external db, since parent is not deeply nested.
         assert_eq!(clone_manifest.external_dbs.len(), 1);
-        assert_eq!(clone_manifest.external_dbs[0].path, parent_path.to_string());
+        assert_eq!(clone_manifest.external_dbs[0].path, parent_path);
+        let json = serde_json::to_value(clone_manifest).unwrap();
+        assert_eq!(json["external_dbs"][0]["path"], "tmp/test_parent%231");
         assert_eq!(
             clone_manifest.external_dbs[0].source_checkpoint_id,
             checkpoint.id
@@ -1791,14 +1800,14 @@ mod tests {
             |_| parent_owned_sst,
         );
         parent.external_dbs.push(ExternalDb {
-            path: "/tmp/grandparent".to_string(),
+            path: Path::from("/tmp/grandparent"),
             source_checkpoint_id: grandparent_source_cp,
             final_checkpoint_id: Some(grandparent_final_cp),
             sst_ids: vec![grandparent_sst],
         });
 
         let parent_cp = Uuid::new_v4();
-        let cloned = Manifest::cloned(&parent, "/tmp/parent".to_string(), parent_cp, rand);
+        let cloned = Manifest::cloned(&parent, Path::from("/tmp/parent"), parent_cp, rand);
 
         // Two entries: the new immediate-parent entry, plus the carried-over grandparent.
         assert_eq!(cloned.external_dbs.len(), 2);
@@ -1806,7 +1815,7 @@ mod tests {
         let grandparent_entry = cloned
             .external_dbs
             .iter()
-            .find(|e| e.path == "/tmp/grandparent")
+            .find(|e| e.path == Path::from("/tmp/grandparent"))
             .expect("grandparent entry should be carried over");
 
         // The chain to the user-supplied grandparent_source_cp must be broken:
@@ -1832,7 +1841,7 @@ mod tests {
         let parent_entry = cloned
             .external_dbs
             .iter()
-            .find(|e| e.path == "/tmp/parent")
+            .find(|e| e.path == Path::from("/tmp/parent"))
             .expect("parent entry should be added for the immediate parent");
         assert_eq!(parent_entry.source_checkpoint_id, parent_cp);
         assert_eq!(parent_entry.sst_ids, vec![parent_owned_sst]);
@@ -1865,25 +1874,25 @@ mod tests {
             |_| parent_owned_sst,
         );
         parent.external_dbs.push(ExternalDb {
-            path: "/tmp/grandparent".to_string(),
+            path: Path::from("/tmp/grandparent"),
             source_checkpoint_id: Uuid::new_v4(),
             final_checkpoint_id: Some(Uuid::new_v4()),
             sst_ids: vec![],
         });
 
-        let cloned = Manifest::cloned(&parent, "/tmp/parent".to_string(), Uuid::new_v4(), rand);
+        let cloned = Manifest::cloned(&parent, Path::from("/tmp/parent"), Uuid::new_v4(), rand);
 
         assert!(
             cloned
                 .external_dbs
                 .iter()
-                .all(|e| e.path != "/tmp/grandparent"),
+                .all(|e| e.path != Path::from("/tmp/grandparent")),
             "an ancestor entry with no SSTs must not be carried over"
         );
         let parent_entry = cloned
             .external_dbs
             .iter()
-            .find(|e| e.path == "/tmp/parent")
+            .find(|e| e.path == Path::from("/tmp/parent"))
             .expect("the immediate parent is always an entry");
         assert_eq!(parent_entry.sst_ids, vec![parent_owned_sst]);
     }
@@ -3278,7 +3287,7 @@ mod tests {
 
         let child = Manifest::cloned(
             &union,
-            "/tmp/union".to_string(),
+            Path::from("/tmp/union"),
             Uuid::new_v4(),
             Arc::new(DbRand::default()),
         );
@@ -3295,7 +3304,7 @@ mod tests {
 
         let child = Manifest::cloned(
             &parent,
-            "/tmp/parent".to_string(),
+            Path::from("/tmp/parent"),
             Uuid::new_v4(),
             Arc::new(DbRand::default()),
         );
@@ -3366,7 +3375,7 @@ mod tests {
             |_| own_sst,
         );
         manifest.external_dbs.push(ExternalDb {
-            path: "/tmp/grandparent".to_string(),
+            path: Path::from("/tmp/grandparent"),
             source_checkpoint_id: Uuid::new_v4(),
             final_checkpoint_id: Some(Uuid::new_v4()),
             sst_ids: vec![],
@@ -3386,10 +3395,13 @@ mod tests {
             union
                 .external_dbs
                 .iter()
-                .all(|e| e.path != "/tmp/grandparent"),
+                .all(|e| e.path != Path::from("/tmp/grandparent")),
             "an ancestor entry with no SSTs must not be carried into a union"
         );
-        assert!(union.external_dbs.iter().any(|e| e.path == "tmp/db1"));
+        assert!(union
+            .external_dbs
+            .iter()
+            .any(|e| e.path.as_ref() == "tmp/db1"));
     }
 
     #[test]
@@ -3414,7 +3426,7 @@ mod tests {
             |_| parent1_sst1,
         );
         manifest1.external_dbs.push(ExternalDb {
-            path: "/tmp/grandparent".to_string(),
+            path: Path::from("/tmp/grandparent"),
             source_checkpoint_id: grandparent_source_cp,
             final_checkpoint_id: Some(grandparent_final_cp),
             sst_ids: vec![grandparent_sst],
@@ -3453,7 +3465,7 @@ mod tests {
         let db1 = union
             .external_dbs
             .iter()
-            .find(|e| e.path == "tmp/db1")
+            .find(|e| e.path.as_ref() == "tmp/db1")
             .unwrap();
         assert_eq!(db1.source_checkpoint_id, cp1);
         assert_eq!(db1.sst_ids, vec![parent1_sst1]); // grandparent_sst must not leak in
@@ -3461,7 +3473,7 @@ mod tests {
         let db2 = union
             .external_dbs
             .iter()
-            .find(|e| e.path == "tmp/db2")
+            .find(|e| e.path.as_ref() == "tmp/db2")
             .unwrap();
         assert_eq!(db2.source_checkpoint_id, cp2);
         assert_eq!(db2.sst_ids, vec![parent2_sst1]);
@@ -3469,7 +3481,7 @@ mod tests {
         let grandparent = union
             .external_dbs
             .iter()
-            .find(|e| e.path == "/tmp/grandparent")
+            .find(|e| e.path == Path::from("/tmp/grandparent"))
             .unwrap();
         // The carried-over entry's source_checkpoint_id must be replaced with the
         // parent's final_checkpoint_id, so the union does not depend on the original
@@ -3708,13 +3720,13 @@ mod tests {
 
         manifest.external_dbs = vec![
             ExternalDb {
-                path: "/path/to/db1".to_string(),
+                path: Path::from("/path/to/db1"),
                 source_checkpoint_id: Uuid::new_v4(),
                 final_checkpoint_id: None,
                 sst_ids: vec![sst_id_1, sst_id_2],
             },
             ExternalDb {
-                path: "/path/to/db2".to_string(),
+                path: Path::from("/path/to/db2"),
                 source_checkpoint_id: Uuid::new_v4(),
                 final_checkpoint_id: None,
                 sst_ids: vec![sst_id_3, sst_id_4],
@@ -3731,7 +3743,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(projected.external_dbs.len(), 1);
-        assert_eq!(projected.external_dbs[0].path, "/path/to/db1");
+        assert_eq!(projected.external_dbs[0].path, Path::from("/path/to/db1"));
         // The retained entry must have its out-of-range ID (sst_id_2) trimmed.
         // Carrying it forward would keep the parent SST pinned in detach GC even
         // though the projected tree no longer references it.
@@ -3757,7 +3769,7 @@ mod tests {
         manifest.external_dbs = vec![
             // Mix of live and stale IDs: stale ones should be pruned, live kept.
             ExternalDb {
-                path: "/path/to/partially_referenced".to_string(),
+                path: Path::from("/path/to/partially_referenced"),
                 source_checkpoint_id: Uuid::new_v4(),
                 final_checkpoint_id: Some(Uuid::new_v4()),
                 sst_ids: vec![live_l0, stale_a, live_compacted],
@@ -3765,7 +3777,7 @@ mod tests {
             // No live IDs: entry must be retained (with empty sst_ids) so that GC can
             // later detach using the final_checkpoint_id.
             ExternalDb {
-                path: "/path/to/fully_compacted".to_string(),
+                path: Path::from("/path/to/fully_compacted"),
                 source_checkpoint_id: Uuid::new_v4(),
                 final_checkpoint_id: Some(Uuid::new_v4()),
                 sst_ids: vec![stale_a, stale_b],
@@ -3814,7 +3826,7 @@ mod tests {
 
         let mut manifest = Manifest::initial(core);
         manifest.external_dbs = vec![ExternalDb {
-            path: "/path/to/parent".to_string(),
+            path: Path::from("/path/to/parent"),
             source_checkpoint_id: Uuid::new_v4(),
             final_checkpoint_id: Some(Uuid::new_v4()),
             sst_ids: vec![unsegmented_l0, segment_l0, segment_compacted, stale],
@@ -3872,7 +3884,7 @@ mod tests {
 
     #[test]
     fn test_union_collapses_identical_borrows_of_same_ancestor() {
-        let shared_path = "shared_ancestor".to_string();
+        let shared_path = Path::from("shared_ancestor");
         let shared_source_cp = Uuid::new_v4();
         let original_final_cp = Uuid::new_v4();
 
@@ -3943,7 +3955,7 @@ mod tests {
         // Two borrows of the same ancestor with DIFFERENT sst_ids must NOT be
         // merged: each pins a distinct set of physical SSTs, so collapsing them
         // would conflate distinct borrows. All SSTs must remain resolvable.
-        let shared_path = "shared_ancestor".to_string();
+        let shared_path = Path::from("shared_ancestor");
         let final_cp = Uuid::from_u128(7);
 
         let sst_a = SsTableId::from(Ulid::from_parts(1000, 0));
@@ -4014,7 +4026,7 @@ mod tests {
     /// identical borrows collapse to a single entry.
     #[test]
     fn repro_union_collapses_shared_ancestor_with_distinct_finals() {
-        let shared_path = "shared_ancestor".to_string();
+        let shared_path = Path::from("shared_ancestor");
         let sst_a = SsTableId::from(Ulid::from_parts(1000, 0));
         let sst_b = SsTableId::from(Ulid::from_parts(1001, 0));
 
@@ -4085,7 +4097,7 @@ mod tests {
     /// rather than producing N entries.
     #[test]
     fn repro_union_shared_ancestor_does_not_grow_with_number_of_sources() {
-        let shared_path = "shared_ancestor".to_string();
+        let shared_path = Path::from("shared_ancestor");
         let sst_a = SsTableId::from(Ulid::from_parts(1000, 0));
         let sst_b = SsTableId::from(Ulid::from_parts(1001, 0));
 
@@ -4151,7 +4163,6 @@ mod tests {
     #[case::borrow_folded_first(false)]
     fn test_union_collapse_keeps_user_supplied_checkpoint_id(#[case] parent_folded_first: bool) {
         let parent_path = Path::from("/tmp/parent");
-        let parent_path_str: String = parent_path.clone().into();
 
         // Byte-wise largest so a plain min() would discard it in favor of the
         // carried final below.
@@ -4176,7 +4187,7 @@ mod tests {
         let mut descendant_manifest =
             manifest_with_one_compacted_sst(sst_own, descendant_range.0, descendant_range.1);
         descendant_manifest.external_dbs.push(ExternalDb {
-            path: parent_path_str.clone(),
+            path: parent_path.clone(),
             source_checkpoint_id: Uuid::from_u128(100),
             final_checkpoint_id: Some(carried_final_cp),
             sst_ids: vec![sst_p],
@@ -4185,7 +4196,7 @@ mod tests {
         let sources = vec![
             CloneSource {
                 manifest: parent_manifest,
-                path: parent_path,
+                path: parent_path.clone(),
                 checkpoint: new_checkpoint(user_cp),
             },
             CloneSource {
@@ -4200,7 +4211,7 @@ mod tests {
         let parent_entries: Vec<_> = result
             .external_dbs
             .iter()
-            .filter(|db| db.path == parent_path_str)
+            .filter(|db| db.path == parent_path)
             .collect();
         assert_eq!(
             parent_entries.len(),
@@ -4232,7 +4243,7 @@ mod tests {
         let mut manifest1 =
             manifest_with_one_compacted_sst(source1_sst, b"a", BytesRange::from_ref("a".."m"));
         manifest1.external_dbs.push(ExternalDb {
-            path: "z-parent".to_string(),
+            path: Path::from("z-parent"),
             source_checkpoint_id: Uuid::from_u128(31),
             final_checkpoint_id: Some(ancestor_z_final_cp),
             sst_ids: vec![ancestor_z_sst2, ancestor_z_sst1],
@@ -4241,7 +4252,7 @@ mod tests {
         let mut manifest2 =
             manifest_with_one_compacted_sst(source2_sst, b"m", BytesRange::from_ref("m"..));
         manifest2.external_dbs.push(ExternalDb {
-            path: "a-parent".to_string(),
+            path: Path::from("a-parent"),
             source_checkpoint_id: Uuid::from_u128(11),
             final_checkpoint_id: Some(ancestor_a_final_cp),
             sst_ids: vec![ancestor_a_sst2, ancestor_a_sst1],
@@ -4269,7 +4280,7 @@ mod tests {
             .iter()
             .map(|db| {
                 (
-                    db.path.as_str(),
+                    db.path.as_ref(),
                     db.source_checkpoint_id,
                     db.sst_ids.clone(),
                 )
@@ -4724,7 +4735,7 @@ mod tests {
         let owned_external: HashSet<SsTableId> = union
             .external_dbs
             .iter()
-            .filter(|db| db.path == "tmp/db1")
+            .filter(|db| db.path.as_ref() == "tmp/db1")
             .flat_map(|db| db.sst_ids.iter().copied())
             .collect();
         assert!(owned_external.contains(&l0_sst));
@@ -5348,7 +5359,7 @@ mod tests {
         let parent_external: HashSet<SsTableId> = clone
             .external_dbs
             .iter()
-            .filter(|db| db.path == "tmp/parent")
+            .filter(|db| db.path.as_ref() == "tmp/parent")
             .flat_map(|db| db.sst_ids.iter().copied())
             .collect();
         assert!(parent_external.contains(&l0_sst));

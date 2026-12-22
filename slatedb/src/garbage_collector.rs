@@ -1095,9 +1095,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_collect_garbage_wal_ssts_and_keep_expired_last_compacted() {
+        let root = Path::from("café#1/wal%db");
         let (manifest_store, compactions_store, table_store, wal_store, local_object_store) =
-            build_objects();
-        let path_resolver = PathResolver::from_root("/");
+            build_objects_at(root.clone());
+        let path_resolver = PathResolver::from_root(root);
 
         // write a wal sst
         let id1 = WalFileId::from(1);
@@ -1466,7 +1467,7 @@ mod tests {
     #[tokio::test]
     async fn test_collect_garbage_compacted_ssts() {
         let (manifest_store, compactions_store, table_store, wal_store, _local_object_store) =
-            build_objects();
+            build_objects_at(Path::from("café#1/sst%db"));
         // Use ULID timestamps to model "expired" vs "unexpired" SSTs relative to the
         // compacted GC min_age of 1h.
         let now = DefaultSystemClock::default().now();
@@ -1700,25 +1701,25 @@ mod tests {
         assert!(!remaining_ids.contains(&inactive_sst_handle.id));
     }
 
-    /// Builds the objects needed to construct the garbage collector.
-    /// # Returns
-    /// A tuple containing the manifest store, compactions store, table store,
-    /// and local object store
-    #[allow(clippy::type_complexity)]
-    fn build_objects() -> (
+    type GcTestStores = (
         Arc<ManifestStore>,
         Arc<CompactionsStore>,
         Arc<TableStore>,
         Arc<WalTableStore>,
         Arc<LocalFileSystem>,
-    ) {
+    );
+
+    fn build_objects() -> GcTestStores {
+        build_objects_at(Path::ROOT)
+    }
+
+    fn build_objects_at(path: Path) -> GcTestStores {
         let tempdir = tempfile::tempdir().unwrap().keep();
         let local_object_store = Arc::new(
             LocalFileSystem::new_with_prefix(tempdir)
                 .unwrap()
                 .with_automatic_cleanup(true),
         );
-        let path = Path::from("/");
         let manifest_store = Arc::new(ManifestStore::new(&path, local_object_store.clone()));
         let compactions_store = Arc::new(CompactionsStore::new(&path, local_object_store.clone()));
         let sst_format = SsTableFormat::default();

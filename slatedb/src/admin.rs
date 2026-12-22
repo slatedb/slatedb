@@ -677,7 +677,7 @@ impl Admin {
                     continue;
                 };
                 let parent_store = Arc::new(ManifestStore::new(
-                    &Path::from(external_db.path.as_str()),
+                    &external_db.path,
                     self.retrying_main_object_store.clone(),
                 ));
                 let mut parent =
@@ -1032,11 +1032,12 @@ mod tests {
     use crate::config::{
         CheckpointOptions, CompactionWorkerOptions, CompactorOptions, GarbageCollectorOptions,
     };
+    use crate::flatbuffer_types::FlatBufferManifestCodec;
     use crate::instrumented_object_store::stats::{
         ERROR_COUNT, REQUEST_COUNT, REQUEST_DURATION_SECONDS,
     };
     use crate::manifest::store::{ManifestStore, StoredManifest};
-    use crate::manifest::ManifestCore;
+    use crate::manifest::{ExternalDb, Manifest, ManifestCore};
     use crate::test_utils::{FlakyObjectStore, GatedObjectStore, StringConcatMergeOperator};
     use crate::ErrorKind;
     use object_store::memory::InMemory;
@@ -1090,7 +1091,7 @@ mod tests {
         } else {
             main.clone()
         };
-        let path = Path::from("admin_metrics");
+        let path = Path::from("admin_metrics#1");
         StoredManifest::create_new_db(
             Arc::new(ManifestStore::new(&path, main.clone())),
             ManifestCore::new(),
@@ -1316,6 +1317,40 @@ mod tests {
         assert_eq!(first.manifest.compactor_epoch, 0);
         assert_eq!(first.manifest.core.next_wal_sst_id, 1);
         assert_eq!(first.manifest.core.last_l0_seq, 0);
+    }
+
+    #[rstest::rstest]
+    #[case::v1(FlatBufferManifestCodec::create_from_manifest_v1)]
+    #[case::v2(FlatBufferManifestCodec::create_from_manifest)]
+    #[tokio::test]
+    async fn test_admin_read_manifest_invalid_external_db_path_maps_to_data(
+        #[case] encode: fn(&Manifest) -> bytes::Bytes,
+    ) {
+        let path = "parent1/db";
+        let mut manifest = Manifest::initial(ManifestCore::new());
+        manifest.external_dbs.push(ExternalDb {
+            path: path.into(),
+            source_checkpoint_id: uuid::Uuid::nil(),
+            final_checkpoint_id: None,
+            sst_ids: vec![],
+        });
+
+        // Corrupt just the path, keeping the FlatBuffer structurally valid.
+        let mut bytes = encode(&manifest).to_vec();
+        let offset = bytes
+            .windows(path.len())
+            .position(|window| window == path.as_bytes())
+            .unwrap();
+        bytes[offset..offset + path.len()].copy_from_slice(b"parent//db");
+
+        let store = Arc::new(InMemory::new());
+        let file = Path::from("db/manifest/00000000000000000001.manifest");
+        store.put(&file, bytes.into()).await.unwrap();
+        let admin = AdminBuilder::new("db", store).build();
+
+        let err = admin.read_manifest(None).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Data);
+        assert!(err.to_string().contains("parent//db"), "{err}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2094,7 +2129,7 @@ mod tests {
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let system_clock = Arc::new(DefaultSystemClock::new());
-        let parent_path = Path::from("/tmp/test_cleanup_parent");
+        let parent_path = Path::from("/tmp/test_cleanup_parent#1");
         let clone_path = Path::from("/tmp/test_cleanup_clone");
 
         let parent_db = Db::open(parent_path.clone(), object_store.clone())
@@ -2212,6 +2247,31 @@ mod tests {
             0,
             "clone objects should be gone"
         );
+    }
+
+    #[tokio::test]
+    async fn test_delete_db_removes_ssts_and_wals_under_encoded_root() -> Result<(), crate::Error> {
+        use crate::config::{FlushOptions, FlushType};
+        use crate::Db;
+        use futures::StreamExt;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let root = "café#1/db%23";
+        let db = Db::open(root, store.clone()).await?;
+        db.put(b"k", b"v").await?;
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await?;
+        db.close().await?;
+
+        AdminBuilder::new(root, store.clone())
+            .build()
+            .delete_db(true)
+            .await?;
+        // Check the entire store so a file written under a different prefix can't escape detection.
+        assert!(store.list(None).next().await.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -2499,7 +2559,7 @@ mod tests {
         let clone_stored = StoredManifest::load(clone_ms, system_clock.clone())
             .await
             .unwrap();
-        let pinned: Vec<(String, Uuid)> = clone_stored
+        let pinned: Vec<(Path, Uuid)> = clone_stored
             .manifest()
             .external_dbs
             .iter()
@@ -2513,10 +2573,7 @@ mod tests {
             .expect("delete should succeed");
 
         for (parent_path, checkpoint_id) in pinned {
-            let ms = Arc::new(ManifestStore::new(
-                &parent_path.into(),
-                object_store.clone(),
-            ));
+            let ms = Arc::new(ManifestStore::new(&parent_path, object_store.clone()));
             let stored = StoredManifest::load(ms, system_clock.clone())
                 .await
                 .unwrap();

@@ -1899,7 +1899,7 @@ mod tests {
         let manifest_store = test_provider.manifest_store();
 
         let parent_manifest = Manifest::initial(ManifestCore::new());
-        let parent_path = "/tmp/parent_store".to_string();
+        let parent_path = Path::from("/tmp/parent_store");
         let source_checkpoint_id = Uuid::new_v4();
 
         let _ = StoredManifest::store_uninitialized_clone(
