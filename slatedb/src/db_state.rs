@@ -1031,6 +1031,49 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn test_try_modify_discards_changes_on_err_and_commits_on_ok() {
+        let mut db_state = DbState::new(new_dirty_manifest());
+        db_state.freeze_memtable(1);
+        let initial_state = db_state.state();
+        let failed_l0 = create_compacted_sst_view_with_bounds(b"a", Some(b"m"));
+        let committed_l0 = create_compacted_sst_view_with_bounds(b"n", Some(b"z"));
+
+        let err: Result<u64, &'static str> = db_state.try_modify(|modifier| {
+            modifier.state.imm_memtable.pop_back();
+            let core = &mut modifier.state.manifest.value.core;
+            Arc::make_mut(&mut core.tree).l0.push_front(failed_l0);
+            core.replay_after_wal_id = 1;
+            core.last_l0_seq = 10;
+            Err("rejected")
+        });
+
+        assert_eq!(err, Err("rejected"));
+        assert!(Arc::ptr_eq(&initial_state, &db_state.state()));
+        assert_eq!(db_state.state().imm_memtable.len(), 1);
+        assert!(db_state.state().core().tree.l0.is_empty());
+        assert_eq!(db_state.state().core().replay_after_wal_id, 0);
+        assert_eq!(db_state.state().core().last_l0_seq, 0);
+
+        let committed_l0_id = committed_l0.id;
+        let ok: Result<u64, &'static str> = db_state.try_modify(|modifier| {
+            modifier.state.imm_memtable.pop_back();
+            let core = &mut modifier.state.manifest.value.core;
+            Arc::make_mut(&mut core.tree).l0.push_front(committed_l0);
+            core.replay_after_wal_id = 1;
+            core.last_l0_seq = 20;
+            Ok(42)
+        });
+
+        assert_eq!(ok, Ok(42));
+        assert!(!Arc::ptr_eq(&initial_state, &db_state.state()));
+        assert!(db_state.state().imm_memtable.is_empty());
+        assert_eq!(db_state.state().core().tree.l0.len(), 1);
+        assert_eq!(db_state.state().core().tree.l0[0].id, committed_l0_id);
+        assert_eq!(db_state.state().core().replay_after_wal_id, 1);
+        assert_eq!(db_state.state().core().last_l0_seq, 20);
+    }
+
+    #[test]
     fn test_should_merge_db_state_with_new_checkpoints() {
         // given:
         let mut db_state = DbState::new(new_dirty_manifest());
