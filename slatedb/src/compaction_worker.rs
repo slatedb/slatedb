@@ -73,7 +73,7 @@ use crate::config::CompactionWorkerOptions;
 use crate::db_state::SortedRun;
 use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, MessageTickerDef};
 use crate::error::SlateDBError;
-use crate::manifest::store::ManifestStore;
+use crate::manifest::store::StoredManifest;
 use crate::manifest::ManifestCore;
 use crate::merge_operator::MergeOperatorType;
 use crate::subcompaction::Subcompaction;
@@ -179,7 +179,7 @@ pub(crate) struct CompactionWorkerHandler {
     worker_id: String,
     options: Arc<CompactionWorkerOptions>,
     compactions_store: Arc<CompactionsStore>,
-    manifest_store: Arc<ManifestStore>,
+    manifest: StoredManifest,
     executor: Arc<dyn CompactionExecutor + Send + Sync>,
     clock: Arc<dyn SystemClock>,
     /// Lazily-initialized handle for CAS reads/writes on `.compactions`. The
@@ -201,7 +201,7 @@ impl CompactionWorkerHandler {
         worker_id: String,
         options: Arc<CompactionWorkerOptions>,
         compactions_store: Arc<CompactionsStore>,
-        manifest_store: Arc<ManifestStore>,
+        manifest: StoredManifest,
         executor: Arc<dyn CompactionExecutor + Send + Sync>,
         clock: Arc<dyn SystemClock>,
         rand: Arc<DbRand>,
@@ -211,7 +211,7 @@ impl CompactionWorkerHandler {
             worker_id,
             options,
             compactions_store,
-            manifest_store,
+            manifest,
             executor,
             clock,
             stored: None,
@@ -225,7 +225,7 @@ impl CompactionWorkerHandler {
     /// the handler reads completion messages from. Shared between the
     /// standalone `run()` path and the embedded-worker path in `Compactor::run`.
     pub(crate) fn build_worker_handler(
-        manifest_store: Arc<ManifestStore>,
+        manifest: StoredManifest,
         compactions_store: Arc<CompactionsStore>,
         table_store: Arc<TableStore>,
         options: Arc<CompactionWorkerOptions>,
@@ -273,7 +273,7 @@ impl CompactionWorkerHandler {
             worker_id,
             options.clone(),
             compactions_store.clone(),
-            manifest_store.clone(),
+            manifest,
             executor,
             system_clock.clone(),
             rand.clone(),
@@ -387,10 +387,11 @@ impl CompactionWorkerHandler {
         // newer spec whose source ids were recycled in the meantime (e.g. a
         // sorted run rebuilt with the same id), which the id-equality
         // validation in `build_job_args` cannot detect.
-        let manifest = self.manifest_store.read_latest_manifest().await?;
+        let db_state = &self.manifest.refresh().await?.core;
+        let stored = self.stored.as_mut().expect(Self::EXPECT_LOADED);
 
         for compaction in claimed {
-            match Self::build_job_args(&compaction, manifest.core(), &self.worker_id) {
+            match Self::build_job_args(&compaction, db_state, &self.worker_id) {
                 Ok(args) => {
                     info!(
                         "claimed compaction [worker_id={}, id={}]",
@@ -408,7 +409,7 @@ impl CompactionWorkerHandler {
                         compaction.id(),
                         e
                     );
-                    self.release_claim(compaction.id()).await?;
+                    Self::release_claim(stored, &self.worker_id, compaction.id()).await?;
                 }
             }
         }
@@ -652,10 +653,12 @@ impl CompactionWorkerHandler {
 
     /// Returns a claim to `Scheduled` so it can be re-attempted by any worker
     /// (used when execution fails or when the worker shuts down gracefully).
-    async fn release_claim(&mut self, compaction_id: Ulid) -> Result<(), SlateDBError> {
-        let worker_id = self.worker_id.as_str();
+    async fn release_claim(
+        stored: &mut StoredCompactions,
+        worker_id: &str,
+        compaction_id: Ulid,
+    ) -> Result<(), SlateDBError> {
         loop {
-            let stored = self.stored.as_mut().expect(Self::EXPECT_LOADED);
             stored.refresh().await?;
             let mut dirty = stored.prepare_dirty()?;
             let Some(existing) = dirty.value.get(&compaction_id).cloned() else {
@@ -698,7 +701,8 @@ impl CompactionWorkerHandler {
             Ok(sorted_run) => self.write_compacted(id, sorted_run).await?,
             Err(e) => {
                 error!("compaction job failed [id={}, error={:?}]", id, e);
-                self.release_claim(id).await?;
+                let stored = self.stored.as_mut().expect(Self::EXPECT_LOADED);
+                Self::release_claim(stored, &self.worker_id, id).await?;
             }
         }
         Ok(())
@@ -766,7 +770,8 @@ impl MessageHandler<WorkerMessage> for CompactionWorkerHandler {
         self.executor.stop();
         let claimed = std::mem::take(&mut self.job_progress);
         for id in claimed.into_keys() {
-            if let Err(e) = self.release_claim(id).await {
+            let stored = self.stored.as_mut().expect(Self::EXPECT_LOADED);
+            if let Err(e) = Self::release_claim(stored, &self.worker_id, id).await {
                 error!(
                     "failed to release claim on shutdown [worker_id={}, id={}, error={:?}]",
                     self.worker_id, id, e
@@ -787,7 +792,7 @@ mod tests {
     use crate::compactor_state::{Compaction, CompactionSpec, SourceId};
     use crate::db_state::{SsTableHandle, SsTableId, SsTableInfo, SsTableView};
     use crate::format::sst::{SsTableFormat, SST_FORMAT_VERSION_LATEST};
-    use crate::manifest::store::StoredManifest;
+    use crate::manifest::store::ManifestStore;
     use crate::manifest::ManifestCore;
     use crate::tablestore::{TableStore, TableStoreKind};
     use crate::test_utils::{build_sorted_runs, write_ssts, GatedObjectStore};
@@ -840,6 +845,7 @@ mod tests {
     }
 
     struct WorkerFixture {
+        manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
         executor: Arc<NoopExecutor>,
         handler: CompactionWorkerHandler,
@@ -881,9 +887,10 @@ mod tests {
                 sst_info,
             ));
             Arc::make_mut(&mut core.tree).l0.push_back(l0_view.clone());
-            StoredManifest::create_new_db(manifest_store.clone(), core, clock.clone())
-                .await
-                .unwrap();
+            let manifest =
+                StoredManifest::create_new_db(manifest_store.clone(), core, clock.clone())
+                    .await
+                    .unwrap();
 
             // Coordinator normally creates `.compactions` on startup. Seed it
             // here for the worker.
@@ -896,7 +903,7 @@ mod tests {
                 worker_id.to_string(),
                 Arc::new(options),
                 compactions_store.clone(),
-                manifest_store.clone(),
+                manifest,
                 executor.clone(),
                 clock,
                 Arc::new(DbRand::new(0)),
@@ -911,6 +918,7 @@ mod tests {
                 .expect("compactions file seeded above");
 
             Self {
+                manifest_store,
                 compactions_store,
                 executor,
                 handler,
@@ -946,6 +954,14 @@ mod tests {
     #[tokio::test]
     async fn test_worker_claims_scheduled_compaction() {
         let mut fx = WorkerFixture::new("worker-A").await;
+        // Advance the manifest after the worker has taken its startup snapshot.
+        let mut writer = StoredManifest::load(fx.manifest_store.clone(), fx.handler.clock.clone())
+            .await
+            .unwrap();
+        let mut dirty = writer.prepare_dirty().unwrap();
+        dirty.value.core.last_l0_clock_tick = 42;
+        writer.update(dirty).await.unwrap();
+
         let id = Ulid::from_parts(1, 0);
         fx.seed_scheduled_compaction(id, vec![SourceId::SstView(fx.l0_view.id)])
             .await;
@@ -963,6 +979,7 @@ mod tests {
         let jobs = fx.executor.jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].compaction_id, id);
+        assert_eq!(jobs[0].compaction_clock_tick, 42);
 
         // And the worker tracks the job locally.
         assert!(fx.handler.job_progress.contains_key(&id));
@@ -1214,7 +1231,18 @@ mod tests {
     async fn test_worker_start_then_stop() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from(ROOT);
-        let worker = crate::db::builder::CompactionWorkerBuilder::new(path, object_store)
+        let builder = || crate::CompactionWorkerBuilder::new(path.clone(), object_store.clone());
+        let error = builder().build().await.err().expect("manifest is missing");
+        assert_eq!(error.kind(), crate::ErrorKind::Data);
+
+        StoredManifest::create_new_db(
+            Arc::new(ManifestStore::new(&path, object_store.clone())),
+            ManifestCore::new(),
+            Arc::new(DefaultSystemClock::new()),
+        )
+        .await
+        .unwrap();
+        let worker = builder()
             .build()
             .await
             .expect("failed to build compaction worker");
@@ -1365,7 +1393,7 @@ mod tests {
             tree.l0.extend(l0_sst_views.clone());
             tree.compacted = sorted_runs.clone();
         }
-        StoredManifest::create_new_db(manifest_store.clone(), core, clock.clone())
+        let manifest = StoredManifest::create_new_db(manifest_store, core, clock.clone())
             .await
             .unwrap();
         StoredCompactions::create(compactions_store.clone(), 0)
@@ -1395,7 +1423,7 @@ mod tests {
             "worker-plan-hb".to_string(),
             options.clone(),
             compactions_store.clone(),
-            manifest_store,
+            manifest,
             executor.clone(),
             clock.clone(),
             Arc::new(DbRand::new(0)),
