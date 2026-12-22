@@ -403,11 +403,11 @@ impl DbInner {
             .flush_memtables(
                 target,
                 || self.batch_writer_barrier(),
-                || async {
-                    Ok(self
-                        .request_batch_writer_flush(true)
-                        .await?
-                        .expect("freeze_memtable=true always returns through_seq"))
+                |target_seq| async move {
+                    if self.wal_enabled && self.oracle.last_remote_persisted_seq() < target_seq {
+                        self.request_batch_writer_flush(false).await?;
+                    }
+                    Ok(())
                 },
             )
             .await
@@ -6553,6 +6553,284 @@ mod tests {
             .unwrap()
             .expect_err("close should return the manifest write error");
         assert_eq!(err.kind(), crate::ErrorKind::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn test_close_returns_panic_when_manifest_writer_panics() {
+        let main_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let wal_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        settings.object_store_max_retries = Some(0);
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_close_returns_panic_when_manifest_writer_panics",
+                main_gated.clone(),
+            )
+            .with_wal_object_store(wal_store)
+            .with_settings(settings)
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        db.put(b"k1", b"v1").await.unwrap();
+        let puts_before = main_gated.put_opts_gate.arrivals();
+        main_gated.put_opts_gate.close();
+
+        let db_close = db.clone();
+        let close_task = tokio::spawn(async move {
+            db_close
+                .close_with_options(CloseOptions {
+                    flush_type: Some(FlushType::MemTable),
+                })
+                .await
+        });
+
+        // Admit the L0 SST upload, then panic inside the manifest put in ManifestWriterHandler.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            main_gated.put_opts_gate.wait_for_arrivals(puts_before + 1),
+        )
+        .await
+        .expect("timed out waiting for L0 SST upload during close");
+        main_gated.put_opts_gate.admit(1);
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            main_gated.put_opts_gate.wait_for_arrivals(puts_before + 2),
+        )
+        .await
+        .expect("timed out waiting for manifest write during close");
+        main_gated
+            .put_opts_gate
+            .set_error(|| panic!("simulated manifest writer panic during close"));
+        main_gated.put_opts_gate.admit(1);
+
+        let err = tokio::time::timeout(Duration::from_secs(5), close_task)
+            .await
+            .expect("close timed out")
+            .unwrap()
+            .expect_err("close should return the panic error instead of Closed(Clean)");
+        assert_eq!(err.kind(), crate::ErrorKind::Closed(CloseReason::Panic));
+        assert_eq!(
+            main_gated.put_opts_gate.arrivals(),
+            puts_before + 2,
+            "panicked manifest writer must not attempt a cleanup manifest write"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unpolled_memtable_flush_future_does_not_block_flush_or_close() {
+        let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let path = "/tmp/test_unpolled_memtable_flush_future_does_not_block_flush_or_close";
+        let db = Arc::new(
+            Db::builder(path, main_store.clone())
+                .with_wal_object_store(wal_gated.clone())
+                .with_settings(settings.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        db.put(b"k1", b"v1").await.unwrap();
+
+        let wal_puts_before = wal_gated.put_opts_gate.arrivals();
+        wal_gated.put_opts_gate.close();
+
+        // Pin a flush future, poll it until the coordinator hits the WAL PUT gate, then stop
+        // polling it without dropping it.
+        let mut stalled_flush = Box::pin(db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        }));
+        tokio::select! {
+            res = &mut stalled_flush => {
+                panic!("stalled flush should not complete while WAL gate is closed: {res:?}");
+            }
+            _ = wal_gated.put_opts_gate.wait_for_arrivals(wal_puts_before + 1) => {}
+        }
+
+        // Release WAL uploads while `stalled_flush` remains alive and unpolled.
+        wal_gated.put_opts_gate.release();
+
+        db.put(b"k2", b"v2").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            }),
+        )
+        .await
+        .expect("later flush blocked behind unpolled flush future")
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), db.close())
+            .await
+            .expect("close blocked behind unpolled flush future")
+            .unwrap();
+
+        drop(stalled_flush);
+
+        let reopened = Db::builder(path, main_store)
+            .with_wal_object_store(wal_gated)
+            .with_settings(settings)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(reopened.get(b"k1").await.unwrap(), Some(Bytes::from("v1")));
+        assert_eq!(reopened.get(b"k2").await.unwrap(), Some(Bytes::from("v2")));
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_follower_memtable_flush_advances_wal_durability_during_l0_upload() {
+        let main_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let wal_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_follower_memtable_flush_advances_wal_durability_during_l0_upload",
+                main_gated.clone(),
+            )
+            .with_wal_object_store(wal_store)
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_puts = main_gated.put_opts_gate.arrivals();
+        main_gated.put_opts_gate.close();
+
+        // Start Round 1 for k1 and block its L0 upload at the main object store gate.
+        let db1 = db.clone();
+        let caller1 = tokio::spawn(async move {
+            db1.put(b"k1", b"v1").await.unwrap();
+            db1.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            main_gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for Round 1 L0 upload");
+
+        // Write k2 without waiting for WAL durability, then start a follower MemTable flush.
+        let handle2 = db.put(b"k2", b"v2").await.unwrap();
+        let db2 = db.clone();
+        let caller2 = tokio::spawn(async move {
+            db2.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+        });
+
+        // Even while Round 1's L0 upload is still blocked, the follower must flush the WAL
+        // so k2 becomes WAL-durable and `DbStatus::durable_seq` advances.
+        tokio::time::timeout(Duration::from_secs(5), handle2.await_durable())
+            .await
+            .expect("follower did not flush WAL while waiting on Round 1 L0 upload")
+            .unwrap();
+        assert!(db.status().durable_seq >= handle2.seqnum());
+        assert_eq!(
+            lookup_metric(&recorder, IMMUTABLE_MEMTABLE_FLUSHES),
+            Some(0)
+        );
+        assert_eq!(db.inner.state.read().state().imm_memtable.len(), 1);
+
+        main_gated.put_opts_gate.release();
+        caller1.await.unwrap();
+        caller2.await.unwrap();
+        assert_eq!(
+            lookup_metric(&recorder, IMMUTABLE_MEMTABLE_FLUSHES),
+            Some(2)
+        );
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_flush_leader_returns_when_target_imm_commits_before_newer_imm() {
+        let main_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let wal_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut settings = test_db_options(0, 128, None);
+        settings.flush_interval = None;
+        settings.l0_max_ssts = 1;
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_flush_leader_returns_when_target_imm_commits_before_newer_imm",
+                main_gated.clone(),
+            )
+            .with_wal_object_store(wal_store)
+            .with_settings(settings)
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_puts = main_gated.put_opts_gate.arrivals();
+        main_gated.put_opts_gate.close();
+
+        // Trigger a background size freeze for imm_1 (seq 1) and block its L0 upload.
+        let handle1 = db.put(b"big", vec![b'x'; 256]).await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::Wal,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            main_gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for imm_1 L0 upload");
+
+        // Write seq 2 into the active memtable before starting a flush targeting seq 1.
+        let handle2 = db.put(b"k2", b"v2").await.unwrap();
+        assert!(handle2.seqnum() > handle1.seqnum());
+
+        // Leader targets seq 1 while the freeze round captures seq 2 in imm_2.
+        // With `l0_max_ssts = 1` and no compactor, imm_2 stays stalled after imm_1 commits.
+        let db_flush = db.clone();
+        let target_seq = handle1.seqnum();
+        let leader = tokio::spawn(async move {
+            db_flush
+                .inner
+                .flush_memtables(FlushTarget::ThroughSeq(target_seq))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while db.inner.state.read().state().imm_memtable.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for imm_2 freeze");
+
+        // Release imm_1's upload and manifest write. imm_2 remains stalled on `l0_max_ssts`.
+        main_gated.put_opts_gate.release();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), leader)
+            .await
+            .expect("flush leader stalled on imm_2 instead of returning at target_seq")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.durable_seq, handle1.seqnum());
+
+        db.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

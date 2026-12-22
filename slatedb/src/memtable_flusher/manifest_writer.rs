@@ -34,12 +34,13 @@ use crate::VersionedManifest;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use parking_lot::RwLockWriteGuard;
 use slatedb_common::clock::SystemClock;
 use slatedb_txn_obj::DirtyObject;
 use std::cmp;
 use std::collections::{BTreeMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -286,11 +287,22 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
     }
 
     async fn handle(&mut self, command: ManifestWriterCommand) -> Result<(), SlateDBError> {
-        let result = self.handle_command(command).await;
-        if let Err(ref err) = result {
-            self.last_error = Some(err.clone());
+        match AssertUnwindSafe(self.handle_command(command))
+            .catch_unwind()
+            .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.last_error = Some(err.clone());
+                Err(err)
+            }
+            Err(payload) => {
+                self.last_error = Some(SlateDBError::BackgroundTaskPanic(
+                    MANIFEST_WRITER_TASK_NAME.to_string(),
+                ));
+                std::panic::resume_unwind(payload);
+            }
         }
-        result
     }
 
     async fn cleanup(
@@ -298,14 +310,52 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
         commands: BoxStream<'async_trait, ManifestWriterCommand>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
-        let effective_result = match self.last_error.take() {
-            Some(err) => Err(err),
-            None => result,
-        };
         let mut commands = commands.fuse();
-        let close_result = self
-            .try_graceful_cleanup(&mut commands, &effective_result)
-            .await;
+        match AssertUnwindSafe(self.cleanup_inner(&mut commands, result))
+            .catch_unwind()
+            .await
+        {
+            Ok(res) => res,
+            Err(payload) => {
+                let panic_err =
+                    SlateDBError::BackgroundTaskPanic(MANIFEST_WRITER_TASK_NAME.to_string());
+                while let Some(command) = commands.next().await {
+                    self.collect_pending_waiter(command, &panic_err);
+                }
+                self.fail_pending_flushes(&panic_err);
+                self.fail_pending_checkpoints(&panic_err);
+                self.fail_pending_manifest_refreshes(&panic_err);
+                self.publish_closed_error(&panic_err);
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+impl ManifestWriterHandler {
+    async fn cleanup_inner(
+        &mut self,
+        commands: &mut (impl futures::Stream<Item = ManifestWriterCommand> + Unpin),
+        result: Result<(), SlateDBError>,
+    ) -> Result<(), SlateDBError> {
+        let last_error = self.last_error.take();
+        // Preserve an earlier DB-wide fatal error. Fall back to `last_error` only when
+        // `result` is `Ok(())` (for example, after `Db::close` records `Ok(())`).
+        let effective_result = match result {
+            Err(err) => Err(err),
+            Ok(()) => match last_error {
+                Some(err) => Err(err),
+                None => Ok(()),
+            },
+        };
+        // Skip graceful cleanup after a panic so we do not drain work or write the manifest
+        // from a panicked handler.
+        let close_result = if matches!(effective_result, Err(SlateDBError::BackgroundTaskPanic(_)))
+        {
+            Ok(())
+        } else {
+            self.try_graceful_cleanup(commands, &effective_result).await
+        };
         let error = effective_result
             .and(close_result.clone())
             .err()
@@ -316,6 +366,11 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
         self.fail_pending_flushes(&error);
         self.fail_pending_checkpoints(&error);
         self.fail_pending_manifest_refreshes(&error);
+        self.publish_closed_error(&error);
+        close_result
+    }
+
+    fn publish_closed_error(&self, error: &SlateDBError) {
         self.progress_tx.send_if_modified(|progress| {
             if progress.closed.is_none() {
                 progress.closed = Some(error.clone());
@@ -324,11 +379,8 @@ impl MessageHandler<ManifestWriterCommand> for ManifestWriterHandler {
                 false
             }
         });
-        close_result
     }
-}
 
-impl ManifestWriterHandler {
     fn new(
         db: Arc<DbInner>,
         manifest: FenceableManifest,
@@ -1150,7 +1202,10 @@ impl ManifestWriterHandler {
             }
         }
 
-        let unfinished_checkpoints = std::mem::take(&mut self.pending_checkpoints);
+        // Take unfinished checkpoints before the final manifest write so they do not cap
+        // `last_wal_id`. The guard fails them with `BackgroundTaskPanic` if the write unwinds.
+        let mut unfinished_checkpoints =
+            UnfinishedCheckpointsGuard(std::mem::take(&mut self.pending_checkpoints));
         let write_result = if matches!(result, Err(SlateDBError::Fenced)) {
             Ok(())
         } else {
@@ -1162,10 +1217,29 @@ impl ManifestWriterHandler {
             .or_else(|| write_result.as_ref().err())
             .cloned()
             .unwrap_or(SlateDBError::Closed);
-        for checkpoint in unfinished_checkpoints {
+        unfinished_checkpoints.fail_all(&error);
+        write_result
+    }
+}
+
+/// Fails taken checkpoints with `BackgroundTaskPanic` if cleanup unwinds during manifest write.
+struct UnfinishedCheckpointsGuard(Vec<PendingCheckpoint>);
+
+impl UnfinishedCheckpointsGuard {
+    fn fail_all(&mut self, error: &SlateDBError) {
+        for checkpoint in self.0.drain(..) {
             checkpoint.send_error(error.clone());
         }
-        write_result
+    }
+}
+
+impl Drop for UnfinishedCheckpointsGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let panic_err =
+                SlateDBError::BackgroundTaskPanic(MANIFEST_WRITER_TASK_NAME.to_string());
+            self.fail_all(&panic_err);
+        }
     }
 }
 
@@ -3812,5 +3886,261 @@ mod tests {
         assert_eq!(core.last_l0_seq, last_seq);
 
         started.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn should_preserve_db_wide_fenced_error_over_last_error() {
+        use crate::dispatcher::MessageHandler;
+        let gated_store = Arc::new(crate::test_utils::GatedObjectStore::new(Arc::new(
+            InMemory::new(),
+        )));
+        let harness = setup_harness_with_dependencies(
+            "/tmp/test_manifest_writer_preserve_fenced_over_last_error",
+            Arc::new(FailPointRegistry::new()),
+            None,
+            Arc::clone(&gated_store) as Arc<dyn ObjectStore>,
+            FakeWalWriter::new(0).observer(),
+        )
+        .await;
+        let closed_result = WatchableOnceCell::new();
+        let (tracker_tx, _) =
+            crate::utils::SafeSender::unbounded_channel(closed_result.result_reader());
+        let (progress_tx, progress_rx) = watch::channel(super::L0FlushProgress::default());
+        let mut handler = ManifestWriterHandler::new(
+            harness.inner,
+            harness.manifest,
+            Duration::from_secs(3600),
+            tracker_tx,
+            watch::channel(0).1,
+            progress_tx,
+        );
+
+        let (flush_tx, flush_rx) = oneshot::channel();
+        handler.handle_flush(Some(10), flush_tx);
+        let (checkpoint_req, checkpoint_receivers) = new_test_checkpoint(cursor(10, 1), true);
+        handler
+            .handle_create_checkpoint(CheckpointOptions::default(), checkpoint_req)
+            .unwrap();
+        let (refresh_tx, refresh_rx) = oneshot::channel();
+        handler.pending_manifest_refreshes.push(refresh_tx);
+
+        // Simulate a secondary handler error recorded after another task already wrote `Fenced`.
+        handler.last_error = Some(SlateDBError::InvalidDBState);
+        let puts_before = gated_store.put_opts_gate.arrivals();
+
+        let close_res = handler
+            .cleanup(
+                Box::pin(futures::stream::empty()),
+                Err(SlateDBError::Fenced),
+            )
+            .await;
+        assert!(close_res.is_ok());
+        assert_eq!(
+            gated_store.put_opts_gate.arrivals(),
+            puts_before,
+            "fenced DB must not attempt a cleanup manifest write"
+        );
+        assert!(matches!(flush_rx.await.unwrap(), Err(SlateDBError::Fenced)));
+        assert!(matches!(
+            checkpoint_receivers.result_rx.await.unwrap(),
+            Err(SlateDBError::Fenced)
+        ));
+        assert!(matches!(
+            refresh_rx.await.unwrap(),
+            Err(SlateDBError::Fenced)
+        ));
+        assert!(matches!(
+            progress_rx.borrow().closed,
+            Some(SlateDBError::Fenced)
+        ));
+    }
+
+    #[tokio::test]
+    async fn should_publish_panic_and_skip_graceful_cleanup_when_handle_panics_during_close() {
+        use super::MANIFEST_WRITER_TASK_NAME;
+        use crate::dispatcher::MessageHandler;
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        let fp_registry = Arc::new(FailPointRegistry::new());
+        let gated_store = Arc::new(crate::test_utils::GatedObjectStore::new(Arc::new(
+            InMemory::new(),
+        )));
+        let harness = setup_harness_with_dependencies(
+            "/tmp/test_manifest_writer_handle_panic_during_close",
+            Arc::clone(&fp_registry),
+            None,
+            Arc::clone(&gated_store) as Arc<dyn ObjectStore>,
+            FakeWalWriter::new(0).observer(),
+        )
+        .await;
+        fail_parallel::cfg(Arc::clone(&fp_registry), "checkpoint-after-bound", "panic").unwrap();
+
+        let closed_result = WatchableOnceCell::new();
+        // Simulate `Db::close` writing `Ok(())` before the final flush.
+        closed_result.write_result(Ok(()));
+        let (tracker_tx, _) =
+            crate::utils::SafeSender::unbounded_channel(closed_result.result_reader());
+        let (progress_tx, progress_rx) = watch::channel(super::L0FlushProgress::default());
+        let mut handler = ManifestWriterHandler::new(
+            harness.inner,
+            harness.manifest,
+            Duration::from_secs(3600),
+            tracker_tx,
+            watch::channel(0).1,
+            progress_tx,
+        );
+
+        let (flush_tx, flush_rx) = oneshot::channel();
+        handler.handle_flush(Some(10), flush_tx);
+        let puts_before = gated_store.put_opts_gate.arrivals();
+
+        let (checkpoint_req, _checkpoint_receivers) = new_test_checkpoint(cursor(1, 0), false);
+        let unwind = AssertUnwindSafe(handler.handle(ManifestWriterCommand::CreateCheckpoint {
+            options: CheckpointOptions::default(),
+            request: checkpoint_req,
+        }))
+        .catch_unwind()
+        .await;
+        assert!(
+            unwind.is_err(),
+            "expected handle to unwind on failpoint panic"
+        );
+
+        // `MessageDispatcher::run_lifecycle` passes `Ok(())` to `cleanup` because `Db::close`
+        // already recorded `Ok(())` in `closed_result`.
+        let (queued_tx, queued_rx) = oneshot::channel();
+        let queued = futures::stream::iter(vec![ManifestWriterCommand::AwaitFlush {
+            through_seq: Some(0),
+            sender: queued_tx,
+        }]);
+        let close_res = handler.cleanup(Box::pin(queued), Ok(())).await;
+        assert!(close_res.is_ok());
+        assert_eq!(
+            gated_store.put_opts_gate.arrivals(),
+            puts_before,
+            "panicked handler must skip cleanup manifest write"
+        );
+        assert!(matches!(
+            flush_rx.await.unwrap(),
+            Err(SlateDBError::BackgroundTaskPanic(ref task)) if task == MANIFEST_WRITER_TASK_NAME
+        ));
+        assert!(matches!(
+            queued_rx.await.unwrap(),
+            Err(SlateDBError::BackgroundTaskPanic(ref task)) if task == MANIFEST_WRITER_TASK_NAME
+        ));
+        assert!(matches!(
+            progress_rx.borrow().closed,
+            Some(SlateDBError::BackgroundTaskPanic(ref task)) if task == MANIFEST_WRITER_TASK_NAME
+        ));
+    }
+
+    #[tokio::test]
+    async fn should_publish_panic_when_cleanup_panics_during_close() {
+        use super::MANIFEST_WRITER_TASK_NAME;
+        use crate::dispatcher::MessageHandler;
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        let gated_store = Arc::new(crate::test_utils::GatedObjectStore::new(Arc::new(
+            InMemory::new(),
+        )));
+        let harness = setup_harness_with_dependencies(
+            "/tmp/test_manifest_writer_cleanup_panic_during_close",
+            Arc::new(FailPointRegistry::new()),
+            None,
+            Arc::clone(&gated_store) as Arc<dyn ObjectStore>,
+            FakeWalWriter::new(0).observer(),
+        )
+        .await;
+
+        let closed_result = WatchableOnceCell::new();
+        closed_result.write_result(Ok(()));
+        let (tracker_tx, _) =
+            crate::utils::SafeSender::unbounded_channel(closed_result.result_reader());
+        let (progress_tx, progress_rx) = watch::channel(super::L0FlushProgress::default());
+        let mut handler = ManifestWriterHandler::new(
+            harness.inner,
+            harness.manifest,
+            Duration::from_secs(3600),
+            tracker_tx,
+            watch::channel(0).1,
+            progress_tx,
+        );
+
+        let (flush_tx, flush_rx) = oneshot::channel();
+        handler.handle_flush(Some(10), flush_tx);
+        let (checkpoint_req, checkpoint_receivers) = new_test_checkpoint(cursor(10, 1), true);
+        handler
+            .handle_create_checkpoint(CheckpointOptions::default(), checkpoint_req)
+            .unwrap();
+        // Trigger a panic inside `write_current_manifest_safely` during cleanup.
+        gated_store
+            .put_opts_gate
+            .set_error(|| panic!("simulated cleanup manifest put panic"));
+
+        let unwind = AssertUnwindSafe(handler.cleanup(Box::pin(futures::stream::empty()), Ok(())))
+            .catch_unwind()
+            .await;
+        assert!(unwind.is_err(), "expected cleanup to unwind on panic");
+        assert!(matches!(
+            flush_rx.await.unwrap(),
+            Err(SlateDBError::BackgroundTaskPanic(ref task)) if task == MANIFEST_WRITER_TASK_NAME
+        ));
+        assert!(matches!(
+            checkpoint_receivers.result_rx.await.unwrap(),
+            Err(SlateDBError::BackgroundTaskPanic(ref task)) if task == MANIFEST_WRITER_TASK_NAME
+        ));
+        assert!(matches!(
+            progress_rx.borrow().closed,
+            Some(SlateDBError::BackgroundTaskPanic(ref task)) if task == MANIFEST_WRITER_TASK_NAME
+        ));
+
+        // Also verify queued commands still in the stream fail when cleanup panics while draining.
+        let fp_registry = Arc::new(FailPointRegistry::new());
+        let harness2 = setup_harness(
+            "/tmp/test_manifest_writer_cleanup_drain_panic_during_close",
+            Arc::clone(&fp_registry),
+        )
+        .await;
+        fail_parallel::cfg(Arc::clone(&fp_registry), "checkpoint-after-bound", "panic").unwrap();
+        let closed_result2 = WatchableOnceCell::new();
+        closed_result2.write_result(Ok(()));
+        let (tracker_tx2, _) =
+            crate::utils::SafeSender::unbounded_channel(closed_result2.result_reader());
+        let (progress_tx2, progress_rx2) = watch::channel(super::L0FlushProgress::default());
+        let mut handler2 = ManifestWriterHandler::new(
+            harness2.inner,
+            harness2.manifest,
+            Duration::from_secs(3600),
+            tracker_tx2,
+            watch::channel(0).1,
+            progress_tx2,
+        );
+        let (panic_cp_req, _panic_cp_rx) = new_test_checkpoint(cursor(1, 0), false);
+        let (queued_flush_tx, queued_flush_rx) = oneshot::channel();
+        let queued = futures::stream::iter(vec![
+            ManifestWriterCommand::CreateCheckpoint {
+                options: CheckpointOptions::default(),
+                request: panic_cp_req,
+            },
+            ManifestWriterCommand::AwaitFlush {
+                through_seq: Some(5),
+                sender: queued_flush_tx,
+            },
+        ]);
+        let unwind2 = AssertUnwindSafe(handler2.cleanup(Box::pin(queued), Ok(())))
+            .catch_unwind()
+            .await;
+        assert!(
+            unwind2.is_err(),
+            "expected cleanup drain to unwind on panic"
+        );
+        assert!(matches!(
+            queued_flush_rx.await.unwrap(),
+            Err(SlateDBError::BackgroundTaskPanic(ref task)) if task == MANIFEST_WRITER_TASK_NAME
+        ));
+        assert!(matches!(
+            progress_rx2.borrow().closed,
+            Some(SlateDBError::BackgroundTaskPanic(ref task)) if task == MANIFEST_WRITER_TASK_NAME
+        ));
     }
 }
