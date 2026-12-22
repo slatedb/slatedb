@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +15,7 @@ use async_trait::async_trait;
 use futures::{stream::BoxStream, FutureExt, StreamExt};
 use log::{error, trace, warn};
 use slatedb_common::metrics::MetricsRecorderHelper;
-use tokio::{runtime::Handle, sync::oneshot};
+use tokio::{runtime::Handle, sync::watch};
 use tracing::instrument;
 
 use super::store::WalTableStore;
@@ -54,10 +53,8 @@ pub(crate) struct SlateDbWalWriter {
     table_store: Arc<WalTableStore>,
     max_wal_bytes_size: usize,
     max_wal_flushes_before_l0_flush: u64,
-    /// The largest flush_epoch for which a size-triggered flush request has been
-    /// sent. Compared against `flush_epoch` in the inner struct to avoid sending
-    /// redundant flush requests for the same WAL.
-    last_flush_requested_epoch: AtomicU64,
+    /// Broadcasts durable WAL progress and terminal close reasons to flush waiters.
+    flush_progress_tx: watch::Sender<WalFlushProgress>,
     /// task executor for the background worker.
     task_executor: Arc<MessageHandlerExecutor>,
 }
@@ -69,10 +66,10 @@ struct SlateDbWalWriterInner {
     immutable_wals: VecDeque<(u64, Arc<WalBuffer>)>,
     /// The next wal id that will be generated
     next_wal_id: u64,
-    /// Monotonically increasing epoch incremented each time the current WAL is
-    /// frozen. Used with `last_flush_requested_epoch` to deduplicate size-triggered
-    /// flush requests.
-    flush_epoch: u64,
+    /// True after a caller queues `FreezeAndFlush` and before the worker freezes `current_wal`.
+    freeze_and_flush_queued: bool,
+    /// Highest sequence number appended to the WAL.
+    last_appended_seq: Option<u64>,
     /// The flusher will update the last_flushed_wal_id and last_flushed_seq when the flush is done.
     last_flushed_wal_id: u64,
     /// The last seq that was flushed to the WAL. This value will be None until the first flush.
@@ -81,6 +78,17 @@ struct SlateDbWalWriterInner {
     flush_task_exited_reason: Option<WalError>,
     /// The channel to send the flush work to the background worker.
     flush_tx: SafeSender<WalFlushWork>,
+}
+
+/// Durable WAL progress shared with flush waiters.
+#[derive(Clone, Debug)]
+struct WalFlushProgress {
+    /// Highest WAL file ID persisted to object storage.
+    last_flushed_wal_id: u64,
+    /// Highest sequence number persisted to object storage, or `None` before the first flush.
+    last_flushed_seq: Option<u64>,
+    /// Terminal reason when the WAL closes or fails.
+    closed_reason: Option<WalError>,
 }
 
 /// Stores entries to the write-ahead log (WAL) in memory.
@@ -95,8 +103,8 @@ struct SlateDbWalWriterInner {
 struct WalBuffer {
     /// queue for the entries
     entries: VecDeque<RowEntry>,
-    /// the sequence number of the most recent addition to this WAL buffer
-    last_seq: u64,
+    /// Sequence number of the most recent entry added to this WAL buffer.
+    last_seq: Option<u64>,
     /// size of the entries that has been added to the WAL buffer in bytes
     entries_size: usize,
 }
@@ -122,10 +130,16 @@ impl SlateDbWalWriter {
         let current_wal = WalBuffer::new();
         let immutable_wals = VecDeque::new();
         let (flush_tx, flush_rx) = SafeSender::unbounded_channel(closed_result_reader);
+        let (flush_progress_tx, _) = watch::channel(WalFlushProgress {
+            last_flushed_wal_id,
+            last_flushed_seq: None,
+            closed_reason: None,
+        });
         let inner = SlateDbWalWriterInner {
             current_wal,
             immutable_wals,
-            flush_epoch: 1,
+            freeze_and_flush_queued: false,
+            last_appended_seq: None,
             last_flushed_wal_id,
             next_wal_id: last_flushed_wal_id + 1,
             last_flushed_seq: None,
@@ -140,6 +154,7 @@ impl SlateDbWalWriter {
             inner: inner.clone(),
             table_store: table_store.clone(),
             stats: stats.clone(),
+            flush_progress_tx: flush_progress_tx.clone(),
             listener: None,
         };
         task_executor.add_handler(
@@ -154,53 +169,31 @@ impl SlateDbWalWriter {
             table_store,
             max_wal_bytes_size,
             max_wal_flushes_before_l0_flush,
-            last_flush_requested_epoch: AtomicU64::new(0),
+            flush_progress_tx,
             task_executor,
         })
     }
 
-    /// Check if we need to flush the wal with considering max_wal_size. the checking over `max_wal_size`
-    /// is not very strict, we have to ensure a write batch into a single WAL file.
-    ///
-    /// It's the caller's duty to call `maybe_trigger_flush` after calling `append`.
-    fn maybe_trigger_flush(&self) -> Result<(), WalError> {
-        let (need_flush, flush_epoch) = {
-            let inner = self.inner.read();
-            // checks the size of the current wal
-            let (need_flush, flush_epoch) =
-                inner.needs_flush(&self.table_store, self.max_wal_bytes_size);
-            (need_flush, flush_epoch)
-        };
-        if need_flush {
-            // Only send a flush request if one hasn't already been sent for this epoch.
-            // compare_exchange ensures only one writer wins per epoch.
-            let last = self.last_flush_requested_epoch.load(Ordering::Relaxed);
-            if last < flush_epoch
-                && self
-                    .last_flush_requested_epoch
-                    .compare_exchange(last, flush_epoch, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                self.send_flush_request(None)?;
+    /// Waits until `is_satisfied` holds or the WAL closes.
+    fn wait_for_progress(
+        mut progress_rx: watch::Receiver<WalFlushProgress>,
+        is_satisfied: impl Fn(&WalFlushProgress) -> bool + Send + Sync + 'static,
+    ) -> FlushResultFuture {
+        async move {
+            // Suspend until the target becomes durable or the WAL closes.
+            let result = progress_rx
+                .wait_for(|progress| is_satisfied(progress) || progress.closed_reason.is_some())
+                .await;
+            match result {
+                // Return Ok if durability arrived before the caller polled a later close.
+                Ok(progress) if is_satisfied(&progress) => Ok(()),
+                // Return the close or flush error when the WAL closes before durability.
+                Ok(progress) => Err(progress.closed_reason.clone().unwrap_or(WalError::Closed)),
+                // Treat a dropped watch sender as a closed WAL.
+                Err(_) => Err(WalError::Closed),
             }
         }
-
-        let status = self.status()?;
-        self.stats
-            .estimated_bytes
-            .set(status.estimated_bytes as i64);
-        Ok(())
-    }
-
-    /// Send a flush request to the background flush worker.
-    fn send_flush_request(
-        &self,
-        result_tx: Option<oneshot::Sender<Result<(), WalError>>>,
-    ) -> Result<(), WalError> {
-        self.stats.flush_requests.increment(1);
-        self.inner
-            .read()
-            .send_flush_msg(WalFlushWork::FreezeAndFlush { result_tx })
+        .boxed()
     }
 }
 
@@ -212,8 +205,15 @@ impl WalWriter for SlateDbWalWriter {
 
     /// Append row entries to the current WAL. Returns a watcher for durability notification.
     async fn append(&mut self, entries: &[RowEntry]) -> Result<(), WalError> {
-        self.inner.write().append(entries)?;
-        self.maybe_trigger_flush()?;
+        let (queued, estimated_bytes) = {
+            let mut inner = self.inner.write();
+            inner.append(entries)?;
+            inner.maybe_trigger_flush(&self.table_store, self.max_wal_bytes_size)?
+        };
+        if queued {
+            self.stats.flush_requests.increment(1);
+        }
+        self.stats.estimated_bytes.set(estimated_bytes as i64);
         Ok(())
     }
 
@@ -233,35 +233,60 @@ impl WalWriter for SlateDbWalWriter {
     }
 
     async fn flush(&mut self) -> Result<WalFlushResult, WalError> {
-        let (result_tx, result_rx) = oneshot::channel();
+        self.stats.flush_requests.increment(1);
         let wal_id = {
             let mut inner = self.inner.write();
             inner.check_exited()?;
-            let wal_id = inner.freeze_current_wal();
-            inner.send_flush_msg(WalFlushWork::FlushFrozen { result_tx })?;
-            wal_id
+            // Queue `FlushFrozen` before freezing so a send failure leaves WAL state unchanged.
+            if !inner.current_wal.is_empty() && !inner.freeze_and_flush_queued {
+                inner.send_flush_msg(WalFlushWork::FlushFrozen)?;
+            }
+            inner.freeze_current_wal()
         };
-        self.stats.flush_requests.increment(1);
+        // Read published progress (updated after `notify_listener`) so callers never observe
+        // completion before `WalEvent::WalFlushed` updates `DbStatus::durable_seq`.
+        if wal_id <= self.flush_progress_tx.borrow().last_flushed_wal_id {
+            return Ok(WalFlushResult {
+                wal_id,
+                completion: async { Ok(()) }.boxed(),
+            });
+        }
         Ok(WalFlushResult {
             wal_id,
-            completion: async {
-                result_rx
-                    .await
-                    .unwrap_or_else(|e| Err(WalError::InternalError(Arc::new(e))))
-            }
-            .boxed(),
+            completion: Self::wait_for_progress(self.flush_progress_tx.subscribe(), move |p| {
+                p.last_flushed_wal_id >= wal_id
+            }),
         })
     }
 
     async fn request_flush(&mut self) -> Result<FlushResultFuture, WalError> {
-        let (result_tx, result_rx) = oneshot::channel();
-        self.send_flush_request(Some(result_tx))?;
-        Ok(async {
-            result_rx
-                .await
-                .unwrap_or_else(|e| Err(WalError::InternalError(Arc::new(e))))
+        self.stats.flush_requests.increment(1);
+        let target_seq = {
+            let mut inner = self.inner.write();
+            inner.check_exited()?;
+            let Some(target_seq) = inner.last_appended_seq else {
+                return Ok(async { Ok(()) }.boxed());
+            };
+            // Queue one `FreezeAndFlush` when `current_wal` has rows and no message waits in the
+            // queue. When `current_wal` is empty, `immutable_wals` already holds `target_seq`.
+            if !inner.current_wal.is_empty() {
+                inner.queue_freeze_and_flush()?;
+            }
+            target_seq
+        };
+        // Read published progress (updated after `notify_listener`) for the fast path.
+        if self
+            .flush_progress_tx
+            .borrow()
+            .last_flushed_seq
+            .is_some_and(|seq| seq >= target_seq)
+        {
+            return Ok(async { Ok(()) }.boxed());
         }
-        .boxed())
+        Ok(Self::wait_for_progress(
+            self.flush_progress_tx.subscribe(),
+            move |p| p.last_flushed_seq.is_some_and(|seq| seq >= target_seq),
+        ))
     }
 
     async fn close(&mut self) -> Result<(), WalError> {
@@ -275,6 +300,7 @@ impl WalWriter for SlateDbWalWriter {
         self.inner
             .write()
             .mark_closed(WalError::Closed, &self.table_store);
+        publish_closed(&self.flush_progress_tx, WalError::Closed);
         Ok(())
     }
 }
@@ -289,11 +315,7 @@ impl SlateDbWalWriterInner {
 
     fn send_flush_msg(&self, msg: WalFlushWork) -> Result<(), WalError> {
         self.check_exited()?;
-        // TODO: there is a small window here where the dispatcher closes `flush_rx` before
-        //       calling cleanup. In this case we may have exited with a different error than
-        //       a clean close. To fix this we'd need some pre-cleanup hook the dispatcher can
-        //       call to propagate the error
-        self.flush_tx.send(msg).map_err(|_e| WalError::Closed)
+        self.flush_tx.send(msg).map_err(WalError::from)
     }
 
     fn append(&mut self, entries: &[RowEntry]) -> Result<(), WalError> {
@@ -302,10 +324,40 @@ impl SlateDbWalWriterInner {
         for entry in entries {
             self.current_wal.append(entry.clone());
         }
+        if let Some(seq) = self.current_wal.last_seq() {
+            self.last_appended_seq = Some(seq);
+        }
         Ok(())
     }
 
-    fn needs_flush(&self, table_store: &WalTableStore, max_wal_bytes_size: usize) -> (bool, u64) {
+    /// Queues one `FreezeAndFlush` message when no message already waits in the channel.
+    /// Returns `true` when this call queues a new message.
+    fn queue_freeze_and_flush(&mut self) -> Result<bool, WalError> {
+        if self.freeze_and_flush_queued {
+            return Ok(false);
+        }
+        self.send_flush_msg(WalFlushWork::FreezeAndFlush)?;
+        self.freeze_and_flush_queued = true;
+        Ok(true)
+    }
+
+    /// Queues `FreezeAndFlush` when `current_wal` reaches `max_wal_bytes_size` and no message
+    /// waits in the queue. Returns `(queued, estimated_bytes)`.
+    fn maybe_trigger_flush(
+        &mut self,
+        table_store: &WalTableStore,
+        max_wal_bytes_size: usize,
+    ) -> Result<(bool, usize), WalError> {
+        self.check_exited()?;
+        let queued = if self.needs_flush(table_store, max_wal_bytes_size) {
+            self.queue_freeze_and_flush()?
+        } else {
+            false
+        };
+        Ok((queued, self.estimated_bytes(table_store)))
+    }
+
+    fn needs_flush(&self, table_store: &WalTableStore, max_wal_bytes_size: usize) -> bool {
         // check the size of the current wal
         let current_wal_size =
             table_store.estimate_encoded_size(self.current_wal.len(), self.current_wal.size());
@@ -314,8 +366,7 @@ impl SlateDbWalWriterInner {
             format_bytes_si(current_wal_size as u64),
             format_bytes_si(max_wal_bytes_size as u64),
         );
-        let need_flush = current_wal_size >= max_wal_bytes_size;
-        (need_flush, self.flush_epoch)
+        current_wal_size >= max_wal_bytes_size
     }
 
     /// Returns the list of immutable WALs that need to be flushed.
@@ -379,7 +430,6 @@ impl SlateDbWalWriterInner {
         let next_wal_id = self.next_wal_id;
         self.next_wal_id += 1;
         let current_wal = std::mem::replace(&mut self.current_wal, WalBuffer::new());
-        self.flush_epoch += 1;
         self.immutable_wals
             .push_back((next_wal_id, Arc::new(current_wal)));
         next_wal_id
@@ -414,13 +464,13 @@ impl WalBuffer {
     fn new() -> Self {
         Self {
             entries: VecDeque::new(),
-            last_seq: 0,
+            last_seq: None,
             entries_size: 0,
         }
     }
 
     fn append(&mut self, entry: RowEntry) {
-        self.last_seq = entry.seq;
+        self.last_seq = Some(entry.seq);
         self.entries_size += entry.estimated_size();
         self.entries.push_back(entry);
     }
@@ -447,12 +497,30 @@ impl WalBuffer {
 
     /// Returns the last sequence number written to this buffer.
     fn last_seq(&self) -> Option<u64> {
-        if self.last_seq == 0 {
-            None
-        } else {
-            Some(self.last_seq)
-        }
+        self.last_seq
     }
+}
+
+fn publish_flushed(
+    flush_progress_tx: &watch::Sender<WalFlushProgress>,
+    last_flushed_wal_id: u64,
+    last_flushed_seq: Option<u64>,
+) {
+    flush_progress_tx.send_modify(|progress| {
+        progress.last_flushed_wal_id = last_flushed_wal_id;
+        progress.last_flushed_seq = last_flushed_seq;
+    });
+}
+
+fn publish_closed(flush_progress_tx: &watch::Sender<WalFlushProgress>, reason: WalError) {
+    flush_progress_tx.send_if_modified(|progress| {
+        if progress.closed_reason.is_none() {
+            progress.closed_reason = Some(reason);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 impl WalBufferIterator {
@@ -471,17 +539,15 @@ impl WalBufferIterator {
 }
 
 enum WalFlushWork {
-    /// Freeze the current WAL when this message runs, then flush all frozen WALs.
-    /// Sent by the ticker, when the current WAL exceeds its size limit, and by
-    /// plain flush requests that do not need a frozen WAL ID up front.
-    FreezeAndFlush {
-        result_tx: Option<oneshot::Sender<Result<(), WalError>>>,
-    },
+    /// Freeze the current WAL when this queued message runs, then flush all frozen WALs.
+    /// Clears `freeze_and_flush_queued` when consumed.
+    FreezeAndFlush,
+    /// Freeze the current WAL on an interval tick, then flush all frozen WALs.
+    /// Leaves `freeze_and_flush_queued` intact so ticks never clear a queued channel message.
+    ScheduledFreezeAndFlush,
     /// Flush the already-frozen WALs without freezing the current one. The caller
     /// must freeze the current WAL first if it wants it included in the flush.
-    FlushFrozen {
-        result_tx: oneshot::Sender<Result<(), WalError>>,
-    },
+    FlushFrozen,
     Subscribe {
         listener: wal::WalStatusListener,
     },
@@ -490,8 +556,9 @@ enum WalFlushWork {
 impl Debug for WalFlushWork {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            WalFlushWork::FreezeAndFlush { .. } => f.write_str("FreezeAndFlush"),
-            WalFlushWork::FlushFrozen { .. } => f.write_str("FlushFrozen"),
+            WalFlushWork::FreezeAndFlush => f.write_str("FreezeAndFlush"),
+            WalFlushWork::ScheduledFreezeAndFlush => f.write_str("ScheduledFreezeAndFlush"),
+            WalFlushWork::FlushFrozen => f.write_str("FlushFrozen"),
             WalFlushWork::Subscribe { .. } => f.write_str("Subscribe"),
         }
     }
@@ -503,15 +570,20 @@ struct WalFlushHandler {
     inner: Arc<parking_lot::RwLock<SlateDbWalWriterInner>>,
     table_store: Arc<WalTableStore>,
     stats: Arc<WalBufferStats>,
+    flush_progress_tx: watch::Sender<WalFlushProgress>,
     listener: Option<wal::WalStatusListener>,
 }
 
 impl WalFlushHandler {
-    /// Writes all frozen WALs. If `freeze` is set, the current WAL is frozen first.
+    /// Writes all frozen WALs. Freezes `current_wal` first when `freeze` is true, and clears
+    /// `freeze_and_flush_queued` when consuming a queued `FreezeAndFlush` message.
     #[instrument(level = "trace", skip_all, err(level = tracing::Level::DEBUG))]
-    async fn do_flush(&self, freeze: bool) -> Result<(), SlateDBError> {
+    async fn do_flush(&self, freeze: bool, clear_queued: bool) -> Result<(), SlateDBError> {
         let flushing_wals = {
             let mut inner = self.inner.write();
+            if clear_queued {
+                inner.freeze_and_flush_queued = false;
+            }
             if freeze {
                 inner.freeze_current_wal();
             }
@@ -521,9 +593,7 @@ impl WalFlushHandler {
         for (wal_id, wal) in flushing_wals {
             let result = self.do_flush_one_wal(wal_id, wal.clone()).await;
             if let Err(e) = &result {
-                // a WAL buffer can be retried to flush multiple times, but WatchableOnceCell is only set once.
-                // we do NOT call `wal.notify_durable` as soon as encountered any error here, but notify
-                // the error when we're sure enters fatal state in `do_cleanup`.
+                // Defer error publication to `cleanup` once the task enters its fatal state.
                 error!("failed to flush WAL [wal_id={}]", wal_id);
                 return Err(e.clone());
             }
@@ -539,7 +609,10 @@ impl WalFlushHandler {
                 warn!("outstanding references to wal id {} after flushing", wal_id);
             }
             drop(wal);
+            let flushed_wal_id = status.last_flushed_wal_id;
+            let flushed_seq = status.last_flushed_seq;
             self.notify_listener(WalEvent::WalFlushed(status));
+            publish_flushed(&self.flush_progress_tx, flushed_wal_id, flushed_seq);
         }
 
         Ok(())
@@ -579,7 +652,7 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
         if let Some(max_flush_interval) = self.max_flush_interval {
             return vec![MessageTickerDef::new(
                 max_flush_interval,
-                Box::new(|| WalFlushWork::FreezeAndFlush { result_tx: None }),
+                Box::new(|| WalFlushWork::ScheduledFreezeAndFlush),
             )];
         }
         vec![]
@@ -587,18 +660,9 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
 
     async fn handle(&mut self, message: WalFlushWork) -> Result<(), SlateDBError> {
         match message {
-            WalFlushWork::FreezeAndFlush { result_tx } => {
-                let result = self.do_flush(true).await;
-                if let Some(result_tx) = result_tx {
-                    let _ = result_tx.send(result.clone().map_err(WalError::from));
-                }
-                Ok(result?)
-            }
-            WalFlushWork::FlushFrozen { result_tx } => {
-                let result = self.do_flush(false).await;
-                let _ = result_tx.send(result.clone().map_err(WalError::from));
-                Ok(result?)
-            }
+            WalFlushWork::FreezeAndFlush => self.do_flush(true, true).await,
+            WalFlushWork::ScheduledFreezeAndFlush => self.do_flush(true, false).await,
+            WalFlushWork::FlushFrozen => self.do_flush(false, false).await,
             WalFlushWork::Subscribe { listener } => {
                 // TODO: support multiple listeners. For now, the db listener is the only one
                 assert!(self.listener.is_none());
@@ -613,29 +677,21 @@ impl MessageHandler<WalFlushWork> for WalFlushHandler {
         mut messages: BoxStream<'async_trait, WalFlushWork>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
-        let error = result
-            .clone()
-            .err()
-            .map(WalError::from)
-            .unwrap_or(WalError::Closed);
+        let error = result.err().map(WalError::from).unwrap_or(WalError::Closed);
 
         let final_status = self
             .inner
             .write()
             .mark_closed(error.clone(), &self.table_store);
         self.notify_listener(WalEvent::WalClosed(final_status.clone()));
+        publish_closed(&self.flush_progress_tx, error);
 
         // drain remaining messages
         while let Some(msg) = messages.next().await {
             match msg {
-                WalFlushWork::FreezeAndFlush { result_tx } => {
-                    if let Some(result_tx) = result_tx {
-                        let _ = result_tx.send(Err(error.clone()));
-                    }
-                }
-                WalFlushWork::FlushFrozen { result_tx } => {
-                    let _ = result_tx.send(Err(error.clone()));
-                }
+                WalFlushWork::FreezeAndFlush
+                | WalFlushWork::ScheduledFreezeAndFlush
+                | WalFlushWork::FlushFrozen => {}
                 WalFlushWork::Subscribe { listener } => {
                     (*listener)(WalEvent::WalClosed(final_status.clone()))
                 }
@@ -706,6 +762,7 @@ mod tests {
     use crate::format::sst::SsTableFormat;
     use crate::object_store_tag::TableStoreKind;
     use crate::oracle::DbOracle;
+    use crate::test_utils::GatedObjectStore;
     use crate::types::{RowEntry, ValueDeletable};
     use crate::wal::slatedb::sst_iterator::{WalSstIterator, WalSstIteratorOptions};
     use bytes::Bytes;
@@ -714,6 +771,7 @@ mod tests {
     use slatedb_common::metrics::{
         lookup_metric, DefaultMetricsRecorder, MetricLevel, MetricsRecorderHelper,
     };
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -871,7 +929,21 @@ mod tests {
         Arc<DbStatusManager>,
         Arc<DefaultMetricsRecorder>,
     ) {
-        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        setup_wal_buffer_with_store_and_args(Arc::new(InMemory::new()), 0, flush_interval, listener)
+            .await
+    }
+
+    async fn setup_wal_buffer_with_store_and_args(
+        object_store: Arc<dyn ObjectStore>,
+        last_flushed_wal_id: u64,
+        flush_interval: Option<Duration>,
+        listener: wal::WalStatusListener,
+    ) -> (
+        SlateDbWalWriter,
+        Arc<WalTableStore>,
+        Arc<DbStatusManager>,
+        Arc<DefaultMetricsRecorder>,
+    ) {
         let table_store = Arc::new(WalTableStore::new(
             object_store,
             SsTableFormat::default(),
@@ -890,7 +962,7 @@ mod tests {
         let wal_buffer = SlateDbWalWriter::start_new(
             status_manager.result_reader(),
             &helper,
-            0, // recent_flushed_wal_id
+            last_flushed_wal_id,
             1, // writer_epoch
             table_store.clone(),
             1000,           // max_wal_bytes_size
@@ -1113,6 +1185,10 @@ mod tests {
         deferred.await.unwrap();
         eager.completion.await.unwrap();
 
+        // Both deferred (seq 4) and eager (WAL 3) can complete as soon as WAL 3 is durable.
+        // Flush explicitly to ensure WAL 4 (seq 6) is durable before reading it below.
+        writer.request_flush().await.unwrap().await.unwrap();
+
         let status = writer.status().unwrap();
         assert_eq!(status.last_flushed_wal_id, 4);
         assert_eq!(status.last_flushed_seq, Some(6));
@@ -1139,13 +1215,785 @@ mod tests {
 
     #[tokio::test]
     async fn test_request_flush_returns_error_when_closed() {
-        let (mut writer, _, _, _) = setup_wal_buffer_with_args(None, Arc::new(|_status| {})).await;
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_args(None, Arc::new(|_status| {})).await;
         writer.close().await.unwrap();
 
         assert!(matches!(
             writer.request_flush().await,
             Err(WalError::Closed)
         ));
+        assert_eq!(
+            lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS),
+            Some(1)
+        );
+    }
+
+    async fn wait_for_put_arrivals(gated: &GatedObjectStore, n: usize) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(n),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {n} WAL PUT arrivals"));
+    }
+
+    #[tokio::test]
+    async fn test_request_flush_coalesces_concurrent_flushes() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, table_store, _, recorder) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        // First flush freezes WAL 1 and blocks at the object store gate.
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let first_flush = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        // Appends and flush requests that arrive while WAL 1 uploads coalesce into WAL 2.
+        let mut coalesced = Vec::new();
+        for seq in 2..=16 {
+            writer
+                .append(&[make_entry(
+                    &format!("k{seq}"),
+                    &format!("v{seq}"),
+                    seq,
+                    None,
+                )])
+                .await
+                .unwrap();
+            coalesced.push(writer.request_flush().await.unwrap());
+        }
+
+        // Admit only WAL 1. Caller 1 completes, while coalesced callers wait for WAL 2.
+        gated.put_opts_gate.admit(1);
+        tokio::time::timeout(Duration::from_secs(5), first_flush)
+            .await
+            .expect("first flush timed out")
+            .unwrap();
+        wait_for_put_arrivals(&gated, 2).await;
+        for fut in coalesced.iter_mut() {
+            assert!(fut.as_mut().now_or_never().is_none());
+        }
+
+        // Append one more row without flushing while WAL 2 blocks at the gate.
+        // Without coalescing, leftover `FreezeAndFlush` messages would cut WAL 3 and block.
+        writer
+            .append(&[make_entry("k17", "v17", 17, None)])
+            .await
+            .unwrap();
+
+        // Admit only WAL 2. All 15 coalesced callers resolve without starting a third PUT.
+        gated.put_opts_gate.admit(1);
+        for fut in coalesced {
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .expect("coalesced flush timed out")
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(gated.put_opts_gate.arrivals(), 2);
+        let status = writer.status().unwrap();
+        assert_eq!(status.last_flushed_wal_id, 2);
+        assert_eq!(status.last_flushed_seq, Some(16));
+        assert_eq!(status.buffered_wal_entries_count, 1);
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        assert_eq!(
+            lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS),
+            Some(16)
+        );
+
+        let table = table_store.open_sst(2.into()).await.unwrap();
+        let mut iter =
+            WalSstIterator::new(table, table_store.clone(), WalSstIteratorOptions::default())
+                .await
+                .unwrap();
+        let mut keys = Vec::new();
+        while let Some(entry) = iter.next().await.unwrap() {
+            keys.push(String::from_utf8(entry.key.to_vec()).unwrap());
+        }
+        let expected: Vec<String> = (2..=16).map(|i| format!("k{i}")).collect();
+        assert_eq!(keys, expected);
+        gated.put_opts_gate.release();
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_request_flush_waits_for_in_flight_wal_when_current_wal_is_empty() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let first_flush = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        // `current_wal` is empty, while WAL 1 still uploads from `immutable_wals`.
+        let mut second_flush = writer.request_flush().await.unwrap();
+        assert!(second_flush.as_mut().now_or_never().is_none());
+
+        gated.put_opts_gate.release();
+        first_flush.await.unwrap();
+        second_flush.await.unwrap();
+
+        assert_eq!(writer.status().unwrap().last_flushed_wal_id, 1);
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(1));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_request_flush_empty_does_not_block_subsequent_flush() {
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_args(None, Arc::new(|_status| {})).await;
+
+        // Empty flush before any writes completes immediately without writing a WAL.
+        writer.request_flush().await.unwrap().await.unwrap();
+        assert_eq!(writer.status().unwrap().last_flushed_wal_id, 0);
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(0));
+
+        // A later write and flush must still execute rather than hanging.
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            writer.request_flush().await.unwrap(),
+        )
+        .await
+        .expect("flush after empty request_flush timed out")
+        .unwrap();
+
+        let status = writer.status().unwrap();
+        assert_eq!(status.last_flushed_wal_id, 1);
+        assert_eq!(status.last_flushed_seq, Some(1));
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(1));
+
+        // Another empty flush after durability succeeds without writing a second WAL.
+        writer.request_flush().await.unwrap().await.unwrap();
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(1));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_request_flush_propagates_error_to_all_coalesced_waiters() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, _) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush1 = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        writer
+            .append(&[make_entry("k2", "v2", 2, None)])
+            .await
+            .unwrap();
+        let flush2 = writer.request_flush().await.unwrap();
+        writer
+            .append(&[make_entry("k3", "v3", 3, None)])
+            .await
+            .unwrap();
+        let flush3 = writer.request_flush().await.unwrap();
+        let eager = writer.flush().await.unwrap();
+
+        // Fail WAL 1 with AlreadyExists, which WalTableStore maps to WalError::Fenced.
+        gated
+            .put_opts_gate
+            .set_error(|| object_store::Error::AlreadyExists {
+                path: "wal".to_string(),
+                source: Box::new(std::io::Error::other("fenced")),
+            });
+        gated.put_opts_gate.release();
+
+        assert!(matches!(flush1.await, Err(WalError::Fenced)));
+        assert!(matches!(flush2.await, Err(WalError::Fenced)));
+        assert!(matches!(flush3.await, Err(WalError::Fenced)));
+        assert!(matches!(eager.completion.await, Err(WalError::Fenced)));
+    }
+
+    #[tokio::test]
+    async fn test_request_flush_completes_after_listener_notified() {
+        let observed_seq = Arc::new(AtomicU64::new(0));
+        let progress_before_listener = Arc::new(Mutex::new(None::<Option<u64>>));
+        let progress_rx_slot: Arc<Mutex<Option<watch::Receiver<WalFlushProgress>>>> =
+            Arc::new(Mutex::new(None));
+
+        let observed_seq_clone = observed_seq.clone();
+        let progress_before_clone = progress_before_listener.clone();
+        let progress_rx_slot_clone = progress_rx_slot.clone();
+        let listener: wal::WalStatusListener = Arc::new(move |event| {
+            if let WalEvent::WalFlushed(status) = event {
+                // Capture published progress inside the listener to prove `notify_listener`
+                // runs strictly before `publish_flushed` wakes waiters.
+                let published = progress_rx_slot_clone
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .last_flushed_seq;
+                *progress_before_clone.lock().unwrap() = Some(published);
+                observed_seq_clone.store(status.last_flushed_seq.unwrap_or(0), Ordering::Release);
+            }
+        });
+        let (mut writer, _, _, _) = setup_wal_buffer_with_args(None, listener).await;
+        *progress_rx_slot.lock().unwrap() = Some(writer.flush_progress_tx.subscribe());
+
+        writer
+            .append(&[make_entry("k1", "v1", 7, None)])
+            .await
+            .unwrap();
+        writer.request_flush().await.unwrap().await.unwrap();
+
+        assert_eq!(*progress_before_listener.lock().unwrap(), Some(None));
+        assert_eq!(observed_seq.load(Ordering::Acquire), 7);
+        assert_eq!(writer.flush_progress_tx.borrow().last_flushed_seq, Some(7));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_request_flush_durable_before_close_returns_ok() {
+        let (mut writer, _, status_manager, _) =
+            setup_wal_buffer_with_args(None, Arc::new(|_status| {})).await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush = writer.request_flush().await.unwrap();
+
+        // Wait until `status_manager` records durability, then close before polling the future.
+        status_manager
+            .subscribe()
+            .wait_for(|status| status.durable_seq >= 1)
+            .await
+            .unwrap();
+        writer.close().await.unwrap();
+
+        assert!(flush.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_flush_empty_wal_after_restart_returns_immediately() {
+        let (mut writer, _, _, recorder) = setup_wal_buffer_with_store_and_args(
+            Arc::new(InMemory::new()),
+            42,
+            None,
+            Arc::new(|_status| {}),
+        )
+        .await;
+
+        let empty = writer.flush().await.unwrap();
+        assert_eq!(empty.wal_id, 42);
+        tokio::time::timeout(Duration::from_secs(5), empty.completion)
+            .await
+            .expect("empty flush after restart timed out")
+            .unwrap();
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(0));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_flush_skips_flush_frozen_when_freeze_and_flush_queued() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush1 = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        // Queue `FreezeAndFlush`, then eagerly freeze WAL 2 with no writes after it.
+        writer
+            .append(&[make_entry("k2", "v2", 2, None)])
+            .await
+            .unwrap();
+        let req2 = writer.request_flush().await.unwrap();
+        writer
+            .append(&[make_entry("k3", "v3", 3, None)])
+            .await
+            .unwrap();
+        let eager2 = writer.flush().await.unwrap();
+        assert_eq!(eager2.wal_id, 2);
+
+        // Release both WALs. `FreezeAndFlush` must flush WAL 2 and clear its queued flag.
+        gated.put_opts_gate.release();
+        flush1.await.unwrap();
+        req2.await.unwrap();
+        eager2.completion.await.unwrap();
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        assert!(!writer.inner.read().freeze_and_flush_queued);
+
+        // A later write and deferred flush must still run without hanging.
+        writer
+            .append(&[make_entry("k4", "v4", 4, None)])
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            writer.request_flush().await.unwrap(),
+        )
+        .await
+        .expect("subsequent request_flush timed out")
+        .unwrap();
+        assert_eq!(writer.status().unwrap().last_flushed_wal_id, 3);
+        assert_eq!(writer.status().unwrap().last_flushed_seq, Some(4));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_flush_waits_for_in_flight_wal_when_current_wal_is_empty() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let req1 = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        // `current_wal` is empty while WAL 1 uploads. Eager `flush()` must wait for WAL 1.
+        let mut eager1 = writer.flush().await.unwrap();
+        assert_eq!(eager1.wal_id, 1);
+        assert!(eager1.completion.as_mut().now_or_never().is_none());
+
+        // Queue WAL 2 behind WAL 1; admitting WAL 1 alone must satisfy `eager1`.
+        writer
+            .append(&[make_entry("k2", "v2", 2, None)])
+            .await
+            .unwrap();
+        let req2 = writer.request_flush().await.unwrap();
+
+        gated.put_opts_gate.admit(1);
+        req1.await.unwrap();
+        eager1.completion.await.unwrap();
+        wait_for_put_arrivals(&gated, 2).await;
+
+        gated.put_opts_gate.release();
+        req2.await.unwrap();
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_request_flush_wakes_on_clean_close_and_deregistered_close() {
+        // Case 1: clean `close()` while a second WAL flush is queued behind WAL 1.
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, _) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush1 = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        writer
+            .append(&[make_entry("k2", "v2", 2, None)])
+            .await
+            .unwrap();
+        let flush2 = writer.request_flush().await.unwrap();
+
+        // Admit WAL 1, then close before WAL 2 runs so `cleanup` closes WAL 2's waiter.
+        gated.put_opts_gate.admit(1);
+        writer.close().await.unwrap();
+        flush1.await.unwrap();
+        assert!(matches!(flush2.await, Err(WalError::Closed)));
+        assert!(matches!(
+            writer.append(&[make_entry("k3", "v3", 3, None)]).await,
+            Err(WalError::Closed)
+        ));
+        assert!(matches!(writer.flush().await, Err(WalError::Closed)));
+
+        // Case 2: `close()` fallback when `monitor_on` never started the handler task.
+        let table_store = Arc::new(WalTableStore::new(
+            Arc::new(InMemory::new()),
+            SsTableFormat::default(),
+            Path::from("/root"),
+            TableStoreKind::Main,
+        ));
+        let status_manager = Arc::new(DbStatusManager::new(0));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let helper = MetricsRecorderHelper::new(recorder, MetricLevel::default());
+        let task_executor = Arc::new(MessageHandlerExecutor::new(
+            status_manager.clone(),
+            Arc::new(DefaultSystemClock::new()),
+        ));
+        let mut unmonitored = SlateDbWalWriter::start_new(
+            status_manager.result_reader(),
+            &helper,
+            0,
+            1,
+            table_store,
+            1000,
+            4096,
+            None,
+            task_executor,
+        )
+        .await
+        .unwrap();
+
+        unmonitored
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let pending = unmonitored.request_flush().await.unwrap();
+        unmonitored.close().await.unwrap();
+        assert!(matches!(pending.await, Err(WalError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn test_request_flush_propagates_unavailable_error_and_fails_subsequent_ops() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, _) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush1 = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        writer
+            .append(&[make_entry("k2", "v2", 2, None)])
+            .await
+            .unwrap();
+        let flush2 = writer.request_flush().await.unwrap();
+
+        gated
+            .put_opts_gate
+            .set_error(|| object_store::Error::Generic {
+                store: "memory",
+                source: Box::new(std::io::Error::other("io failure")),
+            });
+        gated.put_opts_gate.release();
+
+        assert!(matches!(flush1.await, Err(WalError::Unavailable(_))));
+        assert!(matches!(flush2.await, Err(WalError::Unavailable(_))));
+        assert!(matches!(
+            writer.request_flush().await,
+            Err(WalError::Unavailable(_))
+        ));
+        assert!(matches!(
+            writer.flush().await,
+            Err(WalError::Unavailable(_))
+        ));
+        assert!(matches!(
+            writer.append(&[make_entry("k3", "v3", 3, None)]).await,
+            Err(WalError::Unavailable(_))
+        ));
+        assert!(matches!(
+            writer.close().await,
+            Err(WalError::Unavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_size_triggered_flush_coalesces_with_request_flush() {
+        // Direction A: oversized append sets `freeze_and_flush_queued`, then `request_flush`
+        // coalesces into the same WAL 2.
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush1 = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        let large_val = "v".repeat(writer.max_wal_bytes_size);
+        writer
+            .append(&[make_entry("big", &large_val, 2, None)])
+            .await
+            .unwrap();
+        let req2 = writer.request_flush().await.unwrap();
+        writer
+            .append(&[make_entry("k3", "v3", 3, None)])
+            .await
+            .unwrap();
+        let req3 = writer.request_flush().await.unwrap();
+
+        gated.put_opts_gate.release();
+        flush1.await.unwrap();
+        req2.await.unwrap();
+        req3.await.unwrap();
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        writer.close().await.unwrap();
+
+        // Direction B: `request_flush` sets `freeze_and_flush_queued`, then an oversized append
+        // skips queuing a duplicate size-triggered flush.
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush1 = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        writer
+            .append(&[make_entry("k2", "v2", 2, None)])
+            .await
+            .unwrap();
+        let req2 = writer.request_flush().await.unwrap();
+        let requests_before_big =
+            lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS).unwrap();
+
+        let large_val = "v".repeat(writer.max_wal_bytes_size);
+        writer
+            .append(&[make_entry("big", &large_val, 3, None)])
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS),
+            Some(requests_before_big)
+        );
+        let req3 = writer.request_flush().await.unwrap();
+
+        gated.put_opts_gate.release();
+        flush1.await.unwrap();
+        req2.await.unwrap();
+        req3.await.unwrap();
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_dropped_request_flush_future_does_not_affect_coalesced_waiters() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush1 = writer.request_flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        writer
+            .append(&[make_entry("k2", "v2", 2, None)])
+            .await
+            .unwrap();
+        let flush2 = writer.request_flush().await.unwrap();
+        writer
+            .append(&[make_entry("k3", "v3", 3, None)])
+            .await
+            .unwrap();
+        let flush3 = writer.request_flush().await.unwrap();
+        writer
+            .append(&[make_entry("k4", "v4", 4, None)])
+            .await
+            .unwrap();
+        let flush4 = writer.request_flush().await.unwrap();
+
+        // Drop the caller that queued WAL 2 and another coalesced waiter before WAL 2 runs.
+        drop(flush2);
+        drop(flush3);
+
+        gated.put_opts_gate.release();
+        flush1.await.unwrap();
+        flush4.await.unwrap();
+
+        assert_eq!(writer.status().unwrap().last_flushed_wal_id, 2);
+        assert_eq!(writer.status().unwrap().last_flushed_seq, Some(4));
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_partial_multi_wal_failure_resolves_flushed_and_fails_unflushed() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        gated.put_opts_gate.close();
+        let (mut writer, _, _, _) =
+            setup_wal_buffer_with_store_and_args(gated.clone(), 0, None, Arc::new(|_status| {}))
+                .await;
+
+        // Block WAL 1 so WAL 2 and WAL 3 freeze into `immutable_wals` before the next pass.
+        writer
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .await
+            .unwrap();
+        let flush1 = writer.flush().await.unwrap();
+        wait_for_put_arrivals(&gated, 1).await;
+
+        writer
+            .append(&[make_entry("k2", "v2", 2, None)])
+            .await
+            .unwrap();
+        let eager2 = writer.flush().await.unwrap();
+        let req2 = writer.request_flush().await.unwrap();
+
+        writer
+            .append(&[make_entry("k3", "v3", 3, None)])
+            .await
+            .unwrap();
+        let eager3 = writer.flush().await.unwrap();
+        let req3 = writer.request_flush().await.unwrap();
+        assert_eq!(writer.inner.read().immutable_wals.len(), 3);
+
+        // Admit WAL 1, then admit WAL 2 inside the single `[WAL 2, WAL 3]` pass, then fail WAL 3.
+        gated.put_opts_gate.admit(1);
+        wait_for_put_arrivals(&gated, 2).await;
+        gated.put_opts_gate.admit(1);
+        wait_for_put_arrivals(&gated, 3).await;
+
+        gated
+            .put_opts_gate
+            .set_error(|| object_store::Error::Generic {
+                store: "memory",
+                source: Box::new(std::io::Error::other("wal 3 io error")),
+            });
+        gated.put_opts_gate.release();
+
+        assert!(matches!(
+            eager3.completion.await,
+            Err(WalError::Unavailable(_))
+        ));
+        assert!(matches!(req3.await, Err(WalError::Unavailable(_))));
+        assert!(flush1.completion.await.is_ok());
+        assert!(eager2.completion.await.is_ok());
+        assert!(req2.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_scheduled_tick_does_not_clear_queued_flush_flag() {
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let table_store = Arc::new(WalTableStore::new(
+            gated.clone(),
+            SsTableFormat::default(),
+            Path::from("/root"),
+            TableStoreKind::Main,
+        ));
+        let status_manager = Arc::new(DbStatusManager::new(0));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let helper = MetricsRecorderHelper::new(recorder, MetricLevel::default());
+        let (flush_tx, _flush_rx) = SafeSender::unbounded_channel(status_manager.result_reader());
+        let (flush_progress_tx, _) = watch::channel(WalFlushProgress {
+            last_flushed_wal_id: 0,
+            last_flushed_seq: None,
+            closed_reason: None,
+        });
+        let inner = Arc::new(parking_lot::RwLock::new(SlateDbWalWriterInner {
+            current_wal: WalBuffer::new(),
+            immutable_wals: VecDeque::new(),
+            freeze_and_flush_queued: true,
+            last_appended_seq: Some(1),
+            last_flushed_wal_id: 0,
+            next_wal_id: 1,
+            last_flushed_seq: None,
+            flush_task_exited_reason: None,
+            flush_tx,
+        }));
+        inner
+            .write()
+            .append(&[make_entry("k1", "v1", 1, None)])
+            .unwrap();
+        let mut handler = WalFlushHandler {
+            max_flush_interval: None,
+            writer_epoch: 1,
+            inner: inner.clone(),
+            table_store,
+            stats: Arc::new(WalBufferStats::new(&helper)),
+            flush_progress_tx,
+            listener: None,
+        };
+
+        // Interval tick flushes WAL 1 without clearing the queued channel flag.
+        handler
+            .handle(WalFlushWork::ScheduledFreezeAndFlush)
+            .await
+            .unwrap();
+        assert_eq!(inner.read().last_flushed_wal_id, 1);
+        assert!(inner.read().freeze_and_flush_queued);
+
+        // Consuming the queued `FreezeAndFlush` clears the flag.
+        handler.handle(WalFlushWork::FreezeAndFlush).await.unwrap();
+        assert!(!inner.read().freeze_and_flush_queued);
+    }
+
+    #[tokio::test]
+    async fn test_append_empty_slice_and_seq_zero() {
+        let (mut writer, _, _, recorder) =
+            setup_wal_buffer_with_args(None, Arc::new(|_status| {})).await;
+
+        // Empty slice leaves the buffer empty so `request_flush` is a no-op.
+        writer.append(&[]).await.unwrap();
+        writer.request_flush().await.unwrap().await.unwrap();
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(0));
+
+        // Direct `WalWriter` callers can append `seq == 0`; `request_flush` must flush it.
+        writer
+            .append(&[make_entry("k0", "v0", 0, None)])
+            .await
+            .unwrap();
+        writer.append(&[]).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            writer.request_flush().await.unwrap(),
+        )
+        .await
+        .expect("flush of seq 0 entry timed out")
+        .unwrap();
+
+        let status = writer.status().unwrap();
+        assert_eq!(status.last_flushed_wal_id, 1);
+        assert_eq!(status.last_flushed_seq, Some(0));
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(1));
+        writer.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_progress_returns_closed_when_sender_dropped() {
+        let (tx, rx) = watch::channel(WalFlushProgress {
+            last_flushed_wal_id: 0,
+            last_flushed_seq: None,
+            closed_reason: None,
+        });
+        let fut = SlateDbWalWriter::wait_for_progress(rx, |p| p.last_flushed_wal_id >= 1);
+        drop(tx);
+        assert!(matches!(fut.await, Err(WalError::Closed)));
     }
 
     #[tokio::test]
@@ -1228,15 +2076,13 @@ mod tests {
         let (mut wal_buffer, _, _, recorder) =
             setup_wal_buffer_with_flush_interval(Duration::MAX).await;
 
-        // Simulate many writers each appending a small entry and calling
-        // maybe_trigger_flush, just like the real write path does. Under
-        // load the WAL stays over the size threshold across many calls,
-        // and each one would send a redundant flush request without the fix.
+        // Simulate many writers appending small entries through `append()`. Under load the WAL
+        // stays over the size threshold across many calls, and each one would queue a redundant
+        // flush request without deduplication.
         let num_writes: u64 = 100;
         for seq in 1..=num_writes {
             let entry = make_entry(&format!("key{}", seq), &format!("value{}", seq), seq, None);
             wal_buffer.append(&[entry]).await.unwrap();
-            wal_buffer.maybe_trigger_flush().unwrap();
         }
 
         let size_triggered_requests =
