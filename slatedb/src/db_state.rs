@@ -943,14 +943,14 @@ impl DbState {
         self.modify(|modifier| modifier.merge_remote_manifest(remote_manifest));
     }
 
-    pub(crate) fn modify<F, R>(&mut self, fun: F) -> R
+    pub(crate) fn modify<F>(&mut self, fun: F)
     where
-        F: FnOnce(&mut StateModifier<'_>) -> R,
+        F: FnOnce(&mut StateModifier<'_>),
     {
-        let mut modifier = StateModifier::new(self);
-        let result = fun(&mut modifier);
-        modifier.finish();
-        result
+        let Ok(()) = self.try_modify(|modifier| {
+            fun(modifier);
+            Ok::<(), std::convert::Infallible>(())
+        });
     }
 
     /// Like [`Self::modify`], but discards every change when `fun` fails.

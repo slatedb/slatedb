@@ -664,8 +664,9 @@ impl ManifestWriterHandler {
     fn apply_uploaded_state(&self, staged_batch: &[UploadedMemtable]) -> Result<(), SlateDBError> {
         let segmented = self.db.segment_extractor.is_some();
         let mut guard = self.db.state.write();
-        // A failed batch must leave the state untouched: shutdown still writes
-        // the manifest, and a half-applied batch would duplicate WAL replay.
+        // Roll back the whole batch on error. Each iteration updates L0 SSTs
+        // before `replay_after_wal_id` and `last_l0_seq`, and shutdown still
+        // writes the in-memory manifest on non-fenced errors.
         let manifest = guard.try_modify(|modifier| {
             for uploaded in staged_batch {
                 let uploaded_tracker = uploaded.imm_memtable.sequence_tracker();
@@ -864,11 +865,11 @@ impl ManifestWriterHandler {
             return Err(SlateDBError::InvalidDBState);
         }
         guard.set_next_wal_id(next_wal_id);
-        let manifest = guard.modify(|modifier| {
+        guard.modify(|modifier| {
             let core = &mut modifier.state.manifest.value.core;
             core.recent_snapshot_min_seq = min_active_snapshot_seq.unwrap_or(core.last_l0_seq);
-            modifier.state.manifest.clone()
         });
+        let manifest = guard.state().manifest.clone();
         self.report_to_status_manager(&guard, manifest.clone().into());
         Ok(manifest)
     }
