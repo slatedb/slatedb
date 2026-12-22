@@ -1061,7 +1061,7 @@ mod tests {
         let stale_id = SsTableId::from(ulid::Ulid::new());
         let mut remote = new_dirty_manifest();
         remote.value.external_dbs = vec![crate::manifest::ExternalDb {
-            path: "/parent/db".to_string(),
+            path: "/parent/db".into(),
             source_checkpoint_id: uuid::Uuid::new_v4(),
             final_checkpoint_id: Some(uuid::Uuid::new_v4()),
             sst_ids: vec![stale_id],

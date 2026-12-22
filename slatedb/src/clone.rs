@@ -116,18 +116,16 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
             {
                 for source_spec in &source_specs {
                     validate_attached_to_external_db(
-                        source_spec.path.to_string(),
+                        &source_spec.path,
                         source_spec.checkpoint,
                         &initialized_clone_manifest,
                     )?;
-                    validate_external_dbs_contain_final_checkpoint(
-                        Arc::new(ManifestStore::new(&source_spec.path, object_store.clone())),
-                        source_spec.path.to_string(),
-                        &initialized_clone_manifest,
-                        object_store.clone(),
-                    )
-                    .await?;
                 }
+                validate_external_dbs_contain_final_checkpoint(
+                    &initialized_clone_manifest,
+                    object_store,
+                )
+                .await?;
                 return Ok(CreateCloneManifestResult {
                     clone_manifest: initialized_clone_manifest,
                     copy_wal_params: None,
@@ -136,7 +134,7 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
             Some(uninitialized_clone_manifest) => {
                 for source_spec in &source_specs {
                     validate_attached_to_external_db(
-                        source_spec.path.to_string(),
+                        &source_spec.path,
                         source_spec.checkpoint,
                         &uninitialized_clone_manifest,
                     )?;
@@ -192,7 +190,7 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
                         }
                         Manifest::cloned(
                             &single_source.manifest,
-                            single_source.path.to_string(),
+                            single_source.path.clone(),
                             single_source.checkpoint.id,
                             rand.clone(),
                         )
@@ -226,16 +224,8 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
             // If the final checkpoint id is not set, we can skip this check
             continue;
         };
-        let external_db_manifest_store = source_specs
-            .iter()
-            .find(|p| p.path.to_string() == external_db.path)
-            .map(|p| Arc::new(ManifestStore::new(&p.path, object_store.clone())))
-            .unwrap_or_else(|| {
-                Arc::new(ManifestStore::new(
-                    &external_db.path.clone().into(),
-                    object_store.clone(),
-                ))
-            });
+        let external_db_manifest_store =
+            Arc::new(ManifestStore::new(&external_db.path, object_store.clone()));
 
         let mut external_db_manifest =
             load_initialized_manifest(external_db_manifest_store, system_clock.clone()).await?;
@@ -376,13 +366,12 @@ async fn rebuild_source<R: RangeBounds<Bytes> + Clone>(
 ) -> Result<CloneSource, SlateDBError> {
     // `Manifest::cloned` appends the direct parent after inherited external DBs. Search in reverse
     // so a parent that also appears in its own ancestry still resolves to the direct source.
-    let source_path = source_spec.path.to_string();
     let external_db = clone_manifest
         .manifest()
         .external_dbs
         .iter()
         .rev()
-        .find(|external_db| external_db.path == source_path)
+        .find(|external_db| external_db.path == source_spec.path)
         .ok_or(SlateDBError::CloneExternalDbMissing)?;
     let manifest_store = Arc::new(ManifestStore::new(&source_spec.path, object_store.clone()));
     let latest_manifest = load_initialized_manifest(manifest_store, system_clock.clone()).await?;
@@ -454,7 +443,7 @@ fn validate_clone_source_specs<R: RangeBounds<Bytes> + Clone>(
         if clone_path == &source.path {
             return Err(SlateDBError::IdenticalClonePaths(clone_path.clone()));
         }
-        if !seen_paths.insert(source.path.to_string()) {
+        if !seen_paths.insert(&source.path) {
             return Err(SlateDBError::DuplicatedCloneSourcePath(source.path.clone()));
         }
     }
@@ -491,7 +480,7 @@ async fn validate_no_data_wal(
 
 // Validate that the manifest is attached to an external database at specific checkpoint.
 fn validate_attached_to_external_db(
-    path: String,
+    path: &Path,
     checkpoint_id: Option<Uuid>,
     clone_manifest: &StoredManifest,
 ) -> Result<(), SlateDBError> {
@@ -500,13 +489,13 @@ fn validate_attached_to_external_db(
         return Err(SlateDBError::CloneExternalDbMissing);
     }
     if !external_dbs.iter().any(|external_db| {
-        path == external_db.path
+        path == &external_db.path
             && checkpoint_id
                 .map(|id| id == external_db.source_checkpoint_id)
                 .unwrap_or(true)
     }) {
         return Err(SlateDBError::CloneIncorrectExternalDbCheckpoint {
-            path,
+            path: path.clone(),
             checkpoint_id,
         });
     };
@@ -514,8 +503,6 @@ fn validate_attached_to_external_db(
 }
 
 async fn validate_external_dbs_contain_final_checkpoint(
-    parent_manifest_store: Arc<ManifestStore>,
-    parent_path: String,
     clone_manifest: &StoredManifest,
     object_store: Arc<dyn ObjectStore>,
 ) -> Result<(), SlateDBError> {
@@ -525,14 +512,7 @@ async fn validate_external_dbs_contain_final_checkpoint(
             // If the final checkpoint id is not set, we can skip this check
             continue;
         };
-        let external_manifest_store = if external_db.path == parent_path {
-            parent_manifest_store.clone()
-        } else {
-            Arc::new(ManifestStore::new(
-                &external_db.path.clone().into(),
-                object_store.clone(),
-            ))
-        };
+        let external_manifest_store = ManifestStore::new(&external_db.path, object_store.clone());
         let external_manifest = external_manifest_store
             .read_latest_manifest()
             .await?
@@ -587,6 +567,7 @@ async fn copy_wal(
 #[cfg(test)]
 mod tests {
     use super::{SegmentFilterFn, SegmentProjectionFn};
+    use crate::admin::Admin;
     use crate::config::{
         CheckpointOptions, CheckpointScope, CloseOptions, FlushOptions, FlushType, PutOptions,
         Settings, WriteOptions,
@@ -1053,6 +1034,43 @@ mod tests {
         clone_db.close().await.unwrap();
     }
 
+    #[rstest::rstest]
+    #[case::hash("a#1/db")]
+    #[case::percent("a%b/db")]
+    #[case::literal_escape("a%23/db")]
+    #[case::accent("café/db")]
+    #[case::unicode("数据/db")]
+    #[tokio::test]
+    async fn should_read_parent_sst_with_encoded_path(
+        #[case] parent_path: &str,
+    ) -> Result<(), crate::Error> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let parent = Db::open(parent_path, store.clone()).await?;
+        parent.put(b"k", b"v").await?;
+        // Force reads through the parent's SST instead of a copied WAL.
+        parent
+            .flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await?;
+        parent.close().await?;
+
+        for (source, target) in [(parent_path, "clone"), ("clone", "grandchild")] {
+            let admin = Admin::builder(target, store.clone()).build();
+            // A retry also has to find every ancestor's final checkpoint.
+            for _ in 0..2 {
+                admin
+                    .create_clone_builder_from_source(CloneSourceSpec::new(source))
+                    .build()
+                    .await?;
+            }
+            let db = Db::open(target, store.clone()).await?;
+            assert_eq!(db.get(b"k").await?.as_deref(), Some(&b"v"[..]));
+            db.close().await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn should_read_clone_with_db_reader() {
         let mut rng = rng::new_test_rng(None);
@@ -1267,7 +1285,7 @@ mod tests {
         let ancestor = checkpointed
             .external_dbs
             .iter()
-            .find(|e| e.path == grandparent_path.to_string())
+            .find(|e| e.path == grandparent_path)
             .expect("the checkpoint lists the grandparent");
         assert!(ancestor.sst_ids.is_empty());
         let mut grandparent_manifest = StoredManifest::load(
@@ -1398,7 +1416,7 @@ mod tests {
             clone_manifest_store,
             Manifest::cloned(
                 &Manifest::initial(ManifestCore::new()),
-                parent_path.to_string(),
+                parent_path.clone(),
                 non_existent_source_checkpoint_id,
                 rand.clone(),
             ),
@@ -1461,7 +1479,7 @@ mod tests {
             clone_manifest_store,
             Manifest::cloned(
                 &Manifest::initial(ManifestCore::new()),
-                parent_path.to_string(),
+                parent_path.clone(),
                 checkpoint_1.id,
                 rand.clone(),
             ),
@@ -1506,7 +1524,7 @@ mod tests {
             clone_manifest_store,
             Manifest::cloned(
                 &parent_manifest,
-                original_parent_path.to_string(),
+                original_parent_path,
                 Uuid::new_v4(),
                 rand.clone(),
             ),
