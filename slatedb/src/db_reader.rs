@@ -200,9 +200,9 @@ impl DbReaderInner {
         );
         let wal_reader = wal_reader.unwrap_or_else(|| {
             Arc::new(
-                crate::wal::slatedb::reader::SlateDbWalReader::new_with_status_manager(
+                crate::wal::slatedb::reader::SlateDbWalReader::new_with_manifest_store(
                     wal_store,
-                    &status_manager,
+                    Arc::clone(&manifest_store),
                     Arc::clone(&system_clock),
                     SlateDbWalReaderOptions::default(),
                 ),
@@ -784,6 +784,47 @@ struct ManifestPoller {
     inner: Arc<DbReaderInner>,
 }
 
+impl ManifestPoller {
+    async fn poll_managed_checkpoint(&self) -> Result<(), SlateDBError> {
+        let mut manifest = StoredManifest::load(
+            Arc::clone(&self.inner.manifest_store),
+            self.inner.system_clock.clone(),
+        )
+        .await?;
+
+        let latest_manifest = manifest.manifest();
+        let checkpoint_id = self
+            .inner
+            .state
+            .read()
+            .checkpoint
+            .as_ref()
+            .expect("managed reader must have a checkpoint")
+            .id;
+        if self
+            .inner
+            .should_reestablish_checkpoint(&latest_manifest.core)
+            || latest_manifest
+                .core
+                .find_checkpoint(checkpoint_id)
+                .is_none()
+        {
+            let checkpoint = self.inner.replace_checkpoint(&mut manifest).await?;
+            let checkpoint_id = checkpoint.id;
+            if let Err(error) = self.inner.reestablish_checkpoint(checkpoint).await {
+                if let Err(cleanup_error) = manifest.delete_checkpoint(checkpoint_id).await {
+                    warn!("failed to delete reader checkpoint [error={cleanup_error:?}]");
+                }
+                return Err(error);
+            }
+        } else {
+            self.inner.maybe_replay_new_wals().await?;
+        }
+
+        self.inner.maybe_refresh_checkpoint(&mut manifest).await
+    }
+}
+
 #[async_trait]
 impl MessageHandler<DbReaderMessage> for ManifestPoller {
     fn tickers(&mut self) -> Vec<MessageTickerDef<DbReaderMessage>> {
@@ -796,26 +837,13 @@ impl MessageHandler<DbReaderMessage> for ManifestPoller {
     async fn handle(&mut self, message: DbReaderMessage) -> Result<(), SlateDBError> {
         assert!(matches!(message, DbReaderMessage::PollManifest));
         match self.inner.mode {
-            DbReaderMode::ManagedCheckpoint => {
-                let mut manifest = StoredManifest::load(
-                    Arc::clone(&self.inner.manifest_store),
-                    self.inner.system_clock.clone(),
-                )
-                .await?;
-
-                let latest_manifest = manifest.manifest();
-                if self
-                    .inner
-                    .should_reestablish_checkpoint(&latest_manifest.core)
-                {
-                    let checkpoint = self.inner.replace_checkpoint(&mut manifest).await?;
-                    self.inner.reestablish_checkpoint(checkpoint).await?;
-                } else {
-                    self.inner.maybe_replay_new_wals().await?;
+            DbReaderMode::ManagedCheckpoint => match self.poll_managed_checkpoint().await {
+                Err(SlateDBError::WalTruncated(id)) => {
+                    warn!("WAL truncated during reader poll [wal_id={id}]");
+                    Ok(())
                 }
-
-                self.inner.maybe_refresh_checkpoint(&mut manifest).await
-            }
+                result => result,
+            },
             DbReaderMode::FollowLatest => {
                 let result = self.inner.refresh_latest_manifest().await;
                 if let Err(error) = result {
@@ -2436,11 +2464,11 @@ mod tests {
 
         let mut core = ManifestCore::new();
         core.next_wal_sst_id = 5;
-        let status_manager = status_manager_for_core(&core);
+        let manifest_store = test_provider.seed_manifest(&core).await;
 
         let (last_wal_id, last_committed_seq) = DbReaderInner::replay_wal_into(
             Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
+            &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
             &core,
             &mut into_tables,
@@ -2484,11 +2512,11 @@ mod tests {
         let mut into_tables = VecDeque::new();
         let mut core = ManifestCore::new();
         core.next_wal_sst_id = 3;
-        let status_manager = status_manager_for_core(&core);
+        let manifest_store = test_provider.seed_manifest(&core).await;
 
         let (last_wal_id, last_committed_seq) = DbReaderInner::replay_wal_into(
             Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
+            &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
             &core,
             &mut into_tables,
@@ -2542,11 +2570,11 @@ mod tests {
             max_memtable_bytes,
             ..DbReaderOptions::default()
         };
-        let status_manager = status_manager_for_core(&core);
+        let manifest_store = test_provider.seed_manifest(&core).await;
 
         let (last_wal_id, last_committed_seq) = DbReaderInner::replay_wal_into(
             Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
+            &native_wal_reader(&wal_store, &manifest_store),
             &reader_options,
             &core,
             &mut into_tables,
@@ -2581,11 +2609,11 @@ mod tests {
 
         let mut into_tables = VecDeque::new();
         let core = ManifestCore::new();
-        let status_manager = status_manager_for_core(&core);
+        let manifest_store = test_provider.seed_manifest(&core).await;
 
         let (last_wal_id, last_committed_seq) = DbReaderInner::replay_wal_into(
             Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
+            &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
             &core,
             &mut into_tables,
@@ -2615,11 +2643,11 @@ mod tests {
 
         let mut into_tables = VecDeque::new();
         let core = ManifestCore::new();
-        let status_manager = status_manager_for_core(&core);
+        let manifest_store = test_provider.seed_manifest(&core).await;
 
         let (last_wal_id, last_committed_seq) = DbReaderInner::replay_wal_into(
             Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
+            &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
             &core,
             &mut into_tables,
@@ -2664,11 +2692,11 @@ mod tests {
         let mut core = ManifestCore::new();
         core.last_l0_seq = 8;
         core.next_wal_sst_id = 5;
-        let status_manager = status_manager_for_core(&core);
+        let manifest_store = test_provider.seed_manifest(&core).await;
 
         let (last_wal_id, last_committed_seq) = DbReaderInner::replay_wal_into(
             Arc::clone(&table_store),
-            &native_wal_reader(&wal_store, &status_manager),
+            &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
             &core,
             &mut into_tables,
@@ -2680,6 +2708,120 @@ mod tests {
 
         assert_eq!(last_wal_id, 6);
         assert_eq!(last_committed_seq, 10);
+    }
+
+    #[tokio::test]
+    async fn replay_wal_into_should_detect_truncation_from_newer_manifest() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_db_reader_replay_gc_race");
+        let test_provider = TestProvider::new(path.clone(), Arc::clone(&object_store));
+        let mut core = ManifestCore::new();
+        core.replay_after_wal_id = 2;
+        core.next_wal_sst_id = 3;
+        let manifest_store = test_provider.seed_manifest(&core).await;
+        let wal_store = test_provider.wal_store();
+        write_wal_sst(Arc::clone(&wal_store), 3, vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            manifest_store
+                .read_latest_manifest()
+                .await
+                .unwrap()
+                .core()
+                .replay_after_wal_id,
+            2
+        );
+
+        let mut writer_manifest = StoredManifest::load(
+            test_provider.manifest_store(),
+            Arc::clone(&test_provider.system_clock),
+        )
+        .await
+        .unwrap();
+        let mut dirty = writer_manifest.prepare_dirty().unwrap();
+        dirty.value.core.replay_after_wal_id = 3;
+        dirty.value.core.next_wal_sst_id = 4;
+        writer_manifest.update(dirty).await.unwrap();
+        object_store
+            .delete(&PathResolver::from_root(path).wal_sst_path(&3.into()))
+            .await
+            .unwrap();
+
+        let mut into_tables = VecDeque::new();
+        let result = DbReaderInner::replay_wal_into(
+            test_provider.table_store(),
+            &native_wal_reader(&wal_store, &manifest_store),
+            &DbReaderOptions::default(),
+            &core,
+            &mut into_tables,
+            WalReplayEnd::Latest,
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(SlateDBError::WalTruncated(2))));
+        assert!(into_tables.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reader_should_detect_truncation_after_manifest_advances() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_db_reader_gc_race");
+        let test_provider = TestProvider::new(path.clone(), Arc::clone(&object_store));
+        let mut core = ManifestCore::new();
+        core.initialized = true;
+        core.replay_after_wal_id = 2;
+        core.next_wal_sst_id = 3;
+        test_provider.seed_manifest(&core).await;
+        let wal_store = test_provider.wal_store();
+        let reader = DbReader::open_internal(
+            test_provider.manifest_store(),
+            test_provider.table_store(),
+            Arc::clone(&wal_store),
+            DbReaderMode::FollowLatest,
+            None,
+            None,
+            None,
+            DbReaderOptions {
+                manifest_poll_interval: Duration::from_secs(3600),
+                ..DbReaderOptions::default()
+            },
+            Arc::clone(&test_provider.system_clock),
+            Arc::clone(&test_provider.rand),
+            slatedb_common::metrics::MetricsRecorderHelper::noop(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reader.inner.state.read().manifest.core.replay_after_wal_id,
+            2
+        );
+
+        write_wal_sst(Arc::clone(&wal_store), 3, vec![])
+            .await
+            .unwrap();
+        let mut writer_manifest = StoredManifest::load(
+            test_provider.manifest_store(),
+            Arc::clone(&test_provider.system_clock),
+        )
+        .await
+        .unwrap();
+        let mut dirty = writer_manifest.prepare_dirty().unwrap();
+        dirty.value.core.replay_after_wal_id = 3;
+        dirty.value.core.next_wal_sst_id = 4;
+        writer_manifest.update(dirty).await.unwrap();
+        object_store
+            .delete(&PathResolver::from_root(path).wal_sst_path(&3.into()))
+            .await
+            .unwrap();
+
+        let result = reader.inner.maybe_replay_new_wals().await;
+        assert!(matches!(result, Err(SlateDBError::WalTruncated(2))));
+        assert_eq!(
+            reader.inner.state.read().manifest.core.replay_after_wal_id,
+            2
+        );
+        reader.close().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -3081,6 +3223,18 @@ mod tests {
     }
 
     impl TestProvider {
+        async fn seed_manifest(&self, core: &ManifestCore) -> Arc<ManifestStore> {
+            let manifest_store = self.manifest_store();
+            StoredManifest::create_new_db(
+                Arc::clone(&manifest_store),
+                core.clone(),
+                Arc::clone(&self.system_clock),
+            )
+            .await
+            .unwrap();
+            manifest_store
+        }
+
         async fn new_db(&self, options: Settings) -> Result<Db, crate::Error> {
             Db::builder(self.path.clone(), self.object_store.clone())
                 .with_settings(options)
@@ -3122,11 +3276,11 @@ mod tests {
 
     fn native_wal_reader(
         wal_store: &Arc<WalTableStore>,
-        status_manager: &DbStatusManager,
+        manifest_store: &Arc<ManifestStore>,
     ) -> crate::wal::slatedb::reader::SlateDbWalReader {
-        crate::wal::slatedb::reader::SlateDbWalReader::new_with_status_manager(
+        crate::wal::slatedb::reader::SlateDbWalReader::new_with_manifest_store(
             Arc::clone(wal_store),
-            status_manager,
+            Arc::clone(manifest_store),
             Arc::new(DefaultSystemClock::new()),
             SlateDbWalReaderOptions::default(),
         )
@@ -3309,7 +3463,7 @@ mod tests {
             None,
         );
         let status_manager = status_manager_for_core(&stored_manifest.manifest().core);
-        let wal_reader = Arc::new(native_wal_reader(&wal_store, &status_manager));
+        let wal_reader = Arc::new(native_wal_reader(&wal_store, &manifest_store));
         let inner = DbReaderInner {
             manifest_store,
             table_store,
@@ -3399,7 +3553,7 @@ mod tests {
             oracle.clone(),
             None,
         );
-        let wal_reader = Arc::new(native_wal_reader(&wal_store, &status_manager));
+        let wal_reader = Arc::new(native_wal_reader(&wal_store, &manifest_store));
         DbReaderInner {
             manifest_store,
             table_store,

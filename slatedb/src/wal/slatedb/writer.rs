@@ -120,6 +120,7 @@ impl SlateDbWalWriter {
         closed_result_reader: WatchableOnceCellReader<Result<(), SlateDBError>>,
         recorder: &MetricsRecorderHelper,
         last_flushed_wal_id: u64,
+        writer_epoch: u64,
         table_store: Arc<WalTableStore>,
         max_wal_bytes_size: usize,
         max_wal_flushes_before_l0_flush: u64,
@@ -149,6 +150,7 @@ impl SlateDbWalWriter {
         let stats = Arc::new(WalBufferStats::new(recorder));
         let wal_flush_handler = WalFlushHandler {
             max_flush_interval,
+            writer_epoch,
             inner: inner.clone(),
             table_store: table_store.clone(),
             stats: stats.clone(),
@@ -565,6 +567,7 @@ impl Debug for WalFlushWork {
 
 struct WalFlushHandler {
     max_flush_interval: Option<Duration>,
+    writer_epoch: u64,
     inner: Arc<parking_lot::RwLock<SlateDbWalWriterInner>>,
     table_store: Arc<WalTableStore>,
     stats: Arc<WalBufferStats>,
@@ -622,7 +625,10 @@ impl WalFlushHandler {
     async fn do_flush_one_wal(&self, wal_id: u64, wal: Arc<WalBuffer>) -> Result<(), SlateDBError> {
         self.stats.flushes.increment(1);
 
-        let mut sst_builder = self.table_store.table_builder();
+        let mut sst_builder = self
+            .table_store
+            .table_builder()
+            .with_writer_epoch(self.writer_epoch);
         let mut iter = wal.iter();
         while let Some(entry) = iter.next() {
             sst_builder.add(entry).await?;
@@ -970,6 +976,7 @@ mod tests {
             status_manager.result_reader(),
             &helper,
             last_flushed_wal_id,
+            1, // writer_epoch
             table_store.clone(),
             1000,           // max_wal_bytes_size
             4096,           // max_wal_flushes_before_l0_flush
@@ -1657,6 +1664,7 @@ mod tests {
             status_manager.result_reader(),
             &helper,
             0,
+            1,
             table_store,
             1000,
             4096,
@@ -1937,6 +1945,7 @@ mod tests {
             .unwrap();
         let mut handler = WalFlushHandler {
             max_flush_interval: None,
+            writer_epoch: 1,
             inner: inner.clone(),
             table_store,
             stats: Arc::new(WalBufferStats::new(&helper)),

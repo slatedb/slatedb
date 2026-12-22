@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use flatbuffers::{
-    FlatBufferBuilder, ForwardsUOffset, InvalidFlatbuffer, Vector, VerifierOptions, WIPOffset,
-};
+use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, VerifierOptions, WIPOffset};
 use log::warn;
 use ulid::Ulid;
 
@@ -55,9 +53,7 @@ use crate::flatbuffer_types::root_generated::{
 };
 use crate::format::sst::SST_FORMAT_VERSION;
 use crate::manifest::{ExternalDb, LsmTreeState, Manifest, ManifestCore, Segment};
-use crate::partitioned_keyspace::RangePartitionedKeySpace;
 use crate::seq_tracker::SequenceTracker;
-use crate::utils::clamp_allocated_size_bytes;
 use slatedb_txn_obj::ObjectCodec;
 
 pub(crate) const MANIFEST_FORMAT_VERSION: u16 = 2;
@@ -72,52 +68,10 @@ pub(crate) const ORIGINAL_SST_FORMAT_VERSION: u16 = SST_FORMAT_VERSION;
 /// FlatBuffer verifier options with increased table limit.
 /// The default limit is 1M tables, but with compression enabled, SST files
 /// can have many more blocks than the uncompressed file size would suggest.
-fn verifier_options() -> VerifierOptions {
+pub(crate) fn verifier_options() -> VerifierOptions {
     VerifierOptions {
         max_tables: 1_000_000_000,
         ..Default::default()
-    }
-}
-
-/// A wrapper around a `Bytes` buffer containing a FlatBuffer-encoded `SsTableIndex`.
-#[derive(PartialEq, Eq, Clone)]
-pub(crate) struct SsTableIndexOwned {
-    data: Bytes,
-}
-
-impl SsTableIndexOwned {
-    pub(crate) fn new(data: Bytes) -> Result<Self, InvalidFlatbuffer> {
-        flatbuffers::root_with_opts::<SsTableIndex>(&verifier_options(), &data)?;
-        Ok(Self { data })
-    }
-
-    pub(crate) fn borrow(&self) -> SsTableIndex<'_> {
-        let raw = &self.data;
-        unsafe { flatbuffers::root_unchecked::<SsTableIndex>(raw) }
-    }
-
-    pub(crate) fn data(&self) -> Bytes {
-        self.data.clone()
-    }
-
-    pub(crate) fn clamp_allocated_size(&self) -> Self {
-        Self::new(clamp_allocated_size_bytes(&self.data))
-            .expect("clamped buffer could not be decoded to index")
-    }
-
-    /// Returns the size of the SSTable index in bytes.
-    pub(crate) fn size(&self) -> usize {
-        self.data.len()
-    }
-}
-
-impl RangePartitionedKeySpace for SsTableIndex<'_> {
-    fn partitions(&self) -> usize {
-        self.block_meta().len()
-    }
-
-    fn partition_first_key(&self, partition: usize) -> &[u8] {
-        self.block_meta().get(partition).first_key().bytes()
     }
 }
 
@@ -160,6 +114,7 @@ impl FlatBufferSsTableInfoCodec {
             stats_offset: info.stats_offset(),
             stats_len: info.stats_len(),
             filter_format: info.filter_format().into(),
+            writer_epoch: info.writer_epoch(),
         }
     }
 
@@ -819,6 +774,7 @@ impl<'b> DbFlatBufferBuilder<'b> {
                 stats_offset: info.stats_offset,
                 stats_len: info.stats_len,
                 filter_format: info.filter_format.into(),
+                writer_epoch: info.writer_epoch,
             },
         )
     }
@@ -1552,25 +1508,13 @@ impl From<FbCompactionStatus> for CompactionStatus {
 }
 
 #[cfg(test)]
-pub(crate) mod test_utils {
-    use crate::flatbuffer_types::SsTableIndexOwned;
-
-    pub(crate) fn assert_index_clamped(index1: &SsTableIndexOwned, index2: &SsTableIndexOwned) {
-        assert_eq!(index1.data, index2.data);
-        assert_ne!(index1.data.as_ptr(), index2.data.as_ptr());
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use crate::bytes_range::BytesRange;
     use crate::compactor_state::{
         Compaction, CompactionContext, CompactionSpec, CompactionStatus, Compactions, SourceId,
     };
     use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstType};
-    use crate::flatbuffer_types::{
-        FlatBufferCompactionsCodec, FlatBufferManifestCodec, SsTableIndexOwned,
-    };
+    use crate::flatbuffer_types::{FlatBufferCompactionsCodec, FlatBufferManifestCodec};
     use crate::manifest::{ExternalDb, LsmTreeState, Manifest, ManifestCore, Segment};
     use crate::subcompaction::Subcompaction;
     use crate::{checkpoint, error::SlateDBError};
@@ -1580,7 +1524,6 @@ mod tests {
     use std::sync::Arc;
 
     use crate::compactor_state::CompactionStatus as CompactorCompactionStatus;
-    use crate::flatbuffer_types::test_utils::assert_index_clamped;
     use crate::format::sst::{SsTableFormat, SST_FORMAT_VERSION_LATEST};
     use crate::test_utils::build_test_sst;
     use bytes::{BufMut, Bytes, BytesMut};
@@ -1774,21 +1717,6 @@ mod tests {
 
         // then:
         assert_eq!(sst.info.sst_type, SstType::Compacted);
-    }
-
-    #[tokio::test]
-    async fn test_should_clamp_index_alloc() {
-        let format = SsTableFormat::default();
-        let sst = build_test_sst(&format, 3).await;
-        let data = sst.remaining_as_bytes();
-        let start_off = sst.info.index_offset as usize;
-        let end_off = sst.info.index_offset as usize + sst.info.index_len as usize;
-        let index_bytes = data.slice(start_off..end_off);
-        let index = SsTableIndexOwned::new(index_bytes).unwrap();
-
-        let clamped = index.clamp_allocated_size();
-
-        assert_index_clamped(&clamped, &index);
     }
 
     #[test]
@@ -2344,6 +2272,45 @@ mod tests {
         let decoded = codec.decode(&bytes).unwrap();
 
         assert_eq!(decoded.filter_format, FilterFormat::Legacy);
+    }
+
+    #[rstest]
+    #[case::none(None)]
+    #[case::zero(Some(0))]
+    #[case::nonzero(Some(42))]
+    fn test_should_round_trip_writer_epoch(#[case] writer_epoch: Option<u64>) {
+        use crate::db_state::SsTableInfoCodec;
+        let codec = super::FlatBufferSsTableInfoCodec {};
+        let info = SsTableInfo {
+            first_entry: Some(Bytes::from_static(b"key1")),
+            writer_epoch,
+            ..Default::default()
+        };
+
+        let bytes = codec.encode(&info);
+        let decoded = codec.decode(&bytes).unwrap();
+
+        assert_eq!(decoded.writer_epoch, writer_epoch);
+        assert_eq!(decoded, info);
+    }
+
+    #[test]
+    fn test_should_default_writer_epoch_to_none_for_missing_field() {
+        use super::root_generated::SsTableInfoBuilder;
+        use crate::db_state::SsTableInfoCodec;
+
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let first_entry = fbb.create_vector(b"key1");
+        let mut builder = SsTableInfoBuilder::new(&mut fbb);
+        builder.add_first_entry(first_entry);
+        let info = builder.finish();
+        fbb.finish(info, None);
+        let bytes = Bytes::copy_from_slice(fbb.finished_data());
+
+        let codec = super::FlatBufferSsTableInfoCodec {};
+        let decoded = codec.decode(&bytes).unwrap();
+
+        assert_eq!(decoded.writer_epoch, None);
     }
 
     #[test]

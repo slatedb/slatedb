@@ -62,6 +62,9 @@ table SsTableInfo {
 
     // Filter block format. Defaults to Legacy for backwards compatibility.
     filter_format: FilterFormat;
+
+    // Writer epoch that created this SST. Null for compacted SSTs and older SSTs.
+    writer_epoch: ulong = null;
 }
 
 // Per-block statistics.

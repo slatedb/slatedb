@@ -1,12 +1,15 @@
 #![allow(dead_code)]
 use crate::error::SlateDBError;
 use crate::format::block::{Block, SIZEOF_U16};
+use crate::format::compute_prefix;
 use crate::format::row_codec_v2::{SstRowCodecV2, SstRowEntryV2};
 use crate::types::RowEntry;
 use bytes::Bytes;
 
 const DEFAULT_RESTART_INTERVAL: usize = 16;
 
+/// Builder for BlockV2 with restart points.
+///
 /// Block V2 encoding uses prefix compression and restart points.
 ///
 /// # Prefix Compression Algorithm
@@ -48,33 +51,6 @@ const DEFAULT_RESTART_INTERVAL: usize = 16;
 /// BlockBuilderV2 produces the standard `Block` type. The `offsets` field in `Block` contains
 /// restart point offsets (not per-entry offsets like BlockBuilder V0). Use `BlockIteratorV2`
 /// to iterate over blocks built with `BlockBuilderV2`.
-/// Compute the length of the common prefix between two byte slices.
-fn compute_prefix(lhs: &[u8], rhs: &[u8]) -> usize {
-    compute_prefix_chunks::<128>(lhs, rhs)
-}
-
-/// Optimized common prefix computation using chunked comparison.
-///
-/// This algorithm improves performance over naive byte-by-byte comparison by:
-/// 1. First comparing N-byte chunks at a time (default N=128)
-/// 2. Once a differing chunk is found, falling back to byte-by-byte comparison
-///
-/// For keys with long common prefixes, this significantly reduces the number of
-/// comparisons needed. The chunk size of 128 bytes is chosen to balance between
-/// the overhead of chunk iteration and the benefits of bulk comparison.
-fn compute_prefix_chunks<const N: usize>(lhs: &[u8], rhs: &[u8]) -> usize {
-    // Compare N-byte chunks until we find one that differs
-    let off = std::iter::zip(lhs.chunks_exact(N), rhs.chunks_exact(N))
-        .take_while(|(a, b)| a == b)
-        .count()
-        * N;
-    // Then compare remaining bytes one at a time
-    off + std::iter::zip(&lhs[off..], &rhs[off..])
-        .take_while(|(a, b)| a == b)
-        .count()
-}
-
-/// Builder for BlockV2 with restart points.
 pub(super) struct BlockBuilderV2 {
     data: Vec<u8>,
     restarts: Vec<u16>,

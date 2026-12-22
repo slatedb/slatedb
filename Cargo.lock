@@ -3245,6 +3245,7 @@ dependencies = [
  "backtrace",
  "bincode",
  "bitflags 2.11.1",
+ "bytemuck",
  "bytes",
  "chrono",
  "crc32fast",
