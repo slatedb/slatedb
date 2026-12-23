@@ -259,6 +259,7 @@ mod tests {
                 Ok(Some(WalRows {
                     rows: vec![first_row],
                     last_consumed_wal_file_id: 1,
+                    writer_epoch: None,
                 })),
                 Err(WalError::WalTruncated(2)),
                 // A terminal error must prevent the replay iterator from resuming
@@ -266,6 +267,7 @@ mod tests {
                 Ok(Some(WalRows {
                     rows: vec![later_row],
                     last_consumed_wal_file_id: 3,
+                    writer_epoch: None,
                 })),
             ]),
         };
@@ -306,6 +308,7 @@ mod tests {
                 Ok(Some(WalRows {
                     rows: vec![RowEntry::new_value(b"key", b"value", 1)],
                     last_consumed_wal_file_id: 1,
+                    writer_epoch: None,
                 })),
             ]),
         };
@@ -334,11 +337,13 @@ mod tests {
                     rows: vec![first_row],
                     // The first batch ends partway through WAL file 1.
                     last_consumed_wal_file_id: 0,
+                    writer_epoch: None,
                 })),
                 Ok(Some(WalRows {
                     rows: vec![second_row],
                     // The second batch consumes the rest of WAL file 1.
                     last_consumed_wal_file_id: 1,
+                    writer_epoch: None,
                 })),
             ]),
         };

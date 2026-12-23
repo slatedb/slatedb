@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use crate::error::SlateDBError;
 use crate::iter::{EmptyIterator, RowEntryIterator};
 use crate::manifest::store::ManifestStore;
-use crate::manifest::VersionedManifest;
+use crate::manifest::{SstEpoch, VersionedManifest};
 use crate::utils::panic_string;
 use crate::wal::{WalError, WalIterator as WalIteratorTrait, WalRows};
 use crate::RowEntry;
@@ -75,15 +75,17 @@ impl WalFileIterator {
 
 struct WalRowsCollector {
     wal_id: u64,
+    writer_epoch: Option<u64>,
     iter: WalFileIterator,
     rows: Vec<RowEntry>,
     drained: bool,
 }
 
 impl WalRowsCollector {
-    fn new(wal_id: u64, iter: WalFileIterator) -> Self {
+    fn new(wal_id: u64, writer_epoch: Option<u64>, iter: WalFileIterator) -> Self {
         Self {
             wal_id,
+            writer_epoch,
             iter,
             rows: vec![],
             drained: false,
@@ -118,6 +120,7 @@ impl From<WalRowsCollector> for WalRows {
         assert!(reader.drained);
         WalRows {
             last_consumed_wal_file_id: reader.wal_id,
+            writer_epoch: reader.writer_epoch,
             rows: reader.rows,
         }
     }
@@ -277,14 +280,26 @@ impl SlateDbWalIterator {
                     // so the last replayed WAL ID still advances past the marker.
                     return Ok(WalRowsCollector::new(
                         wal_id,
+                        None,
                         WalFileIterator::Empty(EmptyIterator::new()),
                     ));
                 }
                 Err(err) => return Err(err),
             };
+            let writer_epoch = match sst.info.epoch {
+                Some(SstEpoch::Writer(epoch)) => Some(epoch),
+                None => None,
+                Some(SstEpoch::Compactor(epoch)) => {
+                    unreachable!(
+                        "WAL SST sets compactor_epoch [wal_id={}, compactor_epoch={}]",
+                        wal_id, epoch
+                    )
+                }
+            };
             let iter = WalSstIterator::new(sst, Arc::clone(&wal_store), sst_iter_options).await?;
             Ok(WalRowsCollector::new(
                 wal_id,
+                writer_epoch,
                 WalFileIterator::Sst(Box::new(iter)),
             ))
         }
@@ -516,16 +531,18 @@ mod tests {
         SlateDbWalIterator, SlateDbWalIteratorOptions, WalFileIterator, WalIteratorEndBound,
         WalRowsCollector,
     };
+    use crate::db_state::{SsTableInfo, SsTableInfoCodec};
     use crate::db_status::DbStatusManager;
+    use crate::flatbuffer_types::FlatBufferSsTableInfoCodec;
     use crate::format::sst::SsTableFormat;
     use crate::iter::EmptyIterator;
-    use crate::manifest::{Manifest, ManifestCore, VersionedManifest};
+    use crate::manifest::{Manifest, ManifestCore, SstEpoch, VersionedManifest};
     use crate::object_store_tag::TableStoreKind;
     use crate::paths::PathResolver;
     use crate::types::RowEntry;
     use crate::wal::slatedb::sst_iterator::WalSstIterator;
     use crate::wal::slatedb::store::{WalFileId, WalTableStore};
-    use crate::wal::{WalError, WalIterator as _};
+    use crate::wal::{WalError, WalIterator as _, WalRows};
 
     fn versioned_manifest(id: u64, next_wal_id: u64) -> VersionedManifest {
         let mut core = ManifestCore::new();
@@ -638,6 +655,83 @@ mod tests {
         );
     }
 
+    /// Replaces the epoch in SST metadata. Tests use it to write epochs that the WAL SST builder
+    /// cannot write.
+    #[derive(Clone)]
+    struct FixedEpochCodec(Option<SstEpoch>);
+
+    impl SsTableInfoCodec for FixedEpochCodec {
+        fn encode(&self, info: &SsTableInfo) -> Bytes {
+            FlatBufferSsTableInfoCodec {}.encode(&SsTableInfo {
+                epoch: self.0,
+                ..info.clone()
+            })
+        }
+
+        fn decode(&self, bytes: &Bytes) -> Result<SsTableInfo, crate::error::SlateDBError> {
+            FlatBufferSsTableInfoCodec {}.decode(bytes)
+        }
+
+        fn clone_box(&self) -> Box<dyn SsTableInfoCodec> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// Writes one WAL SST with the given epoch and returns the first result of an iterator over it.
+    async fn read_wal_with_epoch(epoch: Option<SstEpoch>) -> Result<Option<WalRows>, WalError> {
+        let table_store = Arc::new(WalTableStore::new(
+            Arc::new(InMemory::new()),
+            SsTableFormat {
+                sst_codec: Box::new(FixedEpochCodec(epoch)),
+                ..SsTableFormat::default()
+            },
+            Path::from("/tmp/test_kv_store"),
+            TableStoreKind::Main,
+        ));
+        let mut builder = table_store.table_builder(0);
+        builder
+            .add(RowEntry::new_value(b"key", b"value", 1))
+            .await
+            .unwrap();
+        let encoded_sst = builder.build().await.unwrap();
+        table_store.write_sst(1.into(), &encoded_sst).await.unwrap();
+        SlateDbWalIterator::range(
+            1,
+            WalIteratorEndBound::Exclusive(2),
+            SlateDbWalIteratorOptions::default(),
+            table_store,
+        )
+        .unwrap()
+        .next()
+        .await
+    }
+
+    #[rstest]
+    #[case::recorded(Some(SstEpoch::Writer(7)), Some(7))]
+    #[case::legacy(None, None)]
+    #[tokio::test]
+    async fn should_return_the_writer_epoch_of_a_wal(
+        #[case] epoch: Option<SstEpoch>,
+        #[case] expected: Option<u64>,
+    ) {
+        let batch = read_wal_with_epoch(epoch).await.unwrap().unwrap();
+
+        assert_eq!(batch.rows.len(), 1);
+        assert_eq!(batch.writer_epoch, expected);
+    }
+
+    #[tokio::test]
+    async fn should_fail_on_a_wal_with_a_compactor_epoch() {
+        let Err(WalError::InternalError(err)) =
+            read_wal_with_epoch(Some(SstEpoch::Compactor(7))).await
+        else {
+            panic!("expected a WAL internal error");
+        };
+        assert!(err
+            .to_string()
+            .contains("WAL SST sets compactor_epoch [wal_id=1, compactor_epoch=7]"));
+    }
+
     #[tokio::test]
     async fn should_continue_spawning_fetches_after_an_empty_wal() {
         let table_store = test_table_store();
@@ -664,10 +758,12 @@ mod tests {
             .unwrap();
         wal_iter.loading_files.push_back(Ok(WalRowsCollector::new(
             1,
+            None,
             WalFileIterator::Empty(EmptyIterator::new()),
         )));
         wal_iter.loading_files.push_back(Ok(WalRowsCollector::new(
             2,
+            Some(0),
             WalFileIterator::Sst(Box::new(sst_iter)),
         )));
 

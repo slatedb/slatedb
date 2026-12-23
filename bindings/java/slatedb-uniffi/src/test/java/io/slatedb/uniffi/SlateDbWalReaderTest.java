@@ -2,6 +2,7 @@ package io.slatedb.uniffi;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -39,8 +40,14 @@ class SlateDbWalReaderTest {
                             TestSupport.readWalBatchesThrough(iterator, firstTail);
                     assertFalse(firstBatches.isEmpty());
                     assertTrue(firstBatches.stream().anyMatch(batch -> batch.rows().isEmpty()));
+                    assertTrue(firstBatches.stream().anyMatch(batch -> !batch.rows().isEmpty()));
                     long previous = 0L;
                     for (WalRows batch : firstBatches) {
+                        if (batch.rows().isEmpty()) {
+                            assertNull(batch.writerEpoch());
+                        } else {
+                            assertEquals(1L, batch.writerEpoch());
+                        }
                         assertTrue(batch.lastConsumedWalFileId() > previous);
                         previous = batch.lastConsumedWalFileId();
                     }
@@ -53,6 +60,15 @@ class SlateDbWalReaderTest {
                     List<WalRows> secondBatches =
                             TestSupport.readWalBatchesThrough(iterator, secondTail);
                     assertFalse(secondBatches.isEmpty());
+                    assertTrue(secondBatches.stream().anyMatch(batch -> batch.rows().isEmpty()));
+                    assertTrue(secondBatches.stream().anyMatch(batch -> !batch.rows().isEmpty()));
+                    for (WalRows batch : secondBatches) {
+                        if (batch.rows().isEmpty()) {
+                            assertNull(batch.writerEpoch());
+                        } else {
+                            assertEquals(2L, batch.writerEpoch());
+                        }
+                    }
                     assertEquals(
                             secondTail,
                             secondBatches.get(secondBatches.size() - 1).lastConsumedWalFileId());
