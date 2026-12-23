@@ -59,7 +59,10 @@ impl<T: RowEntryIterator> RetentionIterator<T> {
         })
     }
 
-    /// Apply expiry and trim trailing tombstones after push selects the snapshot versions.
+    /// Apply these rules after `RetentionBuffer::push` selects versions for snapshots and merges.
+    ///
+    /// - Convert expired values to tombstones and drop expired merge entries.
+    /// - Remove trailing tombstones when `filter_tombstone` is true.
     fn apply_retention_filter(
         versions: &mut CurrentVersions,
         compaction_start_ts: i64,
@@ -276,7 +279,7 @@ impl RetentionBuffer {
     fn push(&mut self, entry: RowEntry) {
         debug_assert!(!self.processed && self.next.is_none());
         let previous_seq = std::mem::replace(&mut self.last_input_seq, entry.seq);
-        if let Some(last) = self.current_versions.last_mut() {
+        if let Some(last) = self.current_versions.last() {
             let order = last.key.cmp(&entry.key);
             assert_ne!(order, Ordering::Greater, "keys must be in ascending order");
             if order == Ordering::Less {
@@ -284,14 +287,19 @@ impl RetentionBuffer {
                 return;
             }
             assert!(
-                previous_seq >= entry.seq,
-                "sequences must not increase for a key"
+                previous_seq > entry.seq,
+                "sequences must strictly decrease for a key"
             );
-            if last.seq == entry.seq {
-                // The last write wins before expiry checks or metric updates.
-                *last = entry;
-                return;
-            }
+            // A snapshot can fall between two versions of a key.
+            // 1. Write a = 'v0' (seq=1).
+            // 2. Write a = 'v1' (seq=2).
+            // 3. Write b = 'v2' (seq=3), then create snapshot s1.
+            // 4. Delete a (seq=4).
+            // 5. Compact with retention_min_seq=3.
+            //
+            // Keep the tombstone (seq=4) and 'v1' (seq=2). Drop 'v0' (seq=1).
+            // Snapshot s1 needs 'v1', the first value at or below its sequence.
+            //
             // Even an expired value hides older versions. A merge still needs its base.
             if self
                 .retention_min_seq
@@ -376,7 +384,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "sequences must not increase")]
+    #[should_panic(expected = "sequences must strictly decrease for a key")]
+    fn rejects_duplicate_sequences_for_the_same_key() {
+        let mut buffer = RetentionBuffer::new(None);
+        buffer.push(RowEntry::new_value(b"k", b"v", 1));
+        buffer.push(RowEntry::new_tombstone(b"k", 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "sequences must strictly decrease")]
     fn rejects_increasing_sequences_after_discard() {
         let mut buffer = RetentionBuffer::new(None);
         for seq in [3, 1, 2] {
@@ -1085,15 +1101,13 @@ mod tests {
         proptest::proptest! {
             #[test]
             fn early_discard_matches_full_history(
-                rows in proptest::collection::vec((0u64..12, 0..5u8), 0..48),
-                snapshot in proptest::option::of(0u64..13),
+                rows in proptest::collection::btree_map(0u64..48, 0..5u8, 0..48),
+                snapshot in proptest::option::of(0u64..49),
                 trim in proptest::bool::ANY,
             ) {
                 let mut buffer = RetentionBuffer::new(snapshot);
-                let mut history = std::collections::BTreeMap::new();
-                let mut rows = rows;
-                rows.sort_by_key(|&(seq, _)| std::cmp::Reverse(seq));
-                for (seq, kind) in rows {
+                let mut history = Vec::new();
+                for (seq, kind) in rows.into_iter().rev() {
                     let entry = match kind {
                         0 => RowEntry::new_value(b"k", b"v", seq),
                         1 => RowEntry::new_value(b"k", b"v", seq).with_expire_ts(100),
@@ -1101,14 +1115,13 @@ mod tests {
                         3 => RowEntry::new_merge(b"k", b"m", seq).with_expire_ts(99),
                         _ => RowEntry::new_tombstone(b"k", seq),
                     };
-                    history.insert(seq, entry.clone());
+                    history.push(entry.clone());
                     buffer.push(entry);
                 }
 
-                // Resolve duplicates before applying the original retention rules.
                 let mut expected = Vec::new();
                 let (mut values, mut merges) = (0, 0);
-                for mut entry in history.into_values().rev() {
+                for mut entry in history {
                     if entry.expire_ts.is_some_and(|ts| ts <= 100) {
                         if matches!(entry.value, ValueDeletable::Merge(_)) {
                             merges += 1;
@@ -1144,14 +1157,11 @@ mod tests {
         #[case(false)]
         #[case(true)]
         #[tokio::test]
-        async fn iterator_handles_key_transitions_and_duplicate_sequences(
-            #[case] filter_tombstone: bool,
-        ) {
+        async fn iterator_handles_key_transitions(#[case] filter_tombstone: bool) {
             let (recorder, metrics) = build_metrics();
             let inner = TestIterator::new()
                 .with_row_entry(RowEntry::new_merge(b"a", b"expired", 1).with_expire_ts(1000))
                 .with_row_entry(RowEntry::new_value(b"b", b"expired", 2).with_expire_ts(999))
-                .with_row_entry(RowEntry::new_merge(b"c", b"replaced", 30).with_expire_ts(500))
                 .with_entry(b"c", b"new", 30)
                 .with_entry(b"c", b"boundary", 20)
                 .with_row_entry(RowEntry::new_value(b"c", b"old", 10).with_expire_ts(500))
