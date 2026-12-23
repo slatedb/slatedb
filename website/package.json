@@ -9,6 +9,7 @@
     "prebuild": "node ./scripts/generate-rfcs.js && node ./scripts/generate-md-mirrors.js",
     "gen:rfcs": "node ./scripts/generate-rfcs.js",
     "gen:md-mirrors": "node ./scripts/generate-md-mirrors.js",
+    "test": "node --test ./scripts/*.test.js",
     "preview": "astro preview",
     "astro": "astro"
   },
