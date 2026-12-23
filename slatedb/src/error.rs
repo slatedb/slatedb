@@ -53,6 +53,9 @@ pub(crate) enum SlateDBError {
     #[error("empty manifest")]
     EmptyManifest,
 
+    #[error("invalid external database path in manifest")]
+    InvalidExternalDbPath(#[source] Arc<object_store::path::Error>),
+
     #[error("object store error")]
     ObjectStoreError(#[source] Arc<object_store::Error>),
 
@@ -276,12 +279,12 @@ pub(crate) enum SlateDBError {
 
     #[error("the cloned database is not attached to external database with a valid checkpoint. path=`{path}`, checkpoint_id=`{checkpoint_id:?}`")]
     CloneIncorrectExternalDbCheckpoint {
-        path: String,
+        path: Path,
         checkpoint_id: Option<Uuid>,
     },
 
     #[error("the final checkpoint for the cloned database no longer exists in the manifest. path=`{path}`, checkpoint_id=`{checkpoint_id}`")]
-    CloneIncorrectFinalCheckpoint { path: String, checkpoint_id: Uuid },
+    CloneIncorrectFinalCheckpoint { path: Path, checkpoint_id: Uuid },
 
     #[error("unknown configuration file format. path=`{0}`")]
     UnknownConfigurationFormat(PathBuf),
@@ -821,6 +824,7 @@ impl From<SlateDBError> for Error {
             TransactionalObjectVersionExists => Error::data(msg),
             SlateDBError::InvalidTransactionalObjectState => Error::data(msg),
             SlateDBError::EmptyManifest => Error::data(msg),
+            SlateDBError::InvalidExternalDbPath(err) => Error::data(msg).with_source(Box::new(err)),
             SlateDBError::EmptyBlock => Error::data(msg),
             SlateDBError::EmptyKey => Error::data(msg),
             SlateDBError::EmptyBlockMeta => Error::data(msg),

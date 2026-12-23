@@ -52,12 +52,11 @@ pub(crate) const WRITE_BATCH_TASK_NAME: &str = "writer";
 
 pub(crate) type WriteBatchResult = Result<WriteHandle, SlateDBError>;
 
-/// Result returned by [`BatchWriterMessage::RequestFlush`].
+/// Result returned when the batch writer processes [`BatchWriterMessage::RequestFlush`].
 pub(crate) struct RequestFlushResult {
-    /// Resolves when the WAL flush requested by the writer completes.
+    /// Completes when the WAL flush covering prior writes finishes.
     pub(crate) wal_flush: FlushResultFuture,
-    /// Highest sequence number in immutable memtables or L0 after freezing.
-    /// Present when `freeze_memtable` is true.
+    /// Highest sequence covered by the frozen memtable barrier when `freeze_memtable` is true.
     pub(crate) through_seq: Option<u64>,
 }
 
@@ -398,7 +397,8 @@ impl DbInner {
             return Ok(());
         }
 
-        self.freeze_current_memtable().map(|_| ())
+        self.freeze_current_memtable()?;
+        Ok(())
     }
 
     /// Reads the highest sequence number present in L0, immutable memtables, or the active
@@ -499,7 +499,8 @@ impl DbInner {
     }
 
     /// Requests a flush from the writer task. Sends [`BatchWriterMessage::RequestFlush`] to the
-    /// writer event loop and waits for the WAL flush to finish.
+    /// writer event loop, waits for the WAL flush to finish, and returns the memtable sequence
+    /// bound when `freeze_memtable` is true.
     #[instrument(level = "trace", skip_all, err(level = tracing::Level::DEBUG))]
     pub(crate) async fn request_batch_writer_flush(
         &self,
@@ -847,7 +848,9 @@ mod tests {
             })
             .await
             .unwrap();
-        done_rx.await.unwrap().unwrap().wal_flush.await.unwrap();
+        let result = done_rx.await.unwrap().unwrap();
+        assert_eq!(result.through_seq, None);
+        result.wal_flush.await.unwrap();
         assert_eq!(request_flush_calls.load(Ordering::SeqCst), 1);
         assert_eq!(flush_calls.load(Ordering::SeqCst), 0);
         assert!(!db.inner.state.read().memtable().is_empty());

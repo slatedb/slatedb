@@ -21,7 +21,7 @@ use crate::checkpoint::{
 use crate::config::CheckpointOptions;
 use crate::db::DbInner;
 use crate::db_status::ClosedResultWriter;
-use crate::dispatcher::{MessageHandler, MessageHandlerExecutor};
+use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, Notifier};
 use crate::error::SlateDBError;
 use crate::manifest::store::FenceableManifest;
 use crate::memtable_flusher::manifest_writer::ManifestWriter;
@@ -35,9 +35,11 @@ use futures::{FutureExt, StreamExt};
 use log::warn;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use tokio::runtime::Handle;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 use uuid::Uuid;
 
 const COORDINATOR_TASK_NAME: &str = "l0_flush_coordinator";
@@ -54,7 +56,7 @@ pub(crate) enum FlushTarget {
     /// for explicit `flush()` calls and checkpoint creation, where full durability
     /// is required before proceeding.
     All,
-    /// Wait until durable L0 progress reaches at least this sequence number (inclusive).
+    /// Wait until all writes up to and including this sequence number are durable in L0.
     ThroughSeq(u64),
 }
 
@@ -84,8 +86,86 @@ struct CoalesceState {
     freezing: bool,
     /// Highest sequence number covered by the current in-flight L0 flush round.
     in_flight_through_seq: u64,
+    /// Error observed when a submitted `FlushRequest` fails or drops its reply channel.
+    last_round_error: Option<(u64, SlateDBError)>,
     /// Terminal error once the coordinator fails, panics, or stops.
     closed: Option<SlateDBError>,
+}
+
+/// Command handled by [`FlushCoordinator`].
+#[derive(Debug)]
+enum CoordinatorMessage {
+    /// Freeze the active memtable, flush the WAL, and submit a tracker flush request.
+    StartRound(u64),
+    /// The tracker or manifest writer failed or dropped the reply channel for a flush request.
+    RoundRequestFailed { round_id: u64, err: SlateDBError },
+}
+
+type RoundFlushReceiver = oneshot::Receiver<Result<FlushResult, SlateDBError>>;
+type RoundWatchEntry = (u64, RoundFlushReceiver);
+
+/// Watches submitted `FlushRequest` reply channels so dropped senders (for example, from
+/// failpoints or tracker panics) wake waiting callers without blocking Phase 2.
+struct FlushRequestWatcher {
+    pending_rounds: Arc<parking_lot::Mutex<Vec<RoundWatchEntry>>>,
+    pending_notify: Arc<Notify>,
+}
+
+impl FlushRequestWatcher {
+    fn new(
+        pending_rounds: Arc<parking_lot::Mutex<Vec<RoundWatchEntry>>>,
+        pending_notify: Arc<Notify>,
+    ) -> Self {
+        Self {
+            pending_rounds,
+            pending_notify,
+        }
+    }
+}
+
+#[async_trait]
+impl Notifier<CoordinatorMessage> for FlushRequestWatcher {
+    async fn notify(&mut self) -> CoordinatorMessage {
+        loop {
+            let notified = self.pending_notify.notified();
+            tokio::pin!(notified);
+            // Register before polling `pending_rounds` so we never miss a push notification.
+            notified.as_mut().enable();
+            let poll_pending = std::future::poll_fn(|cx| {
+                let mut pending = self.pending_rounds.lock();
+                let mut i = 0;
+                while i < pending.len() {
+                    match Pin::new(&mut pending[i].1).poll(cx) {
+                        Poll::Ready(Ok(Ok(_))) => {
+                            pending.swap_remove(i);
+                        }
+                        Poll::Ready(Ok(Err(err))) => {
+                            let (round_id, _) = pending.swap_remove(i);
+                            return Poll::Ready(CoordinatorMessage::RoundRequestFailed {
+                                round_id,
+                                err,
+                            });
+                        }
+                        Poll::Ready(Err(recv_err)) => {
+                            let (round_id, _) = pending.swap_remove(i);
+                            return Poll::Ready(CoordinatorMessage::RoundRequestFailed {
+                                round_id,
+                                err: SlateDBError::ReadChannelError(recv_err),
+                            });
+                        }
+                        Poll::Pending => {
+                            i += 1;
+                        }
+                    }
+                }
+                Poll::Pending
+            });
+            tokio::select! {
+                msg = poll_pending => return msg,
+                _ = &mut notified => {}
+            }
+        }
+    }
 }
 
 /// Releases freeze-round state when a coordinator round completes, fails, or panics.
@@ -158,6 +238,8 @@ struct FlushCoordinator {
     messages_tx: SafeSender<TrackerMessage>,
     coalesce_tx: Arc<parking_lot::Mutex<watch::Sender<CoalesceState>>>,
     closed_result: WatchableOnceCellReader<Result<(), SlateDBError>>,
+    pending_rounds: Arc<parking_lot::Mutex<Vec<RoundWatchEntry>>>,
+    pending_notify: Arc<Notify>,
     last_error: Option<SlateDBError>,
 }
 
@@ -173,6 +255,8 @@ impl FlushCoordinator {
             messages_tx,
             coalesce_tx,
             closed_result,
+            pending_rounds: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            pending_notify: Arc::new(Notify::new()),
             last_error: None,
         }
     }
@@ -195,7 +279,7 @@ impl FlushCoordinator {
                 return Err(effective_err);
             }
         };
-        let (tx, _rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         if let Err(err) = self.messages_tx.send(TrackerMessage::FlushRequest {
             target: FlushTarget::ThroughSeq(round_seq),
             sender: tx,
@@ -204,46 +288,108 @@ impl FlushCoordinator {
             guard.fail(effective_err.clone());
             return Err(effective_err);
         }
+        self.pending_rounds.lock().push((round_id, rx));
+        self.pending_notify.notify_one();
         guard.complete(round_seq);
         Ok(())
+    }
+
+    fn record_round_request_failure(&self, round_id: u64, err: SlateDBError) {
+        let effective_err = self.prefer_db_error(err);
+        let tx = self.coalesce_tx.lock();
+        tx.send_modify(|state| {
+            if state.started_round_id == round_id {
+                state.in_flight_through_seq = 0;
+            }
+            if state
+                .last_round_error
+                .as_ref()
+                .is_none_or(|(prev_id, _)| round_id >= *prev_id)
+            {
+                state.last_round_error = Some((round_id, effective_err));
+            }
+        });
+    }
+
+    /// Drains ready non-`Closed` failures from pending `FlushRequest` receivers that
+    /// `MessageDispatcher::run` did not poll before biased cancellation.
+    fn drain_ready_round_failure(&self) -> Option<(u64, SlateDBError)> {
+        let mut latest: Option<(u64, SlateDBError)> = None;
+        let mut pending = self.pending_rounds.lock();
+        for (round_id, rx) in pending.drain(..) {
+            let round_err = match rx.now_or_never() {
+                Some(Ok(Err(err))) if !matches!(err, SlateDBError::Closed) => Some(err),
+                Some(Err(recv_err)) => Some(SlateDBError::ReadChannelError(recv_err)),
+                _ => None,
+            };
+            if let Some(err) = round_err {
+                if latest
+                    .as_ref()
+                    .is_none_or(|(prev_id, _)| round_id >= *prev_id)
+                {
+                    latest = Some((round_id, self.prefer_db_error(err)));
+                }
+            }
+        }
+        latest
     }
 }
 
 #[async_trait]
-impl MessageHandler<u64> for FlushCoordinator {
-    async fn handle(&mut self, round_id: u64) -> Result<(), SlateDBError> {
-        match AssertUnwindSafe(self.run_round(round_id))
-            .catch_unwind()
-            .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                self.last_error = Some(err.clone());
-                Err(err)
+impl MessageHandler<CoordinatorMessage> for FlushCoordinator {
+    fn notifiers(&mut self) -> Vec<Box<dyn Notifier<CoordinatorMessage>>> {
+        vec![Box::new(FlushRequestWatcher::new(
+            Arc::clone(&self.pending_rounds),
+            Arc::clone(&self.pending_notify),
+        ))]
+    }
+
+    async fn handle(&mut self, message: CoordinatorMessage) -> Result<(), SlateDBError> {
+        match message {
+            CoordinatorMessage::StartRound(round_id) => {
+                match AssertUnwindSafe(self.run_round(round_id))
+                    .catch_unwind()
+                    .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => {
+                        self.last_error = Some(err.clone());
+                        Err(err)
+                    }
+                    Err(payload) => {
+                        self.last_error = Some(SlateDBError::BackgroundTaskPanic(
+                            COORDINATOR_TASK_NAME.to_string(),
+                        ));
+                        std::panic::resume_unwind(payload);
+                    }
+                }
             }
-            Err(payload) => {
-                self.last_error = Some(SlateDBError::BackgroundTaskPanic(
-                    COORDINATOR_TASK_NAME.to_string(),
-                ));
-                std::panic::resume_unwind(payload);
+            CoordinatorMessage::RoundRequestFailed { round_id, err } => {
+                self.record_round_request_failure(round_id, err);
+                Ok(())
             }
         }
     }
 
     async fn cleanup(
         &mut self,
-        mut messages: BoxStream<'async_trait, u64>,
+        mut messages: BoxStream<'async_trait, CoordinatorMessage>,
         result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
         let last_error = self.last_error.take();
+        let drained_round_error = self.drain_ready_round_failure();
         let db_wide_error = result.as_ref().err().cloned();
         let err = match result {
             Err(err) => err,
-            Ok(()) => last_error.unwrap_or(SlateDBError::Closed),
+            Ok(()) => last_error
+                .or_else(|| drained_round_error.as_ref().map(|(_, err)| err.clone()))
+                .unwrap_or(SlateDBError::Closed),
         };
         let mut max_round_id = None;
-        while let Some(round_id) = messages.next().await {
-            max_round_id = Some(max_round_id.map_or(round_id, |m: u64| m.max(round_id)));
+        while let Some(msg) = messages.next().await {
+            if let CoordinatorMessage::StartRound(round_id) = msg {
+                max_round_id = Some(max_round_id.map_or(round_id, |m: u64| m.max(round_id)));
+            }
         }
         let tx = self.coalesce_tx.lock();
         tx.send_modify(|state| {
@@ -252,6 +398,15 @@ impl MessageHandler<u64> for FlushCoordinator {
                 .max(state.completed_round_id);
             state.freezing = false;
             state.completed_round_id = done_id;
+            if let Some((round_id, round_err)) = drained_round_error {
+                if state
+                    .last_round_error
+                    .as_ref()
+                    .is_none_or(|(prev_id, _)| round_id >= *prev_id)
+                {
+                    state.last_round_error = Some((round_id, round_err));
+                }
+            }
             if let Some(db_err) = db_wide_error {
                 // Preserve an earlier DB-wide fatal error over any secondary coordinator error.
                 state.closed = Some(db_err);
@@ -267,8 +422,8 @@ impl MessageHandler<u64> for FlushCoordinator {
 pub(crate) struct MemtableFlusher {
     messages_tx: SafeSender<TrackerMessage>,
     messages_rx: async_channel::Receiver<TrackerMessage>,
-    round_tx: SafeSender<u64>,
-    round_rx: async_channel::Receiver<u64>,
+    round_tx: SafeSender<CoordinatorMessage>,
+    round_rx: async_channel::Receiver<CoordinatorMessage>,
     progress_tx: parking_lot::Mutex<Option<watch::Sender<L0FlushProgress>>>,
     progress_rx: watch::Receiver<L0FlushProgress>,
     closed_result: WatchableOnceCellReader<Result<(), SlateDBError>>,
@@ -416,13 +571,13 @@ impl MemtableFlusher {
     {
         let mut progress_rx = self.progress_rx.clone();
         if let Some(err) = progress_rx.borrow().closed.clone() {
-            return Err(err);
+            return Err(self.resolve_terminal_error(err, None));
         }
 
         let target_seq = match target {
             FlushTarget::All => writer_barrier()
                 .await
-                .map_err(|err| self.prefer_progress_error(err, &mut progress_rx))?,
+                .map_err(|err| self.resolve_terminal_error(err, None))?,
             FlushTarget::ThroughSeq(seq) => seq,
         };
 
@@ -435,128 +590,162 @@ impl MemtableFlusher {
                 });
             }
             if let Some(err) = progress.closed.clone() {
-                return Err(err);
+                return Err(self.resolve_terminal_error(err, None));
             }
         }
 
         let mut coalesce_rx = self.coalesce_rx.clone();
         let mut trigger_wal_flush = Some(trigger_wal_flush);
         if let Some(err) = coalesce_rx.borrow_and_update().closed.clone() {
-            return Err(self.prefer_progress_error(err, &mut progress_rx));
+            return Err(self.resolve_terminal_error(err, None));
         }
         let mut own_round_id: Option<u64> = None;
-
-        enum LoopAction {
-            WaitProgressOnly,
-            WaitRound { kick_wal: bool },
-        }
+        let mut active_round_id: Option<u64> = None;
 
         loop {
-            let durable_seq = {
+            let (durable_seq, progress_closed) = {
                 let progress = progress_rx.borrow_and_update();
-                if progress.durable_seq >= target_seq {
-                    return Ok(FlushResult {
-                        durable_seq: progress.durable_seq,
-                    });
-                }
-                if let Some(err) = progress.closed.clone() {
-                    return Err(err);
-                }
-                progress.durable_seq
+                (progress.durable_seq, progress.closed.clone())
             };
+            if durable_seq >= target_seq {
+                return Ok(FlushResult { durable_seq });
+            }
+            if let Some(err) = progress_closed {
+                return Err(self
+                    .await_terminal_error(err, &mut coalesce_rx, active_round_id)
+                    .await);
+            }
 
-            let action = {
+            let kick_wal = {
                 let tx = self.coalesce_tx.lock();
                 let state = coalesce_rx.borrow_and_update().clone();
                 if let Some(err) = state.closed {
-                    return Err(self.prefer_progress_error(err, &mut progress_rx));
+                    return Err(self.resolve_terminal_error(err, active_round_id));
+                }
+                if let (Some(round_id), Some((err_round_id, err))) =
+                    (active_round_id, state.last_round_error)
+                {
+                    if err_round_id >= round_id {
+                        return Err(self.resolve_terminal_error(err, active_round_id));
+                    }
                 }
 
-                // For `ThroughSeq`, wait on L0 progress once our freeze round finishes. This
-                // avoids spinning on empty freezes if no writer has written `target_seq` yet.
+                // For `ThroughSeq`, stop starting new freeze rounds once our freeze round
+                // finishes. Still watch `coalesce_rx` so round errors and close wake us.
                 let own_round_completed = own_round_id
                     .is_some_and(|id| !state.freezing && state.completed_round_id >= id);
                 if own_round_completed && matches!(target, FlushTarget::ThroughSeq(_)) {
-                    LoopAction::WaitProgressOnly
+                    false
                 } else if !state.freezing && durable_seq >= state.in_flight_through_seq {
                     let next_round_id = state.started_round_id + 1;
                     self.round_tx
-                        .send(next_round_id)
-                        .map_err(|err| self.prefer_progress_error(err, &mut progress_rx))?;
+                        .send(CoordinatorMessage::StartRound(next_round_id))
+                        .map_err(|err| self.resolve_terminal_error(err, active_round_id))?;
                     tx.send_modify(|s| {
                         s.started_round_id = next_round_id;
                         s.freezing = true;
                     });
                     let _ = coalesce_rx.borrow_and_update();
                     own_round_id = Some(next_round_id);
+                    active_round_id = Some(next_round_id);
                     // The coordinator round flushes the WAL as part of freezing.
                     trigger_wal_flush = None;
-                    LoopAction::WaitRound { kick_wal: false }
+                    false
                 } else {
-                    let kick_wal = !state.freezing
+                    if state.started_round_id > 0 {
+                        active_round_id = Some(state.started_round_id);
+                    }
+                    !state.freezing
                         && target_seq > state.in_flight_through_seq
-                        && trigger_wal_flush.is_some();
-                    LoopAction::WaitRound { kick_wal }
+                        && trigger_wal_flush.is_some()
                 }
             };
 
-            match action {
-                LoopAction::WaitProgressOnly => {
-                    if progress_rx.changed().await.is_err() {
-                        return Err(self.terminal_error());
+            if kick_wal {
+                if let Some(wal_flush) = trigger_wal_flush.take() {
+                    if let Err(err) = wal_flush(target_seq).await {
+                        return Err(self
+                            .await_terminal_error(err, &mut coalesce_rx, active_round_id)
+                            .await);
                     }
                 }
-                LoopAction::WaitRound { kick_wal } => {
-                    if kick_wal {
-                        if let Some(wal_flush) = trigger_wal_flush.take() {
-                            wal_flush(target_seq)
-                                .await
-                                .map_err(|err| self.prefer_progress_error(err, &mut progress_rx))?;
-                        }
-                        continue;
+                continue;
+            }
+            tokio::select! {
+                changed = progress_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(self.await_terminal_error(
+                            self.terminal_error(active_round_id),
+                            &mut coalesce_rx,
+                            active_round_id,
+                        ).await);
                     }
-                    tokio::select! {
-                        changed = progress_rx.changed() => {
-                            if changed.is_err() {
-                                return Err(self.terminal_error());
-                            }
-                        }
-                        changed = coalesce_rx.changed() => {
-                            if changed.is_err() {
-                                return Err(self.prefer_progress_error(
-                                    self.terminal_error(),
-                                    &mut progress_rx,
-                                ));
-                            }
-                        }
+                }
+                changed = coalesce_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(self.terminal_error(active_round_id));
                     }
                 }
             }
         }
     }
 
-    /// Prefers a non-`Closed` terminal error from `ManifestWriter` when another task reports
-    /// `Closed` during `Db::close`.
-    fn prefer_progress_error(
+    /// Waits for `FlushCoordinator` to publish its close state if `ManifestWriter` reported
+    /// `Closed` first during `Db::close` while this caller's round was still active.
+    async fn await_terminal_error(
         &self,
         err: SlateDBError,
-        progress_rx: &mut watch::Receiver<L0FlushProgress>,
+        coalesce_rx: &mut watch::Receiver<CoalesceState>,
+        active_round_id: Option<u64>,
+    ) -> SlateDBError {
+        let resolved = self.resolve_terminal_error(err, active_round_id);
+        if matches!(resolved, SlateDBError::Closed) && active_round_id.is_some() {
+            while coalesce_rx.borrow_and_update().closed.is_none() {
+                if coalesce_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            return self.resolve_terminal_error(SlateDBError::Closed, active_round_id);
+        }
+        resolved
+    }
+
+    /// Prefers a non-`Closed` terminal error from either `ManifestWriter` or `FlushCoordinator`
+    /// when a sibling task reports `Closed` during `Db::close`.
+    fn resolve_terminal_error(
+        &self,
+        err: SlateDBError,
+        active_round_id: Option<u64>,
     ) -> SlateDBError {
         if matches!(err, SlateDBError::Closed) {
-            if let Some(progress_err) = progress_rx.borrow_and_update().closed.clone() {
+            if let Some(progress_err) = self.progress_rx.borrow().closed.clone() {
                 if !matches!(progress_err, SlateDBError::Closed) {
                     return progress_err;
+                }
+            }
+            let coalesce = self.coalesce_rx.borrow();
+            if let Some(coalesce_err) = coalesce.closed.clone() {
+                if !matches!(coalesce_err, SlateDBError::Closed) {
+                    return coalesce_err;
+                }
+            }
+            if let (Some(round_id), Some((err_round_id, round_err))) =
+                (active_round_id, coalesce.last_round_error.as_ref())
+            {
+                if *err_round_id >= round_id && !matches!(round_err, SlateDBError::Closed) {
+                    return round_err.clone();
                 }
             }
         }
         err
     }
 
-    fn terminal_error(&self) -> SlateDBError {
-        match self.closed_result.read() {
+    fn terminal_error(&self, active_round_id: Option<u64>) -> SlateDBError {
+        let err = match self.closed_result.read() {
             Some(Err(err)) => err,
             Some(Ok(())) | None => SlateDBError::Closed,
-        }
+        };
+        self.resolve_terminal_error(err, active_round_id)
     }
 
     /// Notifies the flusher that a memtable may have been frozen.
@@ -1510,5 +1699,265 @@ mod tests {
             "expected BackgroundTaskPanic, got: {err:?}"
         );
         harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_flush_memtables_prefers_coordinator_error_over_progress_closed_during_close() {
+        let phase1_entered = Arc::new(Notify::new());
+        let phase1_release = Arc::new(Notify::new());
+        let entered = Arc::clone(&phase1_entered);
+        let release = Arc::clone(&phase1_release);
+        let harness = test_flusher_with_freezer(move || {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                Err(SlateDBError::InvalidDBState)
+            }
+        });
+        harness.closed_result.write_result(Ok(()));
+
+        // Caller starts Round 1. Coordinator fails with `InvalidDBState`, then ManifestWriter
+        // (cancelled by TaskMonitor with `Ok(())`) publishes `progress.closed = Some(Closed)`
+        // before the caller wakes.
+        let flusher = Arc::clone(&harness.flusher);
+        let caller = tokio::spawn(async move {
+            flusher
+                .flush_memtables(FlushTarget::All, || async { Ok(1) }, no_wal_flush)
+                .await
+        });
+        timeout(Duration::from_secs(5), phase1_entered.notified())
+            .await
+            .unwrap();
+        // Publish `progress.closed = Some(Closed)` right after releasing the coordinator failure.
+        phase1_release.notify_one();
+        timeout(Duration::from_secs(5), async {
+            while harness.flusher.coalesce_rx.borrow().closed.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        harness
+            .progress_tx
+            .send_modify(|p| p.closed = Some(SlateDBError::Closed));
+
+        let err = timeout(Duration::from_secs(5), caller)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("expected coordinator error instead of Closed");
+        assert!(
+            matches!(err, SlateDBError::InvalidDBState),
+            "expected InvalidDBState, got: {err:?}"
+        );
+
+        // A subsequent caller entering after both `progress.closed = Some(Closed)` and
+        // `coalesce.closed = Some(InvalidDBState)` must also see `InvalidDBState`.
+        let err2 = harness
+            .flusher
+            .flush_memtables(FlushTarget::All, || async { Ok(1) }, no_wal_flush)
+            .await
+            .expect_err("expected coordinator error instead of Closed");
+        assert!(
+            matches!(err2, SlateDBError::InvalidDBState),
+            "expected InvalidDBState, got: {err2:?}"
+        );
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_flush_memtables_reports_dropped_flush_request_sender() {
+        let next_round_seq = Arc::new(AtomicU64::new(1));
+        let seq = Arc::clone(&next_round_seq);
+        let harness = test_flusher_with_freezer(move || {
+            let seq = Arc::clone(&seq);
+            async move { Ok(seq.load(Ordering::SeqCst)) }
+        });
+
+        let flusher1 = Arc::clone(&harness.flusher);
+        let caller1 = tokio::spawn(async move {
+            flusher1
+                .flush_memtables(FlushTarget::All, || async { Ok(1) }, no_wal_flush)
+                .await
+        });
+        let msg1 = timeout(Duration::from_secs(5), harness.flusher.messages_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Simulate `FlushTracker` dropping `sender` early (e.g., `flush-memtable-to-l0` return).
+        drop(msg1);
+
+        let err = timeout(Duration::from_secs(5), caller1)
+            .await
+            .expect("caller hung after FlushRequest sender was dropped")
+            .unwrap()
+            .expect_err("expected ReadChannelError when FlushRequest sender is dropped");
+        assert!(
+            matches!(err, SlateDBError::ReadChannelError(_)),
+            "expected ReadChannelError, got: {err:?}"
+        );
+
+        // Once the failpoint is cleared, a subsequent flush round must succeed cleanly.
+        next_round_seq.store(2, Ordering::SeqCst);
+        let flusher2 = Arc::clone(&harness.flusher);
+        let caller2 = tokio::spawn(async move {
+            flusher2
+                .flush_memtables(FlushTarget::All, || async { Ok(2) }, no_wal_flush)
+                .await
+        });
+        let msg2 = timeout(Duration::from_secs(5), harness.flusher.messages_rx.recv())
+            .await
+            .expect("second caller blocked after prior dropped FlushRequest")
+            .unwrap();
+        let sender2 = match msg2 {
+            TrackerMessage::FlushRequest {
+                target: FlushTarget::ThroughSeq(2),
+                sender,
+            } => sender,
+            other => panic!("unexpected tracker message: {other:?}"),
+        };
+        harness.progress_tx.send_modify(|p| p.durable_seq = 2);
+        let _ = sender2.send(Ok(FlushResult { durable_seq: 2 }));
+        assert_eq!(
+            timeout(Duration::from_secs(5), caller2)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .durable_seq,
+            2
+        );
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_flush_memtables_through_seq_reports_dropped_flush_request_sender() {
+        let harness = test_flusher_with_freezer(|| async { Ok(1) });
+        let flusher = Arc::clone(&harness.flusher);
+        let caller = tokio::spawn(async move {
+            flusher
+                .flush_memtables(FlushTarget::ThroughSeq(1), || async { Ok(1) }, no_wal_flush)
+                .await
+        });
+
+        let msg = timeout(Duration::from_secs(5), harness.flusher.messages_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Wait until Round 1 finishes Phase 1 so `ThroughSeq` enters its post-freeze wait path.
+        timeout(Duration::from_secs(5), async {
+            while harness.flusher.coalesce_rx.borrow().freezing
+                || harness.flusher.coalesce_rx.borrow().completed_round_id < 1
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+
+        // Dropping the FlushRequest sender must wake the ThroughSeq caller with ReadChannelError.
+        drop(msg);
+        let err = timeout(Duration::from_secs(5), caller)
+            .await
+            .expect("ThroughSeq caller hung after FlushRequest sender dropped")
+            .unwrap()
+            .expect_err("expected ReadChannelError");
+        assert!(
+            matches!(err, SlateDBError::ReadChannelError(_)),
+            "expected ReadChannelError, got: {err:?}"
+        );
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_flush_memtables_waits_for_active_coordinator_round_when_progress_closed() {
+        let phase1_entered = Arc::new(Notify::new());
+        let phase1_release = Arc::new(Notify::new());
+        let entered = Arc::clone(&phase1_entered);
+        let release = Arc::clone(&phase1_release);
+        let harness = test_flusher_with_freezer(move || {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                Err(SlateDBError::InvalidDBState)
+            }
+        });
+        harness.closed_result.write_result(Ok(()));
+
+        let flusher = Arc::clone(&harness.flusher);
+        let caller = tokio::spawn(async move {
+            flusher
+                .flush_memtables(FlushTarget::All, || async { Ok(1) }, no_wal_flush)
+                .await
+        });
+        timeout(Duration::from_secs(5), phase1_entered.notified())
+            .await
+            .unwrap();
+
+        // Simulate ManifestWriter::cleanup publishing `Closed` BEFORE the coordinator wakes and
+        // publishes its real error.
+        harness
+            .progress_tx
+            .send_modify(|p| p.closed = Some(SlateDBError::Closed));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        phase1_release.notify_one();
+
+        let err = timeout(Duration::from_secs(5), caller)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("expected coordinator error instead of Closed");
+        assert!(
+            matches!(err, SlateDBError::InvalidDBState),
+            "expected InvalidDBState, got: {err:?}"
+        );
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_flush_coordinator_cleanup_drains_failed_flush_request() {
+        let closed_result = WatchableOnceCell::new();
+        closed_result.write_result(Ok(()));
+        let (messages_tx, _messages_rx) =
+            SafeSender::unbounded_channel(closed_result.result_reader());
+        let (coalesce_tx, coalesce_rx) = watch::channel(CoalesceState {
+            started_round_id: 1,
+            completed_round_id: 1,
+            freezing: false,
+            in_flight_through_seq: 1,
+            last_round_error: None,
+            closed: None,
+        });
+        let mut coordinator = FlushCoordinator::new(
+            Box::new(|| async { Ok(1) }.boxed()),
+            messages_tx,
+            Arc::new(parking_lot::Mutex::new(coalesce_tx)),
+            closed_result.result_reader(),
+        );
+        let (tx, rx) = oneshot::channel();
+        coordinator.pending_rounds.lock().push((1, rx));
+        // Simulate FlushTracker sending a panic error right as TaskMonitor cancels coordinator.
+        let _ = tx.send(Err(SlateDBError::BackgroundTaskPanic(
+            TRACKER_TASK_NAME.to_string(),
+        )));
+
+        coordinator
+            .cleanup(Box::pin(futures::stream::empty()), Ok(()))
+            .await
+            .unwrap();
+        let state = coalesce_rx.borrow().clone();
+        assert!(
+            matches!(
+                state.closed,
+                Some(SlateDBError::BackgroundTaskPanic(ref task)) if task == TRACKER_TASK_NAME
+            ),
+            "expected tracker panic in coordinator closed state, got: {:?}",
+            state.closed
+        );
     }
 }

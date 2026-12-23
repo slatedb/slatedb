@@ -261,7 +261,7 @@ mod tests {
 
     async fn entries() -> [CachedEntry; 4] {
         let format = SsTableFormat::default();
-        let mut builder = format.table_builder();
+        let mut builder = format.table_builder(crate::db_state::SstEpoch::Writer(0));
         builder
             .add(RowEntry::new_value(b"key", b"value", 1))
             .await

@@ -6,6 +6,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, VerifierOptions, WIPOffset};
 use log::warn;
+use object_store::path::Path;
 use ulid::Ulid;
 
 use crate::bytes_range::BytesRange;
@@ -15,7 +16,7 @@ use crate::compactor_state::{
     CompactionSpec as CompactorCompactionSpec, CompactionStatus,
     Compactions as CompactorCompactions, SourceId,
 };
-use crate::db_state::{self, FilterFormat, SsTableInfo, SsTableInfoCodec, SstType};
+use crate::db_state::{self, FilterFormat, SsTableInfo, SsTableInfoCodec, SstEpoch, SstType};
 use crate::db_state::{SsTableHandle, SsTableView};
 use crate::subcompaction::{Subcompaction as CompactorSubcompaction, SubcompactionStatus};
 
@@ -102,6 +103,19 @@ impl FlatBufferSsTableInfoCodec {
             .last_entry()
             .map(|entry| Bytes::copy_from_slice(entry.bytes()));
 
+        let epoch = match (info.writer_epoch(), info.compactor_epoch()) {
+            (Some(e), None) => Some(SstEpoch::Writer(e)),
+            (None, Some(e)) => Some(SstEpoch::Compactor(e)),
+            (None, None) => None,
+            (Some(writer_epoch), Some(compactor_epoch)) => {
+                unreachable!(
+                    "SST info sets both writer_epoch and compactor_epoch \
+                     [writer_epoch={}, compactor_epoch={}]",
+                    writer_epoch, compactor_epoch
+                )
+            }
+        };
+
         SsTableInfo {
             first_entry,
             last_entry,
@@ -114,7 +128,7 @@ impl FlatBufferSsTableInfoCodec {
             stats_offset: info.stats_offset(),
             stats_len: info.stats_len(),
             filter_format: info.filter_format().into(),
-            writer_epoch: info.writer_epoch(),
+            epoch,
         }
     }
 
@@ -168,6 +182,29 @@ impl ObjectCodec<Manifest> for FlatBufferManifestCodec {
 impl FlatBufferManifestCodec {
     fn decode_uuid(uuid: Uuid) -> uuid::Uuid {
         uuid::Uuid::from_u64_pair(uuid.high(), uuid.low())
+    }
+
+    fn decode_external_dbs(
+        external_dbs: Option<Vector<'_, ForwardsUOffset<root_generated::ExternalDb<'_>>>>,
+    ) -> Result<Vec<ExternalDb>, SlateDBError> {
+        external_dbs
+            .into_iter()
+            .flatten()
+            .map(|db| {
+                Ok(ExternalDb {
+                    // The manifest stores the already-encoded object store path.
+                    path: Path::parse(db.path())
+                        .map_err(|err| SlateDBError::InvalidExternalDbPath(Arc::new(err)))?,
+                    source_checkpoint_id: Self::decode_uuid(db.source_checkpoint_id()),
+                    final_checkpoint_id: db.final_checkpoint_id().map(Self::decode_uuid),
+                    sst_ids: db
+                        .sst_ids()
+                        .iter()
+                        .map(|id| SsTableId::from(id.ulid()))
+                        .collect(),
+                })
+            })
+            .collect()
     }
 
     fn decode_bytes_range(range: root_generated::BytesRange) -> BytesRange {
@@ -258,26 +295,7 @@ impl FlatBufferManifestCodec {
                 .expect("Invalid encoding of sequence tracker in manifest."),
             None => SequenceTracker::new(),
         };
-        let external_dbs = manifest
-            .external_dbs()
-            .map(|external_dbs| {
-                external_dbs
-                    .iter()
-                    .map(|db| ExternalDb {
-                        path: db.path().to_string(),
-                        source_checkpoint_id: Self::decode_uuid(db.source_checkpoint_id()),
-                        final_checkpoint_id: db
-                            .final_checkpoint_id()
-                            .map(|id| Self::decode_uuid(id)),
-                        sst_ids: db
-                            .sst_ids()
-                            .iter()
-                            .map(|id| SsTableId::from(id.ulid()))
-                            .collect(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let external_dbs = Self::decode_external_dbs(manifest.external_dbs())?;
         let core = ManifestCore {
             initialized: manifest.initialized(),
             tree: Arc::new(LsmTreeState {
@@ -382,26 +400,7 @@ impl FlatBufferManifestCodec {
                 .expect("Invalid encoding of sequence tracker in manifest."),
             None => SequenceTracker::new(),
         };
-        let external_dbs = manifest
-            .external_dbs()
-            .map(|external_dbs| {
-                external_dbs
-                    .iter()
-                    .map(|db| ExternalDb {
-                        path: db.path().to_string(),
-                        source_checkpoint_id: Self::decode_uuid(db.source_checkpoint_id()),
-                        final_checkpoint_id: db
-                            .final_checkpoint_id()
-                            .map(|id| Self::decode_uuid(id)),
-                        sst_ids: db
-                            .sst_ids()
-                            .iter()
-                            .map(|id| SsTableId::from(id.ulid()))
-                            .collect(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let external_dbs = Self::decode_external_dbs(manifest.external_dbs())?;
         let core = ManifestCore {
             initialized: manifest.initialized(),
             tree: Arc::new(tree),
@@ -760,6 +759,11 @@ impl<'b> DbFlatBufferBuilder<'b> {
             None => None,
             Some(last_entry_vector) => Some(self.builder.create_vector(last_entry_vector)),
         };
+        let (writer_epoch, compactor_epoch) = match info.epoch {
+            Some(SstEpoch::Writer(e)) => (Some(e), None),
+            Some(SstEpoch::Compactor(e)) => (None, Some(e)),
+            None => (None, None),
+        };
         FbSsTableInfo::create(
             &mut self.builder,
             &SsTableInfoArgs {
@@ -774,7 +778,8 @@ impl<'b> DbFlatBufferBuilder<'b> {
                 stats_offset: info.stats_offset,
                 stats_len: info.stats_len,
                 filter_format: info.filter_format.into(),
-                writer_epoch: info.writer_epoch,
+                writer_epoch,
+                compactor_epoch,
             },
         )
     }
@@ -1197,6 +1202,28 @@ impl<'b> DbFlatBufferBuilder<'b> {
         self.builder.create_vector(checkpoints_fb_vec.as_ref())
     }
 
+    fn add_external_dbs(
+        &mut self,
+        external_dbs: &[ExternalDb],
+    ) -> Option<WIPOffset<Vector<'b, ForwardsUOffset<root_generated::ExternalDb<'b>>>>> {
+        if external_dbs.is_empty() {
+            return None;
+        }
+        let external_dbs: Vec<_> = external_dbs
+            .iter()
+            .map(|db| {
+                let args = root_generated::ExternalDbArgs {
+                    path: Some(self.builder.create_string(db.path.as_ref())),
+                    source_checkpoint_id: Some(self.add_uuid(db.source_checkpoint_id)),
+                    final_checkpoint_id: db.final_checkpoint_id.map(|id| self.add_uuid(id)),
+                    sst_ids: Some(self.add_compacted_sst_ids(db.sst_ids.iter())),
+                };
+                root_generated::ExternalDb::create(&mut self.builder, &args)
+            })
+            .collect();
+        Some(self.builder.create_vector(&external_dbs))
+    }
+
     fn add_bytes_range(&mut self, range: &BytesRange) -> WIPOffset<root_generated::BytesRange<'b>> {
         let start_bound = self.add_bytes_bound(range.start_bound());
         let end_bound = self.add_bytes_bound(range.end_bound());
@@ -1272,26 +1299,7 @@ impl<'b> DbFlatBufferBuilder<'b> {
             .as_ref()
             .map(|name| self.builder.create_string(name));
         let checkpoints = self.add_checkpoints(&core.checkpoints);
-        let external_dbs = if manifest.external_dbs.is_empty() {
-            None
-        } else {
-            let external_dbs: Vec<WIPOffset<root_generated::ExternalDb>> = manifest
-                .external_dbs
-                .iter()
-                .map(|external_db| {
-                    let db_external_db_args = root_generated::ExternalDbArgs {
-                        path: Some(self.builder.create_string(&external_db.path)),
-                        source_checkpoint_id: Some(self.add_uuid(external_db.source_checkpoint_id)),
-                        final_checkpoint_id: external_db
-                            .final_checkpoint_id
-                            .map(|id| self.add_uuid(id)),
-                        sst_ids: Some(self.add_compacted_sst_ids(external_db.sst_ids.iter())),
-                    };
-                    root_generated::ExternalDb::create(&mut self.builder, &db_external_db_args)
-                })
-                .collect();
-            Some(self.builder.create_vector(external_dbs.as_ref()))
-        };
+        let external_dbs = self.add_external_dbs(&manifest.external_dbs);
 
         let sequence_tracker_data = core.sequence_tracker.to_bytes();
         let sequence_tracker = self.builder.create_vector(sequence_tracker_data.as_slice());
@@ -1345,26 +1353,7 @@ impl<'b> DbFlatBufferBuilder<'b> {
         }
         let compacted = self.add_sorted_runs_v1(&core.tree.compacted);
         let checkpoints = self.add_checkpoints(&core.checkpoints);
-        let external_dbs = if manifest.external_dbs.is_empty() {
-            None
-        } else {
-            let external_dbs: Vec<WIPOffset<root_generated::ExternalDb>> = manifest
-                .external_dbs
-                .iter()
-                .map(|external_db| {
-                    let db_external_db_args = root_generated::ExternalDbArgs {
-                        path: Some(self.builder.create_string(&external_db.path)),
-                        source_checkpoint_id: Some(self.add_uuid(external_db.source_checkpoint_id)),
-                        final_checkpoint_id: external_db
-                            .final_checkpoint_id
-                            .map(|id| self.add_uuid(id)),
-                        sst_ids: Some(self.add_compacted_sst_ids(external_db.sst_ids.iter())),
-                    };
-                    root_generated::ExternalDb::create(&mut self.builder, &db_external_db_args)
-                })
-                .collect();
-            Some(self.builder.create_vector(external_dbs.as_ref()))
-        };
+        let external_dbs = self.add_external_dbs(&manifest.external_dbs);
 
         let wal_object_store_uri = core
             .wal_object_store_uri
@@ -1513,7 +1502,9 @@ mod tests {
     use crate::compactor_state::{
         Compaction, CompactionContext, CompactionSpec, CompactionStatus, Compactions, SourceId,
     };
-    use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstType};
+    use crate::db_state::{
+        SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstEpoch, SstType,
+    };
     use crate::flatbuffer_types::{FlatBufferCompactionsCodec, FlatBufferManifestCodec};
     use crate::manifest::{ExternalDb, LsmTreeState, Manifest, ManifestCore, Segment};
     use crate::subcompaction::Subcompaction;
@@ -1571,7 +1562,7 @@ mod tests {
         let mut manifest = Manifest::initial(ManifestCore::new());
         manifest.external_dbs = vec![
             ExternalDb {
-                path: "/path/to/external/first".to_string(),
+                path: "café/数据#1/first%23".into(),
                 source_checkpoint_id: uuid::Uuid::new_v4(),
                 final_checkpoint_id: Some(uuid::Uuid::new_v4()),
                 sst_ids: vec![
@@ -1580,7 +1571,7 @@ mod tests {
                 ],
             },
             ExternalDb {
-                path: "/path/to/external/second".to_string(),
+                path: "/path/to/external/second".into(),
                 source_checkpoint_id: uuid::Uuid::new_v4(),
                 final_checkpoint_id: Some(uuid::Uuid::new_v4()),
                 sst_ids: vec![SsTableId::from(ulid::Ulid::new())],
@@ -2276,26 +2267,28 @@ mod tests {
 
     #[rstest]
     #[case::none(None)]
-    #[case::zero(Some(0))]
-    #[case::nonzero(Some(42))]
-    fn test_should_round_trip_writer_epoch(#[case] writer_epoch: Option<u64>) {
+    #[case::writer_zero(Some(SstEpoch::Writer(0)))]
+    #[case::writer_nonzero(Some(SstEpoch::Writer(42)))]
+    #[case::compactor_zero(Some(SstEpoch::Compactor(0)))]
+    #[case::compactor_nonzero(Some(SstEpoch::Compactor(42)))]
+    fn test_should_round_trip_epoch(#[case] epoch: Option<SstEpoch>) {
         use crate::db_state::SsTableInfoCodec;
         let codec = super::FlatBufferSsTableInfoCodec {};
         let info = SsTableInfo {
             first_entry: Some(Bytes::from_static(b"key1")),
-            writer_epoch,
+            epoch,
             ..Default::default()
         };
 
         let bytes = codec.encode(&info);
         let decoded = codec.decode(&bytes).unwrap();
 
-        assert_eq!(decoded.writer_epoch, writer_epoch);
+        assert_eq!(decoded.epoch, epoch);
         assert_eq!(decoded, info);
     }
 
     #[test]
-    fn test_should_default_writer_epoch_to_none_for_missing_field() {
+    fn test_should_default_epoch_to_none_for_missing_fields() {
         use super::root_generated::SsTableInfoBuilder;
         use crate::db_state::SsTableInfoCodec;
 
@@ -2310,7 +2303,27 @@ mod tests {
         let codec = super::FlatBufferSsTableInfoCodec {};
         let decoded = codec.decode(&bytes).unwrap();
 
-        assert_eq!(decoded.writer_epoch, None);
+        assert_eq!(decoded.epoch, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "SST info sets both writer_epoch and compactor_epoch")]
+    fn test_should_panic_when_both_epoch_fields_set() {
+        use super::root_generated::SsTableInfoBuilder;
+        use crate::db_state::SsTableInfoCodec;
+
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let first_entry = fbb.create_vector(b"key1");
+        let mut builder = SsTableInfoBuilder::new(&mut fbb);
+        builder.add_first_entry(first_entry);
+        builder.add_writer_epoch(1);
+        builder.add_compactor_epoch(2);
+        let info = builder.finish();
+        fbb.finish(info, None);
+        let bytes = Bytes::copy_from_slice(fbb.finished_data());
+
+        let codec = super::FlatBufferSsTableInfoCodec {};
+        let _ = codec.decode(&bytes);
     }
 
     #[test]
@@ -2819,7 +2832,7 @@ mod tests {
     fn test_should_roundtrip_v1_write_with_external_dbs() {
         let mut manifest = Manifest::initial(ManifestCore::new());
         manifest.external_dbs = vec![ExternalDb {
-            path: "/path/to/external".to_string(),
+            path: "café/数据#1/external%23".into(),
             source_checkpoint_id: uuid::Uuid::new_v4(),
             final_checkpoint_id: Some(uuid::Uuid::new_v4()),
             sst_ids: vec![

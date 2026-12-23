@@ -120,7 +120,7 @@ impl DetachGcTask {
             .expect("detachable entries must have final_checkpoint_id");
 
         let parent_store = Arc::new(ManifestStore::new(
-            &external_db.path.clone().into(),
+            &external_db.path,
             self.object_store.clone(),
         ));
         let mut parent_manifest =
@@ -282,7 +282,7 @@ mod tests {
             .maybe_apply_update(|sr| {
                 let mut dirty = sr.prepare_dirty()?;
                 dirty.value.external_dbs.push(ExternalDb {
-                    path: PARENT_PATH.to_string(),
+                    path: Path::from(PARENT_PATH),
                     source_checkpoint_id: Uuid::new_v4(),
                     final_checkpoint_id: Some(final_checkpoint_id),
                     sst_ids: sst_ids.clone(),

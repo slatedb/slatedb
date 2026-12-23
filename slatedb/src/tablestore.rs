@@ -24,7 +24,7 @@ use crate::block_cache_policy::{should_cache_data_block, BlockCachePolicy};
 use crate::bytes_range::BytesRange;
 use crate::db_cache::{CacheFetch, CacheLookup, CacheTarget};
 use crate::db_cache::{CacheLoader, CachedEntry, CachedKey, DbCache, EncodedCachedFilter};
-use crate::db_state::{SsTableHandle, SsTableId, SstType};
+use crate::db_state::{SsTableHandle, SsTableId, SstEpoch, SstType};
 use crate::error::SlateDBError;
 use crate::filter_policy::NamedFilter;
 use crate::format::block::Block;
@@ -128,13 +128,14 @@ impl TableStore {
         self: &Arc<Self>,
         id: SsTableId,
         segment: Option<Bytes>,
+        epoch: SstEpoch,
     ) -> EncodedSsTableWriter {
         let object_store = self.object_store.clone();
         let (object_store, upload_guard) = SstUploadGuard::new(object_store);
         let path = self.path(&id);
         EncodedSsTableWriter {
             id,
-            builder: self.sst_format.table_builder(),
+            builder: Some(self.sst_format.table_builder(epoch)),
             writer: Some(tagged_buf_writer(
                 object_store,
                 path,
@@ -148,8 +149,9 @@ impl TableStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn table_builder(&self) -> EncodedSsTableBuilder {
-        self.sst_format.table_builder()
+        self.sst_format.table_builder(SstEpoch::Writer(0))
     }
 
     /// Writes an SST. `segment` is a hint attached to the
@@ -1126,7 +1128,7 @@ async fn write_sst_streaming_in_object_store(
 
 pub(crate) struct EncodedSsTableWriter {
     id: SsTableId,
-    builder: EncodedSsTableBuilder,
+    builder: Option<EncodedSsTableBuilder>,
     writer: Option<BufWriter>,
     table_store: Arc<TableStore>,
     bytes_written: usize,
@@ -1136,17 +1138,16 @@ pub(crate) struct EncodedSsTableWriter {
 }
 
 impl EncodedSsTableWriter {
-    /// Sets the writer epoch stored in the SST metadata.
-    pub(crate) fn with_writer_epoch(mut self, writer_epoch: u64) -> Self {
-        self.builder = self.builder.with_writer_epoch(writer_epoch);
-        self
-    }
-
     /// Adds an entry to the SSTable and returns the size of the block that was finished if any.
     /// The block size is calculated after applying any compression if enabled.
     /// The block size is None if the builder has not finished compacting a block yet.
     pub(crate) async fn add(&mut self, entry: RowEntry) -> Result<Option<usize>, SlateDBError> {
-        let block_size = self.builder.add(entry).await?;
+        let block_size = self
+            .builder
+            .as_mut()
+            .expect("SST builder is active")
+            .add(entry)
+            .await?;
         self.drain_blocks().await?;
         Ok(block_size)
     }
@@ -1216,7 +1217,7 @@ impl EncodedSsTableWriter {
             "write-compacted-sst-io-error",
             |_| Err(slatedb_io_error())
         );
-        let builder = std::mem::replace(&mut self.builder, self.table_store.table_builder());
+        let builder = self.builder.take().expect("SST builder is active");
         let encoded_sst = builder.build().await?;
         for block in &encoded_sst.unconsumed_blocks {
             self.writer
@@ -1250,7 +1251,12 @@ impl EncodedSsTableWriter {
     }
 
     async fn drain_blocks(&mut self) -> Result<(), SlateDBError> {
-        while let Some(block) = self.builder.next_block() {
+        while let Some(block) = self
+            .builder
+            .as_mut()
+            .expect("SST builder is active")
+            .next_block()
+        {
             self.write_block(block).await?;
             #[cfg(test)]
             {
@@ -1287,7 +1293,10 @@ impl EncodedSsTableWriter {
     }
 
     pub(crate) fn is_drained(&self) -> bool {
-        self.builder.is_drained()
+        self.builder
+            .as_ref()
+            .expect("SST builder is active")
+            .is_drained()
     }
 
     pub(crate) fn id(&self) -> SsTableId {
@@ -1326,6 +1335,7 @@ mod tests {
     use crate::db_cache::CacheTarget;
     use crate::db_cache::SplitCache;
     use crate::db_cache::{CachedKey, DbCache, DbCacheWrapper};
+    use crate::db_state::SstEpoch;
     use crate::db_state::{SsTableHandle, SsTableInfo};
     use crate::error;
     use crate::flatbuffer_types::{BlockMeta, BlockMetaArgs, SsTableIndex, SsTableIndexArgs};
@@ -1503,7 +1513,7 @@ mod tests {
         let id = SsTableId::from(ulid::Ulid::new());
 
         // when:
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         writer
             .add(RowEntry::new_value(&[b'a'; 16], &[1u8; 16], 0))
             .await
@@ -1616,7 +1626,7 @@ mod tests {
         ));
         let id = SsTableId::from(ulid::Ulid::new());
 
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         writer
             .add(RowEntry::new_value(&[b'a'; 16], &[1u8; 16], 0))
             .await
@@ -1627,7 +1637,7 @@ mod tests {
             "a failed shutdown must surface as an error, not a panic"
         );
 
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         writer
             .add(RowEntry::new_value(&[b'a'; 16], &[1u8; 16], 0))
             .await
@@ -1655,7 +1665,7 @@ mod tests {
     async fn should_abort_multipart_upload_when_close_is_cancelled() {
         let (ts, os) = gated_table_store();
         let id = SsTableId::from(ulid::Ulid::new());
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         let value = vec![7u8; 1024];
         let mut i = 0u64;
         while writer.bytes_written <= super::BUF_WRITER_CAPACITY {
@@ -1687,7 +1697,7 @@ mod tests {
         let (ts, os) = gated_table_store();
         os.put_opts_gate.close();
         let id = SsTableId::from(ulid::Ulid::new());
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         writer
             .add(RowEntry::new_value(b"key", b"value", 0))
             .await
@@ -1715,7 +1725,11 @@ mod tests {
     }
 
     async fn large_tail_writer(ts: &Arc<TableStore>) -> super::EncodedSsTableWriter {
-        let mut writer = ts.table_writer(SsTableId::from(ulid::Ulid::new()), Some(Bytes::new()));
+        let mut writer = ts.table_writer(
+            SsTableId::from(ulid::Ulid::new()),
+            Some(Bytes::new()),
+            SstEpoch::Writer(0),
+        );
         writer
             .add(RowEntry::new_value(
                 b"key",
@@ -1870,7 +1884,7 @@ mod tests {
         ));
         let id = SsTableId::from(ulid::Ulid::new());
 
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         writer
             .add(RowEntry::new_value(&[b'a'; 16], &[1u8; 16], 0))
             .await
@@ -1941,7 +1955,7 @@ mod tests {
 
         // Create and write SST
         let id = SsTableId::from(ulid::Ulid::new());
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         let mut expected_data = Vec::with_capacity(20);
         for i in 0..20 {
             let key = [i as u8; 16];
@@ -3028,7 +3042,7 @@ mod tests {
             ]),
         ));
         let id = SsTableId::from(ulid::Ulid::new());
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         for i in 0..4 {
             writer
                 .add(RowEntry::new_value(&[b'a' + i; 16], &[i; 16], 0))
@@ -3127,7 +3141,7 @@ mod tests {
         ));
         let id = SsTableId::from(ulid::Ulid::new());
         // single-entry blocks for keys aa.., bb.., cc.., dd..
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         for i in 0..4 {
             writer
                 .add(RowEntry::new_value(&[b'a' + i; 16], &[i; 16], 0))
@@ -3170,7 +3184,7 @@ mod tests {
             BlockCachePolicy::default(),
         ));
         let id = SsTableId::from(ulid::Ulid::new());
-        let mut writer = ts.table_writer(id, Some(Bytes::new()));
+        let mut writer = ts.table_writer(id, Some(Bytes::new()), SstEpoch::Writer(0));
         writer
             .add(RowEntry::new_value(b"key", b"value", 0))
             .await

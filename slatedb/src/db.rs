@@ -5654,6 +5654,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_wal_flushes_coalesce() {
+        use crate::wal::slatedb::writer::stats;
+
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder("/tmp/test_concurrent_wal_flushes_coalesce", gated.clone())
+                .with_settings(settings)
+                .with_metrics_recorder(recorder.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        let initial_wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+        let initial_puts = gated.put_opts_gate.arrivals();
+        gated.put_opts_gate.close();
+
+        // Start caller 0 so WAL 1 blocks at the object store gate.
+        let db0 = db.clone();
+        let caller0 = tokio::spawn(async move {
+            db0.put(b"k0", b"v0").await.unwrap();
+            db0.flush().await.unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for WAL 1 PUT");
+
+        // Launch 15 concurrent callers while WAL 1 uploads.
+        let mut others = Vec::new();
+        for i in 1..16 {
+            let db_i = db.clone();
+            others.push(tokio::spawn(async move {
+                db_i.put(format!("k{i}"), format!("v{i}")).await.unwrap();
+                db_i.flush().await.unwrap();
+            }));
+        }
+
+        // Wait until all 16 callers submit their WAL flush request.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS) == Some(16) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for 16 flush requests");
+
+        // Admit WAL 1, wait for caller 0, and wait for WAL 2.
+        gated.put_opts_gate.admit(1);
+        tokio::time::timeout(Duration::from_secs(5), caller0)
+            .await
+            .expect("caller 0 timed out")
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(initial_puts + 2),
+        )
+        .await
+        .expect("timed out waiting for WAL 2 PUT");
+
+        // Write one more row without flushing while WAL 2 blocks at the gate.
+        // Without coalescing, leftover `FreezeAndFlush` messages would start WAL 3 and hang.
+        db.put(b"k16", b"v16").await.unwrap();
+
+        // Admit only WAL 2. All 15 remaining callers resolve without starting a third PUT.
+        gated.put_opts_gate.admit(1);
+        for handle in others {
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("coalesced caller timed out")
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(gated.put_opts_gate.arrivals(), initial_puts + 2);
+        let final_wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+        assert_eq!(final_wal_id - initial_wal_id, 2);
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        for i in 0..=16 {
+            assert_eq!(
+                db.get(format!("k{i}")).await.unwrap(),
+                Some(Bytes::from(format!("v{i}")))
+            );
+        }
+
+        gated.put_opts_gate.release();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_memtable_flush_does_not_hang_on_later_size_freeze() {
+        use crate::wal::slatedb::writer::stats;
+
+        let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 160, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_memtable_flush_does_not_hang_on_later_size_freeze",
+                main_store,
+            )
+            .with_wal_object_store(wal_gated.clone())
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_wal_puts = wal_gated.put_opts_gate.arrivals();
+        wal_gated.put_opts_gate.close();
+
+        // Write row 1 and block WAL 1 mid-upload so `current_wal` is empty.
+        db.put(b"k", b"v").await.unwrap();
+        let db_wal = db.clone();
+        let wal_flush = tokio::spawn(async move { db_wal.flush().await.unwrap() });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wal_gated
+                .put_opts_gate
+                .wait_for_arrivals(initial_wal_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for WAL 1 PUT");
+
+        // Request a MemTable flush while `current_wal` is empty and WAL 1 is uploading.
+        let requests_before_mem =
+            lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS).unwrap();
+        let db_mem = db.clone();
+        let mem_flush = tokio::spawn(async move {
+            db_mem
+                .flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await
+                .unwrap();
+        });
+
+        // Wait until `mem_flush` crosses the writer barrier (`request_flush` + memtable freeze).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS)
+                    == Some(requests_before_mem + 1)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for memtable flush to cross writer barrier");
+
+        // Append a small row that triggers a second memtable freeze (`l0_sst_size_bytes = 160`)
+        // without triggering a WAL flush (`max_wal_bytes_size` estimate stays below threshold).
+        db.put(b"a", b"b").await.unwrap();
+        assert_eq!(db.inner.state.read().state().imm_memtable.len(), 2);
+
+        // Admit only WAL 1. `mem_flush` must complete without waiting on row 2's unflushed WAL.
+        wal_gated.put_opts_gate.admit(1);
+        tokio::time::timeout(Duration::from_secs(5), wal_flush)
+            .await
+            .expect("wal flush timed out")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), mem_flush)
+            .await
+            .expect("memtable flush hung waiting for later size-frozen memtable")
+            .unwrap();
+
+        wal_gated.put_opts_gate.release();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_concurrent_memtable_flushes_coalesce() {
         let main_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
         let wal_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -6838,6 +7021,41 @@ mod tests {
         db.close_with_options(CloseOptions { flush_type: None })
             .await
             .unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::io_error("return", crate::ErrorKind::Unavailable)]
+    #[case::panic("panic", crate::ErrorKind::Internal)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_close_memtable_returns_wal_error_instead_of_closed(
+        #[case] failpoint_action: &str,
+        #[case] expected_kind: crate::ErrorKind,
+    ) {
+        let fp_registry = Arc::new(FailPointRegistry::new());
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        settings.object_store_max_retries = Some(0);
+        let db = Db::builder(
+            format!("/tmp/test_close_memtable_wal_error_{failpoint_action}"),
+            object_store,
+        )
+        .with_settings(settings)
+        .with_fp_registry(fp_registry.clone())
+        .build()
+        .await
+        .unwrap();
+
+        db.put(b"k1", b"v1").await.unwrap();
+        fail_parallel::cfg(fp_registry, "write-wal-sst-io-error", failpoint_action).unwrap();
+
+        let err = db
+            .close_with_options(CloseOptions {
+                flush_type: Some(FlushType::MemTable),
+            })
+            .await
+            .expect_err("close must report the WAL error instead of Closed(Clean)");
+        assert_eq!(err.kind(), expected_kind);
     }
 
     #[tokio::test]
@@ -8388,8 +8606,14 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::io_error("return", crate::ErrorKind::Unavailable)]
+    #[case::panic("panic", crate::ErrorKind::Internal)]
     #[tokio::test]
-    async fn test_close_should_return_error_if_wal_flush_fails() {
+    async fn test_close_should_return_error_if_wal_flush_fails(
+        #[case] failpoint_action: &str,
+        #[case] expected_kind: crate::ErrorKind,
+    ) {
         let fp_registry = Arc::new(FailPointRegistry::new());
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = "/tmp/test_kv_store";
@@ -8405,8 +8629,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Turn on the io error failpoint for WAL
-        fail_parallel::cfg(fp_registry.clone(), "write-wal-sst-io-error", "return").unwrap();
+        // Turn on the WAL write failpoint.
+        fail_parallel::cfg(
+            fp_registry.clone(),
+            "write-wal-sst-io-error",
+            failpoint_action,
+        )
+        .unwrap();
 
         // Write data without awaiting durable so it goes into the WAL buffer
         db.put_with_options(
@@ -8420,10 +8649,12 @@ mod tests {
         .await
         .unwrap();
 
-        // Close triggers the WAL flush, which should fail due to the io error
-        db.close()
+        // Close triggers the WAL flush and returns the WAL failure.
+        let err = db
+            .close()
             .await
-            .expect_err("close should error out due to WAL IO error");
+            .expect_err("close should error out when WAL flush fails");
+        assert_eq!(err.kind(), expected_kind);
     }
 
     #[tokio::test]
@@ -8861,7 +9092,7 @@ mod tests {
 
         // 1. Seed the two committed WALs from issue #2225.
         for (id, key, value) in [(1, b"k1", b"v1"), (2, b"k2", b"v2")] {
-            let mut builder = wal_store.table_builder();
+            let mut builder = wal_store.table_builder(0);
             builder
                 .add(RowEntry::new_value(key, value, id))
                 .await
@@ -13906,7 +14137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_should_encode_writer_epoch_in_wal_and_l0_ssts() {
+    async fn test_should_encode_creator_epoch_in_wal_l0_and_compacted_ssts() {
         let path = "/tmp/test_writer_epoch_in_ssts";
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
@@ -13962,46 +14193,56 @@ mod tests {
             path,
             TableStoreKind::Reader,
         );
-        let wal_epochs: Vec<Option<u64>> = {
+        let wal_epochs: Vec<Option<crate::manifest::SstEpoch>> = {
             let mut epochs = Vec::new();
             for meta in wal_store.list_wal_ssts(..).await.unwrap() {
                 if meta.metadata.size == 0 {
                     continue;
                 }
                 let handle = wal_store.open_sst(meta.id).await.unwrap();
-                epochs.push(handle.info.writer_epoch);
+                epochs.push(handle.info.epoch);
             }
             epochs
         };
-        assert_eq!(wal_epochs, vec![Some(1), Some(2)]);
+        assert_eq!(
+            wal_epochs,
+            vec![
+                Some(crate::manifest::SstEpoch::Writer(1)),
+                Some(crate::manifest::SstEpoch::Writer(2)),
+            ]
+        );
 
         // Check L0 SST metadata in the persisted manifest and SST footers.
         let sst_reader = crate::SstReader::new(path, object_store.clone(), None, None);
         let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
         let manifest = manifest_store.read_latest_manifest().await.unwrap();
         assert_eq!(manifest.l0().len(), 2);
-        assert_eq!(manifest.l0()[0].sst.info.writer_epoch, Some(2));
-        assert_eq!(manifest.l0()[1].sst.info.writer_epoch, Some(1));
         assert_eq!(
-            sst_reader
-                .open(manifest.l0()[0].sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            Some(2)
+            manifest.l0()[0].sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Writer(2))
         );
         assert_eq!(
-            sst_reader
-                .open(manifest.l0()[1].sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            Some(1)
+            manifest.l0()[1].sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Writer(1))
+        );
+        let l0_footer_0 = sst_reader
+            .open(manifest.l0()[0].sst.id.value())
+            .await
+            .unwrap();
+        assert_eq!(
+            l0_footer_0.info().epoch,
+            Some(crate::manifest::SstEpoch::Writer(2))
+        );
+        let l0_footer_1 = sst_reader
+            .open(manifest.l0()[1].sst.id.value())
+            .await
+            .unwrap();
+        assert_eq!(
+            l0_footer_1.info().epoch,
+            Some(crate::manifest::SstEpoch::Writer(1))
         );
 
-        // Compact L0s and check that compacted SSTs omit writer_epoch.
+        // Compact L0s under compactor epoch 1 and check compacted SST metadata.
         should_compact.store(true, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(30), async {
             while db2.manifest().compacted().is_empty() {
@@ -14013,17 +14254,79 @@ mod tests {
 
         let compacted_manifest = manifest_store.read_latest_manifest().await.unwrap();
         let sr_sst = &compacted_manifest.compacted()[0].sst_views()[0].sst;
-        assert_eq!(sr_sst.info.writer_epoch, None);
         assert_eq!(
-            sst_reader
-                .open(sr_sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            None
+            sr_sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Compactor(1))
         );
+        let sr_footer = sst_reader.open(sr_sst.id.value()).await.unwrap();
+        assert_eq!(
+            sr_footer.info().epoch,
+            Some(crate::manifest::SstEpoch::Compactor(1))
+        );
+        let first_sr_sst_id = sr_sst.id;
 
         db2.close().await.unwrap();
+
+        // Reopen with a new compactor (epoch 2) and compact again.
+        let should_compact_2 = Arc::new(AtomicBool::new(false));
+        let flag_2 = should_compact_2.clone();
+        let scheduler_2 = Arc::new(OnDemandCompactionSchedulerSupplier::new(Arc::new(
+            move |_state| flag_2.swap(false, Ordering::SeqCst),
+        )));
+        let db3 = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_compactor_builder(
+                CompactorBuilder::new(path, object_store.clone())
+                    .with_scheduler_supplier(scheduler_2)
+                    .with_options(fast_compactor_options()),
+            )
+            .build()
+            .await
+            .unwrap();
+        db3.put(b"k3", b"v3").await.unwrap();
+        db3.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+
+        should_compact_2.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let current = manifest_store.read_latest_manifest().await.unwrap();
+                if current
+                    .compacted()
+                    .iter()
+                    .flat_map(|sr| sr.sst_views().iter())
+                    .any(|v| v.sst.id != first_sr_sst_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second compaction did not land within timeout");
+
+        let compacted_manifest_2 = manifest_store.read_latest_manifest().await.unwrap();
+        let sr_sst_2 = compacted_manifest_2
+            .compacted()
+            .iter()
+            .flat_map(|sr| sr.sst_views().iter())
+            .find(|v| v.sst.id != first_sr_sst_id)
+            .expect("missing SST from second compaction")
+            .sst
+            .clone();
+        assert_eq!(
+            sr_sst_2.info.epoch,
+            Some(crate::manifest::SstEpoch::Compactor(2))
+        );
+        let sr_footer_2 = sst_reader.open(sr_sst_2.id.value()).await.unwrap();
+        assert_eq!(
+            sr_footer_2.info().epoch,
+            Some(crate::manifest::SstEpoch::Compactor(2))
+        );
+
+        db3.close().await.unwrap();
     }
 }

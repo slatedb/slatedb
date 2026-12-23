@@ -324,7 +324,7 @@ impl SlateDbMirrorPolicy {
                     state.parent_roots = versioned_manifest
                         .external_dbs()
                         .iter()
-                        .map(|external_db| Path::from(external_db.path.as_str()))
+                        .map(|external_db| external_db.path.clone())
                         .collect();
                     state.newest = Some(Arc::clone(&versioned_manifest));
                     state.checkpoints = checkpoints;
@@ -1053,7 +1053,7 @@ mod tests {
         ];
         let mut clone = manifest(&[], &[]);
         clone.external_dbs = vec![ExternalDb {
-            path: "parent".to_string(),
+            path: Path::from("parent"),
             source_checkpoint_id: Uuid::nil(),
             final_checkpoint_id: None,
             sst_ids: Vec::new(),
@@ -1487,7 +1487,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_clone_detaches_from_parent_through_mirror() {
-        const PARENT: &str = "parent";
+        const PARENT: &str = "parent#1";
         const CLONE: &str = "clone";
         let remote: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let flush = FlushOptions {
@@ -1510,9 +1510,7 @@ mod tests {
             .unwrap();
         let parent_ssts = latest_ssts(&remote, CLONE).await;
         assert!(!parent_ssts.is_empty());
-        assert!(parent_ssts
-            .iter()
-            .all(|sst| sst.prefix_matches(&Path::from(PARENT))));
+        assert_eq!(parent_ssts, latest_ssts(&remote, PARENT).await);
         let final_checkpoint_id = latest_manifest(&remote, CLONE).await.external_dbs()[0]
             .final_checkpoint_id
             .unwrap();
