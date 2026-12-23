@@ -674,6 +674,8 @@ pub(crate) struct FlakyObjectStore {
     inner: Arc<dyn ObjectStore>,
     // Put options: transient failures on first N attempts
     fail_first_put_opts: AtomicUsize,
+    // Put options: when set, fail only paths that end with this suffix
+    fail_put_suffix: Option<&'static str>,
     put_opts_attempts: AtomicUsize,
     put_opts_attempt_notify: Notify,
     max_single_put_bytes: AtomicUsize,
@@ -713,6 +715,7 @@ impl FlakyObjectStore {
         Self {
             inner,
             fail_first_put_opts: AtomicUsize::new(fail_first_put_opts),
+            fail_put_suffix: None,
             put_opts_attempts: AtomicUsize::new(0),
             put_opts_attempt_notify: Notify::new(),
             max_single_put_bytes: AtomicUsize::new(0),
@@ -737,6 +740,19 @@ impl FlakyObjectStore {
 
     pub(crate) fn with_get_not_found_failures(&self, n: usize) {
         self.fail_first_get_not_found.store(n, Ordering::SeqCst);
+    }
+
+    pub(crate) fn with_put_failure_suffix(mut self, suffix: &'static str) -> Self {
+        self.fail_put_suffix = Some(suffix);
+        self
+    }
+
+    pub(crate) fn with_put_failures(&self, n: usize) {
+        self.fail_first_put_opts.store(n, Ordering::SeqCst);
+    }
+
+    pub(crate) fn remaining_put_failures(&self) -> usize {
+        self.fail_first_put_opts.load(Ordering::SeqCst)
     }
 
     pub(crate) fn with_put_precondition_always(self) -> Self {
@@ -999,16 +1015,20 @@ impl ObjectStore for FlakyObjectStore {
                 )),
             });
         }
-        if self
-            .fail_first_put_opts
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                if v > 0 {
-                    Some(v - 1)
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+        let matches_suffix = self
+            .fail_put_suffix
+            .is_none_or(|suffix| location.as_ref().ends_with(suffix));
+        if matches_suffix
+            && self
+                .fail_first_put_opts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    if v > 0 {
+                        Some(v - 1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok()
         {
             // Inject a timeout error wrapped in object_store::Error so retry logic triggers
             return Err(object_store::Error::Generic {
