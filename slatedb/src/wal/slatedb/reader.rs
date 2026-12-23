@@ -554,6 +554,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_return_the_epoch_of_the_writer_of_each_wal() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/reader_returns_writer_epochs");
+        for key in [b"first", b"other"] {
+            let db = Db::open(path.clone(), Arc::clone(&object_store))
+                .await
+                .unwrap();
+            db.put(key, b"value").await.unwrap();
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::Wal,
+            })
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+        }
+
+        let wal_reader = SlateDbWalReaderBuilder::new()
+            .with_object_store(object_store)
+            .with_path(path)
+            .build()
+            .unwrap();
+        let tail = wal_reader.last_wal_file_id(0).await.unwrap();
+        let batches = collect_batches(&wal_reader, 1, end_after(tail))
+            .await
+            .unwrap();
+
+        let epochs: Vec<_> = batches
+            .iter()
+            .map(|batch| (batch.rows.len(), batch.writer_epoch))
+            .collect();
+        // Each writer writes a zero-byte fence file before its first WAL SST.
+        assert_eq!(
+            epochs,
+            vec![(0, None), (1, Some(1)), (0, None), (1, Some(2))]
+        );
+    }
+
+    #[tokio::test]
     async fn should_accept_an_unbounded_end_range() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("/reader_accepts_an_unbounded_end_range");
