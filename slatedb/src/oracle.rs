@@ -92,6 +92,9 @@ impl DbReaderOracle {
 
     pub(crate) fn advance_durable_seq(&self, seq: u64) {
         self.last_remote_persisted_seq.fetch_max(seq, SeqCst);
+    }
+
+    pub(crate) fn report_durable_seq(&self, seq: u64) {
         self.status_reporter.report_durable_seq(seq);
     }
 }
