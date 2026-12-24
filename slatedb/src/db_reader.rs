@@ -1507,7 +1507,8 @@ mod tests {
             clock::MonotonicClock,
             config::{
                 CheckpointOptions, CheckpointScope, CloseOptions, FlushOptions, FlushType,
-                MergeOptions, PutOptions, Settings, WriteOptions,
+                GarbageCollectorDirectoryOptions, GarbageCollectorOptions, MergeOptions,
+                PutOptions, ReadOptions, Settings, WriteOptions,
             },
             db_reader::{DbReader, DbReaderInner, DbReaderMode, DbReaderOptions},
             db_state::SstType,
@@ -1534,7 +1535,7 @@ mod tests {
                 slatedb::store::WalTableStore, WalError, WalFileRange, WalIterator,
                 WalReader as WalReaderTrait, WalRows,
             },
-            CloseReason, Db,
+            CloseReason, Db, GarbageCollectorBuilder,
         },
         bytes::Bytes,
         fail_parallel::FailPointRegistry,
@@ -3198,6 +3199,175 @@ mod tests {
             .unwrap();
 
         assert_eq!(reader.get(wal_only_key).await.unwrap(), expected);
+    }
+
+    const GC_RACE_KEY: &[u8] = b"durable_key";
+    const GC_RACE_VALUE: &[u8] = b"durable_value";
+
+    #[tokio::test]
+    async fn open_should_not_miss_durable_write_when_gc_deletes_wal_during_replay() {
+        // The gate lets HEAD requests through, so the reader resolves the end of the WAL. It
+        // then waits at its first WAL data read, and GC deletes that file in the meantime.
+        let (db, reader) = open_reader_while_gc_deletes_key_wal(
+            "/tmp/test_db_reader_gc_during_wal_replay",
+            |store| &store.get_opts_gate,
+        )
+        .await;
+
+        assert_reader_failed_or_has_key(&db, reader).await;
+    }
+
+    #[tokio::test]
+    async fn open_should_not_miss_durable_write_when_gc_deletes_wal_before_end_probe() {
+        // The reader waits at its first probe for the end of the WAL, so GC deletes the WAL
+        // that holds the key before the reader looks for it.
+        let (db, reader) = open_reader_while_gc_deletes_key_wal(
+            "/tmp/test_db_reader_gc_before_wal_end_probe",
+            |store| &store.head_gate,
+        )
+        .await;
+
+        assert_reader_failed_or_has_key(&db, reader).await;
+    }
+
+    /// Opens a reader while the writer flushes its memtable and WAL GC runs once.
+    ///
+    /// The writer has `GC_RACE_KEY` only in its WAL when the reader starts. The reader stops
+    /// at the WAL object store gate that `reader_pause` selects. While it waits, the writer
+    /// flushes the key to L0 and GC deletes the WAL file that holds the key. Then the reader
+    /// continues. Returns the writer and the result of the reader open.
+    async fn open_reader_while_gc_deletes_key_wal(
+        path: &str,
+        reader_pause: fn(&test_utils::GatedObjectStore) -> &test_utils::Gate,
+    ) -> (Db, Result<DbReaderInner, SlateDBError>) {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from(path);
+        let test_provider = TestProvider::new(path.clone(), Arc::clone(&object_store));
+        let db = test_provider
+            .new_db(Settings {
+                flush_interval: None,
+                compactor_options: None,
+                garbage_collector_options: None,
+                ..Settings::default()
+            })
+            .await
+            .unwrap();
+
+        db.put(GC_RACE_KEY, GC_RACE_VALUE).await.unwrap();
+        db.flush().await.unwrap();
+        let key_wal_id = *wal_ids(&test_provider).await.last().unwrap();
+        // GC keeps the WAL at the new replay boundary. A later write moves that boundary
+        // past the WAL that holds the key, so GC can delete it.
+        db.put(b"later_key", b"later_value").await.unwrap();
+        db.flush().await.unwrap();
+
+        // Only the reader's WAL access is gated. The writer and GC use the store directly.
+        let reader_wal_object_store =
+            Arc::new(test_utils::GatedObjectStore::new(Arc::clone(&object_store)));
+        let gate = reader_pause(&reader_wal_object_store);
+        gate.close();
+        let reader_wal_store = Arc::new(WalTableStore::new_with_fp_registry(
+            reader_wal_object_store.clone(),
+            SsTableFormat::default(),
+            PathResolver::from_root(path.clone()),
+            Arc::clone(&test_provider.fp_registry),
+            TableStoreKind::Reader,
+        ));
+        let manifest_store = test_provider.manifest_store();
+
+        // Build DbReaderInner directly. DbReader starts a manifest poller that polls at once
+        // and catches up, which would hide the state that the open produced.
+        let open_reader = async {
+            let manifest = StoredManifest::load(
+                Arc::clone(&manifest_store),
+                test_provider.system_clock.clone(),
+            )
+            .await
+            .unwrap();
+            DbReaderInner::new(
+                Arc::clone(&manifest_store),
+                test_provider.table_store(),
+                reader_wal_store,
+                None,
+                DbReaderOptions::default(),
+                DbReaderMode::ManagedCheckpoint,
+                None,
+                None,
+                test_provider.system_clock.clone(),
+                test_provider.rand.clone(),
+                slatedb_common::metrics::MetricsRecorderHelper::noop(),
+                manifest,
+            )
+            .await
+        };
+        let flush_and_collect_while_reader_waits = async {
+            gate.wait_for_arrivals(1).await;
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+            run_wal_gc_once(&path, &object_store).await;
+            assert!(
+                !wal_ids(&test_provider).await.contains(&key_wal_id),
+                "GC should delete WAL {key_wal_id}, which holds the key, after the memtable flush"
+            );
+            gate.release();
+        };
+        let (reader, ()) = tokio::join!(open_reader, flush_and_collect_while_reader_waits);
+        (db, reader)
+    }
+
+    async fn assert_reader_failed_or_has_key(db: &Db, reader: Result<DbReaderInner, SlateDBError>) {
+        assert_eq!(
+            db.get(GC_RACE_KEY).await.unwrap(),
+            Some(Bytes::from_static(GC_RACE_VALUE)),
+            "the writer should still return the key from L0"
+        );
+        // A failed open is correct: the reader cannot replay WAL that GC deleted under it.
+        if let Ok(reader) = reader {
+            assert_eq!(
+                reader
+                    .get_with_options(GC_RACE_KEY, &ReadOptions::default())
+                    .await
+                    .unwrap(),
+                Some(Bytes::from_static(GC_RACE_VALUE)),
+                "reader opened but misses a durable write: GC deleted its WAL during the open"
+            );
+        }
+    }
+
+    async fn run_wal_gc_once(path: &Path, object_store: &Arc<dyn ObjectStore>) {
+        GarbageCollectorBuilder::new(path.clone(), Arc::clone(object_store))
+            .with_options(GarbageCollectorOptions {
+                wal_options: Some(GarbageCollectorDirectoryOptions {
+                    interval: None,
+                    min_age: Duration::ZERO,
+                    dry_run: false,
+                }),
+                manifest_options: None,
+                wal_fence_options: None,
+                compacted_options: None,
+                compactions_options: None,
+                detach_options: None,
+                ..GarbageCollectorOptions::default()
+            })
+            .build()
+            .run_gc_once()
+            .await;
+    }
+
+    async fn wal_ids(test_provider: &TestProvider) -> Vec<u64> {
+        let mut ids: Vec<u64> = test_provider
+            .wal_store()
+            .list_wal_ssts(..)
+            .await
+            .unwrap()
+            .iter()
+            .map(|wal| wal.id.value())
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     struct TestProvider {
