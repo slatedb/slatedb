@@ -738,6 +738,7 @@ pub struct Settings {
 
     /// If set to false, SlateDB will disable the WAL and write directly into the memtable
     #[cfg(feature = "wal_disable")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "wal_disable")))]
     pub wal_enabled: bool,
 
     /// How frequently to poll for new manifest files. Refreshing the manifest file
@@ -1195,15 +1196,19 @@ impl Default for DbReaderOptions {
 #[derive(Clone, Copy, Deserialize, PartialEq, Debug, Serialize)]
 pub enum CompressionCodec {
     #[cfg(feature = "snappy")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "snappy")))]
     /// Snappy compression algorithm.
     Snappy,
     #[cfg(feature = "zlib")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "zlib")))]
     /// Zlib compression algorithm.
     Zlib,
     #[cfg(feature = "lz4")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "lz4")))]
     /// Lz4 compression algorithm.
     Lz4,
     #[cfg(feature = "zstd")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "zst")))]
     /// Zstd compression algorithm.
     Zstd,
 }
