@@ -95,7 +95,9 @@ All metric names use dot-separated notation: `slatedb.<subsystem>.<metric>`.
 | `slatedb.db.write_ops` | counter | | Write operations |
 | `slatedb.db.write_batch_count` | counter | | Write batches |
 | `slatedb.db.backpressure_count` | counter | | Backpressure events |
+| `slatedb.db.backpressure_wait_seconds` | histogram | | Seconds per backpressure wait for a WAL flush or memtable upload (a timeout ends the sample even if backpressure continues) |
 | `slatedb.db.l0_stall_count` | counter | `type`: num_ssts, num_ssts_per_key | L0 flush dispatch stalls by cause |
+| `slatedb.db.l0_stall_duration_seconds` | histogram | | Seconds per continuous L0 stall that blocks memtable dispatch |
 | `slatedb.db.immutable_memtable_flushes` | counter | | Immutable memtable flushes |
 | `slatedb.db.total_mem_size_bytes` | gauge | | Total memory usage |
 | `slatedb.db.l0_sst_count` | gauge | | L0 SST count summed across all segment trees |
@@ -127,7 +129,8 @@ All metric names use dot-separated notation: `slatedb.<subsystem>.<metric>`.
 
 | Name | Type | Labels | Description |
 |------|------|--------|-------------|
-| `slatedb.compactor.bytes_compacted` | counter | | Total bytes compacted |
+| `slatedb.compactor.bytes_compacted` | counter | | Output data bytes counted when the worker closes each SST |
+| `slatedb.compactor.bytes_committed` | counter | | Output data bytes counted once per compaction after the final manifest commit, not on incremental commits |
 | `slatedb.compactor.epoch` | gauge | | Current compactor epoch |
 | `slatedb.compactor.incremental_released_bytes` | counter | | Estimated bytes of input SSTs that incremental compaction released (stays at zero unless incremental compaction is on) |
 | `slatedb.compactor.last_compaction_timestamp_sec` | gauge | | Last compaction time (epoch seconds) |
