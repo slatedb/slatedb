@@ -583,8 +583,15 @@ impl CompactionWorkerHandler {
         }
     }
 
-    /// Publish output only while this worker owns a running job.
-    /// A retry can observe a job that the coordinator already committed.
+    /// Records the output SSTs on the compaction and marks it `Compacted`
+    /// only if the job is still `Running` on this worker.
+    ///
+    /// Rechecks both status and ownership after each write conflict. A
+    /// `Completed` or `Failed` job may still carry this worker's ID, and
+    /// marking it `Compacted` again would reopen it.
+    ///
+    /// If the entry is missing or the claim is stale, skips the write and
+    /// leaves any unreferenced output SSTs for GC.
     async fn write_compacted(
         &mut self,
         compaction_id: Ulid,
