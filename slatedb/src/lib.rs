@@ -12,6 +12,7 @@
         clippy::disallowed_methods
     )
 )]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 /// Re-export the bytes crate.
 ///
@@ -37,6 +38,7 @@ pub use block_cache_policy::BlockCachePolicy;
 pub use bytes_range::ByteRangeBounds;
 pub use checkpoint::{Checkpoint, CheckpointCreateResult, CheckpointHandle};
 #[cfg(feature = "compaction_filters")]
+#[cfg_attr(docsrs, doc(cfg(feature = "compaction_filters")))]
 pub use compaction_filter::{
     CompactionFilter, CompactionFilterDecision, CompactionFilterError, CompactionFilterSupplier,
     CompactionJobContext,
