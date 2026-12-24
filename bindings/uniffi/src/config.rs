@@ -4,6 +4,29 @@ use crate::types::{try_checkpoint_id_from_str, CompressionCodec};
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// How a writer claims its epoch when it opens the database.
+#[derive(Clone, Copy, Debug, Default, uniffi::Enum)]
+pub enum EpochClaim {
+    /// Increment the stored epoch. Retry if another writer wins the claim.
+    #[default]
+    Increment,
+    /// Increment the stored epoch only if it equals `epoch`. Use a value below `u64::MAX`.
+    ExpectCurrent { epoch: u64 },
+    /// Claim an external token only if it exceeds the stored epoch.
+    /// Never assign `u64::MAX`. No later writer could claim a greater epoch.
+    AssignIfGreater { epoch: u64 },
+}
+
+impl From<EpochClaim> for slatedb::config::EpochClaim {
+    fn from(value: EpochClaim) -> Self {
+        match value {
+            EpochClaim::Increment => Self::Increment,
+            EpochClaim::ExpectCurrent { epoch } => Self::ExpectCurrent(epoch),
+            EpochClaim::AssignIfGreater { epoch } => Self::AssignIfGreater(epoch),
+        }
+    }
+}
+
 /// Minimum durability level required for data returned by reads and scans.
 #[derive(Clone, Copy, Debug, Default, uniffi::Enum)]
 pub enum DurabilityLevel {

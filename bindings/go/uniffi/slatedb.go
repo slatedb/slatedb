@@ -727,6 +727,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_dbbuilder_with_epoch_claim()
+		})
+		if checksum != 53998 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbbuilder_with_epoch_claim: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_dbbuilder_with_filter_policies()
 		})
 		if checksum != 9193 {
@@ -5277,6 +5286,10 @@ type DbBuilderInterface interface {
 	WithDbCache(dbCache *DbCache, dbCacheId uint64) error
 	// Disables the SST block and metadata cache.
 	WithDbCacheDisabled() error
+	// Set the writer's epoch claim. The default policy increments the stored epoch.
+	// If the claim fails, `build` returns a closed error with reason `Fenced`.
+	// A later failure during open can leave a successful claim in place.
+	WithEpochClaim(epochClaim EpochClaim) error
 	// Sets the filter policies used for SST filter construction and evaluation.
 	//
 	// Pass an empty vec to disable filters entirely. When unset, the default
@@ -5408,6 +5421,20 @@ func (_self *DbBuilder) WithDbCacheDisabled() error {
 	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
 		C.uniffi_slatedb_uniffi_fn_method_dbbuilder_with_db_cache_disabled(
 			_pointer, _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Set the writer's epoch claim. The default policy increments the stored epoch.
+// If the claim fails, `build` returns a closed error with reason `Fenced`.
+// A later failure during open can leave a successful claim in place.
+func (_self *DbBuilder) WithEpochClaim(epochClaim EpochClaim) error {
+	_pointer := _self.ffiObject.incrementPointer("*DbBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_dbbuilder_with_epoch_claim(
+			_pointer, FfiConverterEpochClaimINSTANCE.Lower(epochClaim), _uniffiStatus)
 		return false
 	})
 	return _uniffiErr.AsError()
@@ -14250,6 +14277,92 @@ func (FfiConverterDurabilityLevel) Write(writer io.Writer, value DurabilityLevel
 type FfiDestroyerDurabilityLevel struct{}
 
 func (_ FfiDestroyerDurabilityLevel) Destroy(value DurabilityLevel) {
+}
+
+// How a writer claims its epoch when it opens the database.
+type EpochClaim interface {
+	Destroy()
+}
+
+// Increment the stored epoch. Retry if another writer wins the claim.
+type EpochClaimIncrement struct {
+}
+
+func (e EpochClaimIncrement) Destroy() {
+}
+
+// Increment the stored epoch only if it equals `epoch`. Use a value below `u64::MAX`.
+type EpochClaimExpectCurrent struct {
+	Epoch uint64
+}
+
+func (e EpochClaimExpectCurrent) Destroy() {
+	FfiDestroyerUint64{}.Destroy(e.Epoch)
+}
+
+// Claim an external token only if it exceeds the stored epoch.
+// Never assign `u64::MAX`. No later writer could claim a greater epoch.
+type EpochClaimAssignIfGreater struct {
+	Epoch uint64
+}
+
+func (e EpochClaimAssignIfGreater) Destroy() {
+	FfiDestroyerUint64{}.Destroy(e.Epoch)
+}
+
+type FfiConverterEpochClaim struct{}
+
+var FfiConverterEpochClaimINSTANCE = FfiConverterEpochClaim{}
+
+func (c FfiConverterEpochClaim) Lift(rb RustBufferI) EpochClaim {
+	return LiftFromRustBuffer[EpochClaim](c, rb)
+}
+
+func (c FfiConverterEpochClaim) Lower(value EpochClaim) C.RustBuffer {
+	return LowerIntoRustBuffer[EpochClaim](c, value)
+}
+
+func (c FfiConverterEpochClaim) LowerExternal(value EpochClaim) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[EpochClaim](c, value))
+}
+func (FfiConverterEpochClaim) Read(reader io.Reader) EpochClaim {
+	id := readInt32(reader)
+	switch id {
+	case 1:
+		return EpochClaimIncrement{}
+	case 2:
+		return EpochClaimExpectCurrent{
+			FfiConverterUint64INSTANCE.Read(reader),
+		}
+	case 3:
+		return EpochClaimAssignIfGreater{
+			FfiConverterUint64INSTANCE.Read(reader),
+		}
+	default:
+		panic(fmt.Sprintf("invalid enum value %v in FfiConverterEpochClaim.Read()", id))
+	}
+}
+
+func (FfiConverterEpochClaim) Write(writer io.Writer, value EpochClaim) {
+	switch variant_value := value.(type) {
+	case EpochClaimIncrement:
+		writeInt32(writer, 1)
+	case EpochClaimExpectCurrent:
+		writeInt32(writer, 2)
+		FfiConverterUint64INSTANCE.Write(writer, variant_value.Epoch)
+	case EpochClaimAssignIfGreater:
+		writeInt32(writer, 3)
+		FfiConverterUint64INSTANCE.Write(writer, variant_value.Epoch)
+	default:
+		_ = variant_value
+		panic(fmt.Sprintf("invalid enum value `%v` in FfiConverterEpochClaim.Write", value))
+	}
+}
+
+type FfiDestroyerEpochClaim struct{}
+
+func (_ FfiDestroyerEpochClaim) Destroy(value EpochClaim) {
+	value.Destroy()
 }
 
 // Error type returned by the UniFFI bindings.
