@@ -1144,15 +1144,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_compacted_retry_preserves_later_run() {
+        use crate::compactor::{CompactorEventHandler, CompactorMessage};
+        use crate::merge_iterator::MergeIterator;
+        use crate::size_tiered_compaction::SizeTieredCompactionScheduler;
         use crate::sorted_run_iterator::SortedRunIterator;
         use crate::test_utils::assert_iterator;
 
         let mut fx = WorkerFixture::new("worker-A").await;
-        let id = Ulid::from_parts(1, 0);
-        fx.seed_scheduled_compaction(id, vec![SourceId::SstView(fx.l0_view.id)])
-            .await;
-        fx.handler.poll_and_claim().await.unwrap();
-        let job = fx.read_compaction(id).await.unwrap();
         let mut manifest =
             StoredManifest::load(fx.handler.manifest_store.clone(), fx.handler.clock.clone())
                 .await
@@ -1165,18 +1163,33 @@ mod tests {
             TableStoreKind::Compactor,
             BlockCachePolicy::default(),
         ));
-        let entries = vec![
-            RowEntry::new_value(b"a", b"old", 1),
-            RowEntry::new_value(b"b", b"new", 2),
+        let write_run = async |id, entry| {
+            let ssts = write_ssts(&tables, &[entry], 4096).await;
+            SortedRun::new(id, ssts.into_iter().map(SsTableView::identity))
+        };
+        let a = RowEntry::new_value(b"a", b"old", 2);
+        let b = RowEntry::new_value(b"b", b"new", 3);
+        let mut dirty = manifest.prepare_dirty().unwrap();
+        let tree = Arc::make_mut(&mut dirty.value.core.tree);
+        tree.l0.clear();
+        tree.compacted = vec![
+            write_run(1, a.clone()).await,
+            write_run(0, RowEntry::new_value(b"a", b"older", 1)).await,
         ];
-        let runs = build_sorted_runs(&tables, &[vec![entries.clone()]], 4096).await;
+        manifest.update(dirty).await.unwrap();
+
+        let id = Ulid::from_parts(1, 0);
+        fx.seed_scheduled_compaction(id, vec![SourceId::SortedRun(1), SourceId::SortedRun(0)])
+            .await;
+        fx.handler.poll_and_claim().await.unwrap();
+        let job = fx.read_compaction(id).await.unwrap();
+        let output = write_run(0, a.clone()).await;
 
         // Pause the worker after it reads Running. Let the coordinator win the write.
         let gated = Arc::new(GatedObjectStore::new(fx.object_store.clone()));
         let store = Arc::new(CompactionsStore::new(&Path::from(ROOT), gated.clone()));
         fx.handler.stored = StoredCompactions::try_load(store).await.unwrap();
         gated.put_opts_gate.close();
-        let output = SortedRun::new(0, [fx.l0_view.clone()]);
         let write = fx.handler.write_compacted(id, output.clone());
         let commit = async {
             tokio::time::timeout(
@@ -1186,9 +1199,7 @@ mod tests {
             .await
             .unwrap();
             let mut dirty = manifest.prepare_dirty().unwrap();
-            let tree = Arc::make_mut(&mut dirty.value.core.tree);
-            tree.l0.clear();
-            tree.compacted = vec![output];
+            Arc::make_mut(&mut dirty.value.core.tree).compacted = vec![output];
             manifest.update(dirty).await.unwrap();
 
             let mut stored = StoredCompactions::try_load(fx.compactions_store.clone())
@@ -1196,6 +1207,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let mut dirty = stored.prepare_dirty().unwrap();
+            // Older coordinators kept the worker on completed jobs.
             let worker = job.worker().cloned();
             dirty.value.insert(
                 job.with_status(CompactionStatus::Completed)
@@ -1203,32 +1215,63 @@ mod tests {
             );
             stored.update(dirty).await.unwrap();
 
-            // A later compaction replaces the same destination and adds key b.
+            // Reuse SR(1) so the original sources pass validation again.
             let mut dirty = manifest.prepare_dirty().unwrap();
-            Arc::make_mut(&mut dirty.value.core.tree).compacted = runs;
+            let later = write_run(1, b.clone()).await;
+            Arc::make_mut(&mut dirty.value.core.tree)
+                .compacted
+                .insert(0, later);
             manifest.update(dirty).await.unwrap();
             gated.put_opts_gate.release();
         };
         let (result, ()) = tokio::join!(write, commit);
         result.unwrap();
 
-        assert_eq!(
-            fx.read_compaction(id).await.unwrap().status(),
-            CompactionStatus::Completed
-        );
-        assert_eq!(gated.put_opts_gate.arrivals(), 1);
+        let status = fx.read_compaction(id).await.unwrap().status();
+        let recorder = MetricsRecorderHelper::noop();
+        let mut coordinator = CompactorEventHandler::new(
+            fx.handler.manifest_store.clone(),
+            fx.compactions_store.clone(),
+            Arc::default(),
+            Arc::new(SizeTieredCompactionScheduler::new(Default::default(), 1)),
+            Arc::new(DbRand::default()),
+            Arc::new(CompactionStats::new(&recorder)),
+            fx.handler.clock.clone(),
+            recorder,
+            None,
+        )
+        .await
+        .unwrap();
+        coordinator
+            .handle(CompactorMessage::CommitCompacted)
+            .await
+            .unwrap();
+
         let latest = fx
             .handler
             .manifest_store
             .read_latest_manifest()
             .await
             .unwrap();
-        let run = latest.manifest.core.tree.compacted[0].clone();
-        let mut iter =
-            SortedRunIterator::new_owned(.., run, tables, Default::default(), None, None)
+        let mut iters = Vec::new();
+        for run in &latest.manifest.core.tree.compacted {
+            iters.push(
+                SortedRunIterator::new_owned(
+                    ..,
+                    run.clone(),
+                    tables.clone(),
+                    Default::default(),
+                    None,
+                    None,
+                )
                 .await
-                .unwrap();
-        assert_iterator(&mut iter, entries).await;
+                .unwrap(),
+            );
+        }
+        let mut iter = MergeIterator::new(iters).unwrap();
+        assert_iterator(&mut iter, vec![a, b]).await;
+        assert_eq!(status, CompactionStatus::Completed);
+        assert_eq!(gated.put_opts_gate.arrivals(), 1);
     }
 
     #[tokio::test]
