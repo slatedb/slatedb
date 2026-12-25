@@ -932,52 +932,41 @@ impl ManifestPoller {
             return Ok(());
         }
         let result = self.refresh().await;
-        // A failed refresh skips the checkpoint lease extension. Run a regular poll to extend
-        // the lease before the callers see the error.
-        let poll_result = if result.is_ok() {
-            Ok(())
-        } else {
-            self.background_poll().await
-        };
         for waiter in self.refresh_waiters.drain(..) {
             let _ = waiter.send(result.clone());
         }
-        poll_result
+        // A failed refresh only fails its callers. The reader keeps its state and stays open,
+        // and the next background poll extends the checkpoint lease.
+        Ok(())
     }
 
+    /// Makes one refresh attempt. The callers own the retry policy.
     async fn refresh(&self) -> Result<(), SlateDBError> {
-        const MAX_REFRESH_ATTEMPTS: usize = 16;
-        let mut attempt = 0;
-        loop {
-            let result = match self.inner.mode {
-                DbReaderMode::ManagedCheckpoint => {
-                    self.poll_managed_checkpoint(WalTruncationPolicy::Error)
-                        .await
-                }
-                DbReaderMode::FollowLatest => {
-                    self.inner
-                        .refresh_latest_manifest(WalTruncationPolicy::Error)
-                        .await
-                }
-                DbReaderMode::Checkpoint(_) => unreachable!("pinned checkpoint has no poller"),
-            };
-            match result {
-                Err(SlateDBError::WalTruncated(id)) => {
-                    let fresh = self.inner.manifest_store.read_latest_manifest().await?;
-                    if fresh.core().replay_after_wal_id <= id {
-                        return Err(SlateDBError::WalTruncated(id));
-                    }
-                    // A newer L0 covers the missing WAL, so GC won a race and no data is lost.
-                    // Report a retryable error if the race repeats too often.
-                    attempt += 1;
-                    if attempt >= MAX_REFRESH_ATTEMPTS {
-                        return Err(SlateDBError::WalUnavailable(Arc::new(
-                            SlateDBError::WalTruncated(id),
-                        )));
-                    }
-                }
-                result => return result,
+        let result = match self.inner.mode {
+            DbReaderMode::ManagedCheckpoint => {
+                self.poll_managed_checkpoint(WalTruncationPolicy::Error)
+                    .await
             }
+            DbReaderMode::FollowLatest => {
+                self.inner
+                    .refresh_latest_manifest(WalTruncationPolicy::Error)
+                    .await
+            }
+            DbReaderMode::Checkpoint(_) => unreachable!("pinned checkpoint has no poller"),
+        };
+        match result {
+            Err(SlateDBError::WalTruncated(id)) => {
+                let fresh = self.inner.manifest_store.read_latest_manifest().await?;
+                if fresh.core().replay_after_wal_id <= id {
+                    return Err(SlateDBError::WalTruncated(id));
+                }
+                // A newer L0 covers the missing WAL, so GC won a race and no data is lost.
+                // The next refresh starts from the newer manifest.
+                Err(SlateDBError::WalUnavailable(Arc::new(
+                    SlateDBError::WalTruncated(id),
+                )))
+            }
+            result => result,
         }
     }
 }
@@ -1185,10 +1174,18 @@ impl DbReader {
     /// When [`DbReaderOptions::skip_wal_replay`] is on, the reader only loads the latest manifest.
     /// Thus it includes writes flushed to L0 before this call starts, but not WAL-only writes.
     ///
+    /// Each call makes one attempt. A failed refresh does not close the reader. The reader keeps
+    /// its last state, and background polls continue.
+    ///
     /// # Errors
     ///
-    /// Returns an invalid configuration error for pinned checkpoints.
-    /// Returns an error if the reader is closed or the refresh fails.
+    /// - [`crate::ErrorKind::Unavailable`]: WAL GC deleted a file during the refresh, and a newer
+    ///   manifest holds its writes. No data is lost. Call `refresh` again.
+    /// - [`crate::ErrorKind::Data`]: a WAL file is missing, and no manifest holds its writes.
+    /// - [`crate::ErrorKind::Invalid`]: the reader uses a pinned checkpoint.
+    /// - [`crate::ErrorKind::Closed`]: the reader is closed.
+    ///
+    /// Other failures, such as object store errors, return their own error kind.
     pub async fn refresh(&self) -> Result<(), crate::Error> {
         if matches!(self.inner.mode, DbReaderMode::Checkpoint(_)) {
             return Err(SlateDBError::InvalidConfiguration(
@@ -2076,7 +2073,7 @@ mod tests {
             if matches!(self.race, RefreshRace::RepeatedProbe) && self.armed.load(Ordering::SeqCst)
             {
                 self.probes.fetch_add(1, Ordering::SeqCst);
-                // Advance the manifest after each probe to model repeated GC races.
+                // Advance the manifest on each probe so that every refresh loses a GC race.
                 // A real writer flush moves the replay point and `last_l0_seq`
                 // together, so bump both to trigger checkpoint re-establishment.
                 let store = Arc::new(ManifestStore::new(
@@ -2188,10 +2185,21 @@ mod tests {
         (db, reader, wal_reader)
     }
 
+    /// Asserts that a refresh that loses a GC race fails with a retryable error and leaves the
+    /// reader open, and that the next refresh succeeds.
+    async fn refresh_after_gc_race(reader: &DbReader) {
+        assert_eq!(
+            reader.refresh().await.unwrap_err().kind(),
+            crate::ErrorKind::Unavailable
+        );
+        assert!(reader.inner.check_closed().is_ok());
+        reader.refresh().await.unwrap();
+    }
+
     #[tokio::test]
     async fn refresh_should_recover_when_wal_gc_races_probe() {
         let (db, reader, _) = race_fixture("/refresh_gc_probe", RefreshRace::Probe).await;
-        reader.refresh().await.unwrap();
+        refresh_after_gc_race(&reader).await;
         assert_eq!(
             reader.get(b"first").await.unwrap(),
             Some(Bytes::from_static(b"one"))
@@ -2209,7 +2217,7 @@ mod tests {
         let (db, reader, wal_reader) =
             race_fixture("/refresh_gc_replay", RefreshRace::Replay).await;
         let probes = wal_reader.probes.load(Ordering::SeqCst);
-        reader.refresh().await.unwrap();
+        refresh_after_gc_race(&reader).await;
         assert!(!wal_reader.armed.load(Ordering::SeqCst));
         assert_eq!(wal_reader.probes.load(Ordering::SeqCst), probes + 2);
         assert_eq!(
@@ -2237,7 +2245,7 @@ mod tests {
                         .await;
                 let old_manifest_id = reader.manifest().id;
                 let probes = wal_reader.probes.load(Ordering::SeqCst);
-                reader.refresh().await.unwrap();
+                refresh_after_gc_race(&reader).await;
                 assert!(!wal_reader.armed.load(Ordering::SeqCst));
                 assert_eq!(wal_reader.probes.load(Ordering::SeqCst), probes + 2);
                 assert!(reader.manifest().id > old_manifest_id);
@@ -2313,8 +2321,25 @@ mod tests {
             .read_latest_manifest()
             .await
             .unwrap();
-        // The failed refresh keeps the old checkpoint. The recovery poll then moves the reader
-        // to a new checkpoint and deletes the old one.
+        // The failed refresh keeps the old checkpoint and removes the new one.
+        let current_id = reader.inner.state.read().checkpoint.as_ref().unwrap().id;
+        assert_eq!(current_id, old_id);
+        let ids: Vec<_> = latest.core().checkpoints.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![old_id]);
+        assert!(reader.inner.check_closed().is_ok());
+
+        // The next background poll moves the reader to a new checkpoint and deletes the old one.
+        let mut poller = ManifestPoller {
+            inner: Arc::clone(&reader.inner),
+            refresh_waiters: Vec::new(),
+        };
+        poller.handle(DbReaderMessage::PollManifest).await.unwrap();
+        let latest = reader
+            .inner
+            .manifest_store
+            .read_latest_manifest()
+            .await
+            .unwrap();
         let current_id = reader.inner.state.read().checkpoint.as_ref().unwrap().id;
         assert_ne!(current_id, old_id);
         let ids: Vec<_> = latest.core().checkpoints.iter().map(|c| c.id).collect();
@@ -2324,9 +2349,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_should_bound_retries_and_remove_intermediate_checkpoints() {
+    async fn refresh_should_not_retry_gc_race_and_should_keep_old_checkpoint() {
         let (db, reader, wal_reader) =
-            race_fixture("/refresh_retry_limit", RefreshRace::RepeatedProbe).await;
+            race_fixture("/refresh_no_retry", RefreshRace::RepeatedProbe).await;
         flush_memtable(&db).await;
         let probes = wal_reader.probes.load(Ordering::SeqCst);
         let old_id = reader.inner.state.read().checkpoint.as_ref().unwrap().id;
@@ -2334,15 +2359,16 @@ mod tests {
             reader.refresh().await.unwrap_err().kind(),
             crate::ErrorKind::Unavailable
         );
-        // 16 refresh attempts, then one recovery poll.
-        assert_eq!(wal_reader.probes.load(Ordering::SeqCst), probes + 17);
+        // One attempt, with no retry and no recovery poll.
+        assert_eq!(wal_reader.probes.load(Ordering::SeqCst), probes + 1);
+        assert!(reader.inner.check_closed().is_ok());
         let latest = reader
             .inner
             .manifest_store
             .read_latest_manifest()
             .await
             .unwrap();
-        // Every attempt fails, so the reader keeps its state and the checkpoint that protects it.
+        // The attempt fails, so the reader keeps its state and the checkpoint that protects it.
         let current_id = reader.inner.state.read().checkpoint.as_ref().unwrap().id;
         assert_eq!(current_id, old_id);
         let ids: Vec<_> = latest.core().checkpoints.iter().map(|c| c.id).collect();
