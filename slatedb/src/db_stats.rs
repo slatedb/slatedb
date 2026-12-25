@@ -1,6 +1,5 @@
-use slatedb_common::clock::SystemClock;
 use slatedb_common::metrics::{
-    CounterFn, GaugeFn, HistogramFn, MetricsRecorderHelper, LATENCY_BOUNDARIES,
+    CounterFn, GaugeFn, HistogramFn, MetricsRecorderHelper, STALL_DURATION_BOUNDARIES,
 };
 use std::sync::Arc;
 
@@ -23,6 +22,7 @@ pub const WRITE_BATCH_COUNT: &str = db_stat_name!("write_batch_count");
 pub const BACKPRESSURE_COUNT: &str = db_stat_name!("backpressure_count");
 pub const BACKPRESSURE_WAIT_SECONDS: &str = db_stat_name!("backpressure_wait_seconds");
 pub const L0_STALL_DURATION_SECONDS: &str = db_stat_name!("l0_stall_duration_seconds");
+pub const L0_STALLED: &str = db_stat_name!("l0_stalled");
 pub const L0_STALL_COUNT: &str = db_stat_name!("l0_stall_count");
 pub const L0_STALL_TYPE_LABEL: &str = "type";
 pub const L0_STALL_TYPE_NUM_SSTS: &str = "num_ssts";
@@ -53,32 +53,9 @@ pub const FILTER_KIND_POINT: &str = "point";
 pub const FILTER_KIND_PREFIX: &str = "prefix";
 pub const FILTER_KIND_RANGE: &str = "range";
 
-/// Record the wait even if the caller cancels the operation.
-pub(crate) struct WaitTimer {
-    clock: Arc<dyn SystemClock>,
-    start: chrono::DateTime<chrono::Utc>,
-    histogram: Arc<dyn HistogramFn>,
-}
-
-impl WaitTimer {
-    pub(crate) fn start(clock: &Arc<dyn SystemClock>, histogram: &Arc<dyn HistogramFn>) -> Self {
-        Self {
-            clock: clock.clone(),
-            start: clock.now(),
-            histogram: histogram.clone(),
-        }
-    }
-}
-
-impl Drop for WaitTimer {
-    fn drop(&mut self) {
-        let elapsed = (self.clock.now() - self.start).to_std().unwrap_or_default();
-        self.histogram.record(elapsed.as_secs_f64());
-    }
-}
-
 pub(crate) struct DbStatsInner {
     pub(crate) backpressure_wait_seconds: Arc<dyn HistogramFn>,
+    pub(crate) l0_stalled: Arc<dyn GaugeFn>,
     pub(crate) l0_stall_duration_seconds: Arc<dyn HistogramFn>,
     pub(crate) immutable_memtable_flushes: Arc<dyn CounterFn>,
     pub(crate) sst_filter_point_false_positives: Arc<dyn CounterFn>,
@@ -166,12 +143,18 @@ impl DbStats {
                 .labels(&[(FILTER_KIND_LABEL, FILTER_KIND_RANGE)])
                 .register(),
             backpressure_wait_seconds: recorder
-                .histogram(BACKPRESSURE_WAIT_SECONDS, LATENCY_BOUNDARIES)
-                .description("Seconds per backpressure wait for a WAL flush or memtable upload")
+                .histogram(BACKPRESSURE_WAIT_SECONDS, STALL_DURATION_BOUNDARIES)
+                .description(
+                    "Total seconds each blocked write waits across all backpressure retries",
+                )
+                .register(),
+            l0_stalled: recorder
+                .gauge(L0_STALLED)
+                .description("1 while L0 limits block memtable dispatch, otherwise 0")
                 .register(),
             l0_stall_duration_seconds: recorder
-                .histogram(L0_STALL_DURATION_SECONDS, LATENCY_BOUNDARIES)
-                .description("Seconds per continuous L0 stall that blocks memtable dispatch")
+                .histogram(L0_STALL_DURATION_SECONDS, STALL_DURATION_BOUNDARIES)
+                .description("Seconds each dispatched memtable waited for L0 capacity")
                 .register(),
             backpressure_count: recorder.counter(BACKPRESSURE_COUNT).register(),
             l0_stall_count_num_ssts: recorder

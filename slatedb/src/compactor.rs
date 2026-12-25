@@ -92,7 +92,7 @@ use crate::utils::{format_bytes_si, IdGenerator};
 use object_store::path::Path;
 use object_store::ObjectStore;
 use slatedb_common::clock::SystemClock;
-use slatedb_common::metrics::{GaugeFn, MetricsRecorderHelper};
+use slatedb_common::metrics::{CounterFn, GaugeFn, MetricsRecorderHelper};
 use slatedb_common::DbRand;
 
 pub use crate::compactor_state::{
@@ -598,6 +598,8 @@ pub(crate) struct CompactorEventHandler {
     scheduler: Arc<dyn CompactionScheduler + Send + Sync>,
     rand: Arc<DbRand>,
     stats: Arc<CompactionStats>,
+    // Trivial moves reuse existing SSTs. Recovery skips bytes a predecessor committed.
+    bytes_committed: Arc<dyn CounterFn>,
     system_clock: Arc<dyn SystemClock>,
     recorder: MetricsRecorderHelper,
     /// Job ids the coordinator has observed claimed by a worker (`Running` or
@@ -697,6 +699,13 @@ impl CompactorEventHandler {
             rand,
             stats,
             system_clock,
+            bytes_committed: recorder
+                .counter(stats::BYTES_COMMITTED)
+                .description(concat!(
+                    "New SST data bytes this coordinator commits to the manifest. ",
+                    "Excludes trivial moves and commits a predecessor made before failover."
+                ))
+                .register(),
             recorder,
             prev_claimed: HashSet::new(),
             worker_heartbeat_gauges: HashMap::new(),
@@ -971,7 +980,15 @@ impl CompactorEventHandler {
             return Ok(());
         }
 
-        let final_bytes = self.apply_final_commits(&finished_jobs);
+        // Compare physical SST IDs across the whole batch. A later job can replace
+        // an earlier output, and a running job can publish its entire output.
+        let mut seen: HashSet<_> = self
+            .state()
+            .db_state()
+            .all_sst_views()
+            .map(|view| view.sst.id)
+            .collect();
+        let final_changed = self.apply_final_commits(&finished_jobs);
         // Collect the inputs before the incremental commits change the views of the
         // input runs to count the released bytes. Collect them after the final commits,
         // so the count leaves out input runs that a final commit removed.
@@ -979,11 +996,19 @@ impl CompactorEventHandler {
         let incremental_changed = self.apply_incremental_commits(&incremental_jobs);
         self.log_compaction_state();
 
-        if final_bytes.is_some() || incremental_changed {
+        if final_changed || incremental_changed {
             self.state_writer.write_manifest_safely().await?;
-            if let Some(bytes) = final_bytes {
-                self.stats.bytes_committed.increment(bytes);
-            }
+            // Only sorted runs contain compaction output. A concurrent writer can add L0 SSTs.
+            let bytes = self
+                .state()
+                .db_state()
+                .trees()
+                .flat_map(|tree| &tree.compacted)
+                .flat_map(|run| run.sst_views())
+                .filter(|view| seen.insert(view.sst.id))
+                .map(|view| view.sst.info.filter_offset)
+                .sum();
+            self.bytes_committed.increment(bytes);
             self.stats
                 .incremental_released_bytes
                 .increment(self.released_bytes(&incremental_inputs));
@@ -1002,10 +1027,9 @@ impl CompactorEventHandler {
     /// Applies the final commit of each `Compacted` job in `jobs` to the in-memory
     /// manifest, and marks each entry `Completed` or `Failed`.
     ///
-    /// Return the full output size for new final commits. An empty output still
-    /// changes the manifest, so only return `None` if no job changed it.
-    fn apply_final_commits(&mut self, jobs: &[Compaction]) -> Option<u64> {
-        let mut final_bytes = None;
+    /// Returns whether any job changed the manifest, including jobs with empty output.
+    fn apply_final_commits(&mut self, jobs: &[Compaction]) -> bool {
+        let mut changed = false;
         for compaction in jobs {
             let id = compaction.id();
             if self.final_commit_is_applied(compaction) {
@@ -1020,8 +1044,7 @@ impl CompactorEventHandler {
                         .destination()
                         .expect("Compacted tiered compaction must have a destination SR id");
                     let output = compaction.output_ssts();
-                    *final_bytes.get_or_insert(0) +=
-                        output.iter().map(|sst| sst.info.filter_offset).sum::<u64>();
+                    changed = true;
                     let output_sr =
                         SortedRun::new(destination, output.into_iter().map(SsTableView::identity));
                     self.state_mut().finish_compaction(id, output_sr);
@@ -1041,7 +1064,7 @@ impl CompactorEventHandler {
                 }
             }
         }
-        final_bytes
+        changed
     }
 
     /// Returns the running jobs that can commit incremental progress now.
@@ -1688,7 +1711,6 @@ pub mod stats {
         pub(crate) jobs_reclaimed: Arc<dyn CounterFn>,
         /// Estimated bytes of the input SSTs that incremental commits released.
         pub(crate) incremental_released_bytes: Arc<dyn CounterFn>,
-        pub(crate) bytes_committed: Arc<dyn CounterFn>,
     }
 
     impl CompactionStats {
@@ -1698,10 +1720,6 @@ pub mod stats {
                 last_compaction_ts: recorder.gauge(LAST_COMPACTION_TS_SEC).register(),
                 jobs_claimed: recorder.counter(JOBS_CLAIMED).register(),
                 jobs_reclaimed: recorder.counter(JOBS_RECLAIMED).register(),
-                bytes_committed: recorder
-                    .counter(BYTES_COMMITTED)
-                    .description("Output data bytes counted once at each final manifest commit")
-                    .register(),
                 incremental_released_bytes: recorder
                     .counter(INCREMENTAL_RELEASED_BYTES)
                     .description(
@@ -5449,7 +5467,7 @@ mod tests {
                 rand.clone(),
                 compactor_stats.clone(),
                 system_clock.clone(),
-                MetricsRecorderHelper::noop(),
+                recorder,
                 None,
             )
             .await
@@ -6146,6 +6164,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(committed_bytes(&fixture), 0);
         let state = fixture.handler.state();
         assert_eq!(
             state
@@ -7418,6 +7437,91 @@ mod tests {
         .expect("incremental released bytes metric")
     }
 
+    fn committed_bytes(fixture: &CompactorEventHandlerTestFixture) -> i64 {
+        slatedb_common::metrics::lookup_metric(&fixture.test_recorder, stats::BYTES_COMMITTED)
+            .expect("coordinator committed bytes metric")
+    }
+
+    #[test]
+    fn shared_worker_stats_omit_committed_bytes() {
+        use slatedb_common::metrics::{lookup_metric, DefaultMetricsRecorder, MetricLevel};
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let helper = MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default());
+        let _stats = CompactionStats::new(&helper);
+        assert_eq!(lookup_metric(&recorder, stats::BYTES_COMMITTED), None);
+    }
+
+    #[tokio::test]
+    async fn incremental_single_run_commit_counts_output_once() {
+        use crate::compactor_state::CompactionContext;
+        use crate::subcompaction::SubcompactionStatus;
+        let mut fixture = CompactorEventHandlerTestFixture::new().await;
+        enable_incremental_compaction(&mut fixture);
+        let seed = seed_incremental_job(&mut fixture).await;
+        let mut output = seed.subcompactions()[0].output_ssts()[0].clone();
+        output.info.filter_offset = 42;
+        let sub = seed.subcompactions()[0]
+            .clone()
+            .with_output_ssts(vec![output.clone()])
+            .with_status(SubcompactionStatus::Completed);
+        let job = Compaction::new(
+            seed.id(),
+            CompactionSpec::new(vec![SourceId::SortedRun(1)], 1),
+        )
+        .with_status(CompactionStatus::Running)
+        .with_ctx(Some(CompactionContext::new(vec![sub], Some(42))));
+        fixture
+            .handler
+            .state_mut()
+            .insert_compaction_for_test(job.clone());
+        fixture.handler.commit_compacted_entries().await.unwrap();
+        assert_eq!(committed_bytes(&fixture), 42);
+
+        let finished = job
+            .with_status(CompactionStatus::Compacted)
+            .with_output_ssts(vec![output]);
+        assert!(fixture.handler.final_commit_is_applied(&finished));
+        fixture
+            .handler
+            .state_mut()
+            .insert_compaction_for_test(finished);
+        fixture.handler.commit_compacted_entries().await.unwrap();
+        assert_eq!(committed_bytes(&fixture), 42);
+    }
+
+    #[tokio::test]
+    async fn overlapping_commits_count_only_retained_output() {
+        let mut fixture = CompactorEventHandlerTestFixture::new().await;
+        let state = fixture.handler.state_mut();
+        Arc::make_mut(&mut state.manifest_mut_for_test().value.core.tree).compacted = (1..=3)
+            .rev()
+            .map(|id| SortedRun::new(id, [SsTableView::identity(fake_output_sst())]))
+            .collect();
+        for (order, dst, size) in [(1, 2, 17), (2, 1, 23)] {
+            let mut output = fake_output_sst();
+            output.info.filter_offset = size;
+            state.insert_compaction_for_test(compacted_with_output(
+                Ulid::from_parts(order, 0),
+                CompactionSpec::new(
+                    vec![SourceId::SortedRun(dst + 1), SourceId::SortedRun(dst)],
+                    dst,
+                ),
+                vec![output],
+            ));
+        }
+        fixture
+            .handler
+            .state_writer
+            .write_state_safely()
+            .await
+            .unwrap();
+        fixture.handler.commit_compacted_entries().await.unwrap();
+        let manifest = fixture.manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(manifest.core().tree.compacted.len(), 1);
+        assert_eq!(manifest.core().tree.compacted[0].id, 1);
+        assert_eq!(committed_bytes(&fixture), 23);
+    }
+
     #[tokio::test]
     async fn incremental_commit_writes_checkpoint_and_final_commit_does_not_wait() {
         let mut fixture = CompactorEventHandlerTestFixture::new().await;
@@ -7686,6 +7790,7 @@ mod tests {
                 .id(),
             before
         );
+        assert_eq!(committed_bytes(&fixture), 0);
         let saved = fixture
             .compactions_store
             .read_latest_compactions()

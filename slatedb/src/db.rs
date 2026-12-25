@@ -54,7 +54,7 @@ use crate::db_common::extract_segment_prefix;
 use crate::db_iter::{DbIterator, DbRecencyIterator};
 use crate::db_snapshot::DbSnapshot;
 use crate::db_state::{collect_touched_segments, DbState, SsTableHandle, SsTableId};
-use crate::db_stats::{DbStats, WaitTimer};
+use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
 use crate::manifest::{Manifest, VersionedManifest};
 use crate::mem_table::KVTableMetadata;
@@ -71,6 +71,7 @@ use crate::utils::{format_bytes_si, SafeSender, WatchableOnceCellReader};
 use crate::wal_replay::{WalReplayIterator, WalReplayOptions};
 use crate::{DbCacheManagerOps, DbMetadataOps, DbReadOps, DbWriteOps};
 use slatedb_common::clock::SystemClock;
+use slatedb_common::metrics::HistogramTimer;
 use slatedb_common::metrics::MetricsRecorderHelper;
 use slatedb_common::DbRand;
 use slatedb_txn_obj::DirtyObject;
@@ -297,6 +298,9 @@ impl DbInner {
 
     #[inline]
     pub(crate) async fn maybe_apply_backpressure(&self) -> Result<(), SlateDBError> {
+        let mut timer = None;
+        let start_timer =
+            || HistogramTimer::start(&self.system_clock, &self.db_stats.backpressure_wait_seconds);
         loop {
             self.check_closed()?;
             let wal_status = self.wal_observer.status()?;
@@ -378,18 +382,27 @@ impl DbInner {
                     }
                 };
 
-                let _wait =
-                    WaitTimer::start(&self.system_clock, &self.db_stats.backpressure_wait_seconds);
-                tokio::select! {
-                    biased;
-
-                    result = await_closed => result?,
-                    result = await_memtable_uploaded => result?,
-                    result = await_flush_wal => result?,
-                    _ = timeout_fut => {
-                        warn!("backpressure timeout: waited 30s, no memtable/WAL flushed yet");
+                let wait = async {
+                    tokio::select! {
+                        biased;
+                        result = await_closed => result,
+                        result = await_memtable_uploaded => result,
+                        result = await_flush_wal => result,
+                        _ = timeout_fut => {
+                            warn!("backpressure timeout: waited 30s, no memtable/WAL flushed yet");
+                            Ok(())
+                        }
                     }
                 };
+                tokio::pin!(wait);
+                // A flush can finish between the size check and the first poll.
+                match futures::poll!(&mut wait) {
+                    std::task::Poll::Ready(result) => result?,
+                    std::task::Poll::Pending => {
+                        timer.get_or_insert_with(start_timer);
+                        wait.await?;
+                    }
+                }
             } else {
                 break;
             }
