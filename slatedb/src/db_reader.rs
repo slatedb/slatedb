@@ -34,7 +34,7 @@ use {
     futures::stream::BoxStream,
     log::{info, warn},
     object_store::{path::Path, ObjectStore},
-    parking_lot::{Mutex, RwLock},
+    parking_lot::RwLock,
     slatedb_common::{clock::SystemClock, DbRand},
     std::{
         collections::{BTreeSet, VecDeque},
@@ -129,7 +129,6 @@ struct DbReaderInner {
     oracle: Arc<DbReaderOracle>,
     reader: Reader,
     status_manager: DbStatusManager,
-    pending_refresh_waiters: Mutex<Vec<oneshot::Sender<Result<(), SlateDBError>>>>,
     segment_extractor: Option<Arc<dyn PrefixExtractor>>,
     rand: Arc<DbRand>,
     /// Kept alive so the underlying `MetricsRecorder` is not dropped while
@@ -142,7 +141,10 @@ struct DbReaderInner {
 #[derive(Debug)]
 enum DbReaderMessage {
     PollManifest,
-    Refresh,
+    /// Refresh the reader and send the result on `reply`.
+    Refresh {
+        reply: oneshot::Sender<Result<(), SlateDBError>>,
+    },
 }
 
 #[derive(Clone)]
@@ -278,7 +280,6 @@ impl DbReaderInner {
             oracle,
             reader,
             status_manager,
-            pending_refresh_waiters: Mutex::new(Vec::new()),
             segment_extractor,
             rand,
             recorder,
@@ -688,7 +689,6 @@ impl DbReaderInner {
     ) -> Result<SafeSender<DbReaderMessage>, SlateDBError> {
         let poller = ManifestPoller {
             inner: Arc::clone(self),
-            refresh_waiters: Vec::new(),
         };
         let (tx, rx) = SafeSender::unbounded_channel(self.status_manager.result_reader());
         task_executor.add_handler(
@@ -849,9 +849,6 @@ impl DbReaderInner {
 
 struct ManifestPoller {
     inner: Arc<DbReaderInner>,
-    /// Waiters for the refresh in progress. They live here so that `cleanup` can send them the
-    /// close result if the refresh panics.
-    refresh_waiters: Vec<oneshot::Sender<Result<(), SlateDBError>>>,
 }
 
 impl ManifestPoller {
@@ -926,20 +923,6 @@ impl ManifestPoller {
         }
     }
 
-    async fn handle_refresh(&mut self) -> Result<(), SlateDBError> {
-        self.refresh_waiters = std::mem::take(&mut *self.inner.pending_refresh_waiters.lock());
-        if self.refresh_waiters.is_empty() {
-            return Ok(());
-        }
-        let result = self.refresh().await;
-        for waiter in self.refresh_waiters.drain(..) {
-            let _ = waiter.send(result.clone());
-        }
-        // A failed refresh only fails its callers. The reader keeps its state and stays open,
-        // and the next background poll extends the checkpoint lease.
-        Ok(())
-    }
-
     /// Makes one refresh attempt. The callers own the retry policy.
     async fn refresh(&self) -> Result<(), SlateDBError> {
         let result = match self.inner.mode {
@@ -982,7 +965,12 @@ impl MessageHandler<DbReaderMessage> for ManifestPoller {
 
     async fn handle(&mut self, message: DbReaderMessage) -> Result<(), SlateDBError> {
         match message {
-            DbReaderMessage::Refresh => self.handle_refresh().await,
+            DbReaderMessage::Refresh { reply } => {
+                // A failed refresh only fails its caller. The reader keeps its state and stays
+                // open, and the next background poll extends the checkpoint lease.
+                let _ = reply.send(self.refresh().await);
+                Ok(())
+            }
             DbReaderMessage::PollManifest => self.background_poll().await,
         }
     }
@@ -990,13 +978,8 @@ impl MessageHandler<DbReaderMessage> for ManifestPoller {
     async fn cleanup(
         &mut self,
         _messages: BoxStream<'async_trait, DbReaderMessage>,
-        result: Result<(), SlateDBError>,
+        _result: Result<(), SlateDBError>,
     ) -> Result<(), SlateDBError> {
-        let close_error = result.err().unwrap_or(SlateDBError::Closed);
-        let pending = std::mem::take(&mut *self.inner.pending_refresh_waiters.lock());
-        for waiter in self.refresh_waiters.drain(..).chain(pending) {
-            let _ = waiter.send(Err(close_error.clone()));
-        }
         if self.inner.mode != DbReaderMode::ManagedCheckpoint {
             return Ok(());
         }
@@ -1194,20 +1177,18 @@ impl DbReader {
             .into());
         }
         self.inner.check_closed()?;
-        let (tx, rx) = oneshot::channel();
-        // Each caller sends its own message, so a closed channel fails the send instead of
-        // leaving the caller to wait. The first message takes all queued waiters.
-        self.inner.pending_refresh_waiters.lock().push(tx);
+        let (reply, rx) = oneshot::channel();
         let poller_tx = self.poller_tx.as_ref().expect("live reader has a poller");
-        poller_tx.send(DbReaderMessage::Refresh)?;
-        match rx.await {
-            Ok(result) => result.map_err(Into::into),
-            Err(_) => Err(self
-                .inner
-                .check_closed()
-                .err()
-                .unwrap_or(SlateDBError::Closed)
-                .into()),
+        poller_tx.send(DbReaderMessage::Refresh { reply })?;
+        // If the poller stops before it handles the message, no reply arrives. The close result
+        // then ends the wait.
+        let mut closed = self.inner.status_manager.result_reader();
+        tokio::select! {
+            biased;
+            Ok(result) = rx => result.map_err(Into::into),
+            closed_result = closed.await_value() => {
+                Err(closed_result.err().unwrap_or(SlateDBError::Closed).into())
+            }
         }
     }
 
@@ -2331,7 +2312,6 @@ mod tests {
         // The next background poll moves the reader to a new checkpoint and deletes the old one.
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
-            refresh_waiters: Vec::new(),
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
         let latest = reader
@@ -2383,7 +2363,6 @@ mod tests {
         let old_manifest_id = reader.manifest().id;
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
-            refresh_waiters: Vec::new(),
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
         assert!(!wal_reader.armed.load(Ordering::SeqCst));
@@ -2425,9 +2404,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_should_coalesce_concurrent_callers_and_observe_writes() {
+    async fn refresh_should_serve_concurrent_callers_and_fail_queued_callers_on_close() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let provider = TestProvider::new(Path::from("/refresh_coalescing"), object_store);
+        let provider = TestProvider::new(Path::from("/refresh_concurrent"), object_store);
         let db = Arc::new(
             provider
                 .new_db(Settings {
@@ -2488,19 +2467,13 @@ mod tests {
             let reader = Arc::clone(&reader);
             next.push(tokio::spawn(async move { reader.refresh().await }));
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while reader.inner.pending_refresh_waiters.lock().len() < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
         gate.release.add_permits(1);
         first.await.unwrap().unwrap();
         for refresh in next {
             refresh.await.unwrap().unwrap();
         }
-        assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+        // Each caller gets its own refresh.
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 4);
         assert_eq!(
             reader.get(b"new").await.unwrap(),
             Some(Bytes::from_static(b"value"))
@@ -2518,13 +2491,10 @@ mod tests {
             let reader = Arc::clone(&reader);
             tokio::spawn(async move { reader.refresh().await })
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while reader.inner.pending_refresh_waiters.lock().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        // Let the second caller queue its message behind the refresh in progress.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
         reader.task_executor.cancel_task(super::DB_READER_TASK_NAME);
         gate.release.add_permits(1);
         in_flight.await.unwrap().unwrap();
@@ -2963,7 +2933,6 @@ mod tests {
 
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
-            refresh_waiters: Vec::new(),
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
 
@@ -3038,7 +3007,6 @@ mod tests {
 
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
-            refresh_waiters: Vec::new(),
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
 
@@ -4440,7 +4408,6 @@ mod tests {
             oracle,
             reader,
             status_manager,
-            pending_refresh_waiters: parking_lot::Mutex::new(Vec::new()),
             segment_extractor: None,
             rand: test_provider.rand.clone(),
             recorder,
@@ -4528,7 +4495,6 @@ mod tests {
             oracle,
             reader,
             status_manager,
-            pending_refresh_waiters: parking_lot::Mutex::new(Vec::new()),
             segment_extractor: None,
             rand: test_provider.rand.clone(),
             recorder,
