@@ -1350,11 +1350,11 @@ mod tests {
             assert!(futures::poll!(&mut wait).is_pending());
             assert_eq!(waits(), (0, 0.0));
             clock.advance(Duration::from_secs(seconds)).await;
-            let imm = inner
-                .state
-                .write()
-                .modify(|m| m.state.imm_memtable.pop_back().unwrap());
-            imm.notify_uploaded(Ok(()));
+            let mut imm = None;
+            inner.state.write().modify(|m| {
+                imm = m.state.imm_memtable.pop_back();
+            });
+            imm.unwrap().notify_uploaded(Ok(()));
         }
         wait.await.unwrap();
         assert_eq!(waits(), (1, 20.0));
