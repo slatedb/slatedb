@@ -16,6 +16,14 @@ fn criterion_benchmark(c: &mut Criterion) {
     let db = Db::open("/tmp/test_kv_store", object_store);
     #[allow(clippy::disallowed_methods)]
     let db = runtime.block_on(db).unwrap();
+    #[allow(clippy::disallowed_methods)]
+    runtime.block_on(db.put(b"key", b"value")).unwrap();
+    c.bench_function("get", |b| {
+        b.to_async(&runtime).iter(|| async {
+            let value = db.get(b"key").await.expect("get failed");
+            assert_eq!(value.as_deref(), Some(b"value".as_slice()));
+        })
+    });
     c.bench_function("put", |b| {
         b.to_async(&runtime).iter(|| async {
             let key = b"key";

@@ -2,9 +2,11 @@ use crate::batch::WriteBatchIterator;
 use crate::bytes_range::BytesRange;
 use crate::clock::MonotonicClock;
 use crate::config::{DurabilityLevel, ReadOptions, ScanOptions, TracingOptions};
-use crate::db_iter::{DbRecencyIterator, MemSource, RecencySource, RecencySourceContext};
+use crate::db_iter::{
+    DbRecencyIterator, GetIterator, MemSource, RecencySource, RecencySourceContext,
+};
 use crate::db_stats::DbStats;
-use crate::iter::IterationOrder;
+use crate::iter::{EmptyIterator, IterationOrder};
 use crate::manifest::{ManifestCore, Segment};
 use crate::mem_table::{ImmutableMemtable, KVTable};
 use crate::merge_operator::{instrument_merge_operator, MergeOperatorType};
@@ -40,7 +42,7 @@ struct IteratorSources {
     /// sorted-run iterators are merged together inside the chain (see
     /// `SegmentRangeIterator`); the top-level scan path treats the
     /// chain as one merge arm alongside `mem_iters` and `write_batch_iter`.
-    segment_iter: SegmentIter,
+    segment_iter: SegmentIter<'static>,
 }
 
 /// Context for [`Reader::scan_with_options`].
@@ -259,8 +261,8 @@ impl Reader {
     ) -> Result<Option<KeyValue>, SlateDBError> {
         self.db_stats.get_requests.increment(1);
         let max_seq = self.prepare_max_seq(max_seq, options.durability_filter, options.dirty);
-        let key_slice = key.as_ref();
-        let range = BytesRange::from_slice(key_slice..=key_slice);
+        let key = Bytes::copy_from_slice(key.as_ref());
+        let range = BytesRange::from(key.clone()..=key);
 
         let sst_iter_options = SstIteratorOptions {
             cache_blocks: options.cache_blocks,
@@ -269,46 +271,63 @@ impl Reader {
             ..SstIteratorOptions::default()
         };
 
-        let IteratorSources {
-            write_batch_iter,
-            mem_iters,
-            segment_iter,
-        } = self
-            .build_iterator_sources(
-                &range,
-                db_state,
-                write_batch_iter,
-                &sst_iter_options,
-                Some(self.db_stats.clone()),
-                options.max_concurrent_sources,
-                max_seq,
-                read_trace.clone(),
-            )
-            .await?;
-
-        let mut iterator = DbIterator::new(
-            range,
+        let mem_iters = Self::build_memtable_iters(
+            &range,
+            db_state,
+            sst_iter_options.order,
+            read_trace.clone(),
+        );
+        let default_seg;
+        let segment = match db_state.core().select_segments(&range) {
+            Some(segments) => segments.last(),
+            None => {
+                default_seg = db_state.core().default_segment();
+                Some(&default_seg)
+            }
+        };
+        let total_ssts = segment.map_or(0, |s| s.tree.total_ssts());
+        let mut context = SegmentScanContext {
+            table_store: self.table_store.clone(),
+            range: range.clone(),
+            sst_iter_options,
+            max_parallel: total_ssts.clamp(1, options.max_concurrent_sources.max(1)),
+            point_lookup_stats: Some(self.db_stats.clone()),
+            db_stats: self.db_stats.clone(),
+            read_trace: read_trace.clone(),
+        };
+        if let Some(segment) = segment {
+            context.sst_iter_options.segment = Some(segment.prefix.clone());
+        }
+        let segment_iter = || match segment {
+            Some(segment) if total_ssts > 0 => {
+                SegmentIter::Get(Box::new(GetIterator::from_borrowed_lsm_tree(
+                    range.as_point().expect("point range").clone(),
+                    &segment.tree,
+                    &context,
+                    max_seq,
+                )))
+            }
+            _ => SegmentIter::Empty(EmptyIterator::new()),
+        };
+        DbIterator::get(
+            &range,
             write_batch_iter,
             mem_iters,
             segment_iter,
             max_seq,
             self.read_merge_operator.clone(),
-            sst_iter_options.order,
+            context.sst_iter_options.order,
             read_trace,
         )
-        .await?;
-
-        iterator
-            .next_entry()
-            .await?
-            .map(|entry| {
-                if entry.value.is_tombstone() {
-                    Err(SlateDBError::UnexpectedTombstone)
-                } else {
-                    Ok(KeyValue::from(entry))
-                }
-            })
-            .transpose()
+        .await?
+        .map(|entry| {
+            if entry.value.is_tombstone() {
+                Err(SlateDBError::UnexpectedTombstone)
+            } else {
+                Ok(KeyValue::from(entry))
+            }
+        })
+        .transpose()
     }
 
     /// Create an iterator over a key range.
@@ -2672,7 +2691,7 @@ mod tests {
     }
 
     /// Records the SST file name of every read. Holds reads of the SST
-    /// named by `held` until `release` is called.
+    /// named by `held` once, until `release` is called.
     struct HoldSstReadsStore {
         inner: Arc<dyn ObjectStore>,
         held: parking_lot::Mutex<Option<String>>,
@@ -2746,7 +2765,15 @@ mod tests {
                 .and_then(|name| name.strip_suffix(".sst"))
                 .unwrap_or_default()
                 .to_string();
-            let hold = self.held.lock().as_deref() == Some(sst.as_str());
+            let hold = {
+                let mut held = self.held.lock();
+                if held.as_deref() == Some(sst.as_str()) {
+                    held.take();
+                    true
+                } else {
+                    false
+                }
+            };
             self.reads.lock().push(sst);
             if hold {
                 let mut released = self.released.subscribe();
@@ -2820,6 +2847,210 @@ mod tests {
         *store.held.lock() = Some(l0[1].clone());
         store.reads.lock().clear();
         Ok((test_db_state, l0))
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn point_get_across_sorted_run_views(
+        #[values(None, Some(10))] max_seq: Option<u64>,
+        #[values(1, 4)] lookahead: usize,
+    ) -> Result<(), SlateDBError> {
+        let mut state = TestDbState::new().await;
+        state
+            .add_to_l0(vec![RowEntry::new_value(b"a", b"other", 30)])
+            .await?;
+        state
+            .add_to_sorted_run(0, vec![RowEntry::new_value(b"z", b"other", 30)])
+            .await?;
+        let merge = state
+            .build_sst(vec![RowEntry::new_merge(b"k", b"merge", 20)])
+            .await?;
+        let base = state
+            .build_sst(vec![RowEntry::new_value(b"k", b"base", 10)])
+            .await?;
+        Arc::make_mut(&mut state.core.tree)
+            .compacted
+            .push(SortedRun::new(
+                1,
+                [SsTableView::identity(merge), SsTableView::identity(base)],
+            ));
+        let reader = build_reader(&state, DbStats::new(&MetricsRecorderHelper::noop()), true).await;
+        let result = reader
+            .get_key_value_with_options(
+                b"k",
+                &ReadOptions::default().with_max_concurrent_sources(lookahead),
+                &state,
+                None,
+                max_seq,
+            )
+            .await?
+            .unwrap();
+        assert_eq!(
+            result.value.as_ref(),
+            if max_seq.is_some() {
+                b"base".as_slice()
+            } else {
+                b"basemerge".as_slice()
+            }
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::memtable(0)]
+    #[case::immutable_memtable(1)]
+    #[case::l0(2)]
+    #[case::sorted_run(3)]
+    #[case::write_batch(4)]
+    #[tokio::test]
+    async fn point_get_owns_returned_bytes(#[case] source: usize) {
+        let mut state = TestDbState::new().await;
+        let mut key = vec![b'k'; 64];
+        let mut value = vec![b'v'; 128];
+        let entry = RowEntry::new_value(&key, &value, 1);
+        let mut batch = None;
+        match source {
+            0 => state.add_to_memtable(vec![entry]),
+            1 => state.add_immutable_memtable(vec![entry]),
+            2 => state.add_to_l0(vec![entry]).await.unwrap(),
+            3 => state.add_to_sorted_run(0, vec![entry]).await.unwrap(),
+            4 => {
+                let mut writes = WriteBatch::new();
+                writes.put(&key, &value);
+                batch = Some(writes);
+            }
+            _ => unreachable!(),
+        }
+        let reader =
+            build_reader(&state, DbStats::new(&MetricsRecorderHelper::noop()), false).await;
+        let result = reader
+            .get_key_value_with_options(
+                &key,
+                &ReadOptions::default(),
+                &state,
+                wb_point_iter(&batch, &key),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        key.fill(b'x');
+        value.fill(b'y');
+        drop(reader);
+        drop(state);
+        drop(batch);
+        assert_eq!(result.key.as_ref(), vec![b'k'; 64]);
+        assert_eq!(result.value.as_ref(), vec![b'v'; 128]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn point_get_pins_sources_across_flush_and_compaction(
+        #[values(false, true)] dirty: bool,
+        #[values(false, true)] use_snapshot: bool,
+        #[values(1, 4)] lookahead: usize,
+    ) {
+        use crate::config::{
+            CompactionWorkerOptions, CompactorOptions, FlushOptions, FlushType, Settings,
+        };
+        use crate::test_utils::OnDemandCompactionSchedulerSupplier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let store = Arc::new(HoldSstReadsStore::new());
+        let compact = Arc::new(AtomicBool::new(false));
+        let trigger = compact.clone();
+        let scheduler = Arc::new(OnDemandCompactionSchedulerSupplier::new(Arc::new(
+            move |_| trigger.swap(false, Ordering::SeqCst),
+        )));
+        let db = crate::Db::builder("pinned-point", store.clone())
+            .with_settings(Settings {
+                min_filter_keys: 0,
+                compactor_options: None,
+                ..Settings::default()
+            })
+            .with_db_cache(Arc::new(crate::db_cache::SplitCache::new().build()), 0)
+            .with_merge_operator(Arc::new(StringConcatMergeOperator))
+            .with_compactor_builder(
+                crate::CompactorBuilder::new("pinned-point", store.clone())
+                    .with_scheduler_supplier(scheduler)
+                    .with_options(CompactorOptions {
+                        poll_interval: Duration::from_millis(10),
+                        worker: Some(CompactionWorkerOptions {
+                            compactions_poll_interval: Duration::from_millis(10),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+            )
+            .build()
+            .await
+            .unwrap();
+        let flush = FlushOptions {
+            flush_type: FlushType::MemTable,
+        };
+        db.put(b"k", b"base").await.unwrap();
+        db.flush_with_options(flush.clone()).await.unwrap();
+        compact.store(true, Ordering::SeqCst);
+        let await_compaction = || async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !db.manifest().l0().is_empty() || db.manifest().compacted().is_empty() {
+                    db.refresh_manifest().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        await_compaction().await;
+        let snapshot = db.snapshot().unwrap();
+        db.delete(b"k").await.unwrap();
+        db.flush_with_options(flush.clone()).await.unwrap();
+        db.merge(b"k", b"merge").await.unwrap();
+        db.flush_with_options(flush.clone()).await.unwrap();
+        let newest = db
+            .manifest()
+            .l0()
+            .front()
+            .unwrap()
+            .sst
+            .id
+            .value()
+            .to_string();
+        *store.held.lock() = Some(newest.clone());
+        store.reads.lock().clear();
+        let options = ReadOptions::default()
+            .with_dirty(dirty)
+            .with_max_concurrent_sources(lookahead);
+        let read = async {
+            if use_snapshot {
+                snapshot.get_key_value_with_options(b"k", &options).await
+            } else {
+                db.get_key_value_with_options(b"k", &options).await
+            }
+        };
+        let publish = async {
+            store.wait_for_read(&newest).await;
+            db.put(b"k", b"changed").await.unwrap();
+            db.flush_with_options(flush).await.unwrap();
+            compact.store(true, Ordering::SeqCst);
+            await_compaction().await;
+            store.release();
+        };
+        let (result, ()) = tokio::join!(read, publish);
+        let result = result.unwrap().unwrap();
+        let expected = if use_snapshot {
+            b"base".as_slice()
+        } else {
+            b"merge".as_slice()
+        };
+        assert_eq!(result.value.as_ref(), expected);
+        assert_eq!(db.get(b"k").await.unwrap().unwrap().as_ref(), b"changed");
+        drop(snapshot);
+        db.close().await.unwrap();
+        drop(db);
+        assert_eq!(result.key.as_ref(), b"k");
+        assert_eq!(result.value.as_ref(), expected);
     }
 
     /// The lookup must start reading at most
