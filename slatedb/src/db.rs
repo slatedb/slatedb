@@ -71,6 +71,7 @@ use crate::utils::{format_bytes_si, SafeSender, WatchableOnceCellReader};
 use crate::wal_replay::{WalReplayIterator, WalReplayOptions};
 use crate::{DbCacheManagerOps, DbMetadataOps, DbReadOps, DbWriteOps};
 use slatedb_common::clock::SystemClock;
+use slatedb_common::metrics::HistogramTimer;
 use slatedb_common::metrics::MetricsRecorderHelper;
 use slatedb_common::DbRand;
 use slatedb_txn_obj::DirtyObject;
@@ -297,6 +298,9 @@ impl DbInner {
 
     #[inline]
     pub(crate) async fn maybe_apply_backpressure(&self) -> Result<(), SlateDBError> {
+        let mut timer = None;
+        let start_timer =
+            || HistogramTimer::start(&self.system_clock, &self.db_stats.backpressure_wait_seconds);
         loop {
             self.check_closed()?;
             let wal_status = self.wal_observer.status()?;
@@ -378,16 +382,27 @@ impl DbInner {
                     }
                 };
 
-                tokio::select! {
-                    biased;
-
-                    result = await_closed => result?,
-                    result = await_memtable_uploaded => result?,
-                    result = await_flush_wal => result?,
-                    _ = timeout_fut => {
-                        warn!("backpressure timeout: waited 30s, no memtable/WAL flushed yet");
+                let wait = async {
+                    tokio::select! {
+                        biased;
+                        result = await_closed => result,
+                        result = await_memtable_uploaded => result,
+                        result = await_flush_wal => result,
+                        _ = timeout_fut => {
+                            warn!("backpressure timeout: waited 30s, no memtable/WAL flushed yet");
+                            Ok(())
+                        }
                     }
                 };
+                tokio::pin!(wait);
+                // A flush can finish between the size check and the first poll.
+                match futures::poll!(&mut wait) {
+                    std::task::Poll::Ready(result) => result?,
+                    std::task::Poll::Pending => {
+                        timer.get_or_insert_with(start_timer);
+                        wait.await?;
+                    }
+                }
             } else {
                 break;
             }
@@ -6057,6 +6072,16 @@ mod tests {
             .unwrap();
         assert!(!db.inner.state.read().state().imm_memtable.is_empty());
 
+        // Flush the WAL first so only the paused upload can block the waiter.
+        db.flush().await.unwrap();
+        let waits = || {
+            crate::db_stats::wait_stats(
+                &metrics_recorder,
+                crate::db_stats::BACKPRESSURE_WAIT_SECONDS,
+            )
+        };
+        assert_eq!(waits(), (0, 0.0));
+
         // Start backpressure on a cloned inner handle. This parks the task on
         // the same wait path used by writers before they enqueue a batch.
         let inner = db.inner.clone();
@@ -6107,6 +6132,9 @@ mod tests {
             "expected fenced error, got {:?}",
             backpressure_result
         );
+        let (count, seconds) = waits();
+        assert_eq!(count, 1);
+        assert!(seconds > 0.0);
     }
 
     #[tokio::test]

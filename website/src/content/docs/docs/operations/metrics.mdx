@@ -95,7 +95,10 @@ All metric names use dot-separated notation: `slatedb.<subsystem>.<metric>`.
 | `slatedb.db.write_ops` | counter | | Write operations |
 | `slatedb.db.write_batch_count` | counter | | Write batches |
 | `slatedb.db.backpressure_count` | counter | | Backpressure events |
+| `slatedb.db.backpressure_wait_seconds` | histogram | | Total wait per blocked write |
 | `slatedb.db.l0_stall_count` | counter | `type`: num_ssts, num_ssts_per_key | L0 flush dispatch stalls by cause |
+| `slatedb.db.l0_stall_duration_seconds` | histogram | | Wait per stalled memtable |
+| `slatedb.db.l0_stalled` | gauge | | 1 while L0 limits block dispatch, otherwise 0 |
 | `slatedb.db.immutable_memtable_flushes` | counter | | Immutable memtable flushes |
 | `slatedb.db.total_mem_size_bytes` | gauge | | Total memory usage |
 | `slatedb.db.l0_sst_count` | gauge | | L0 SST count summed across all segment trees |
@@ -107,6 +110,10 @@ All metric names use dot-separated notation: `slatedb.<subsystem>.<metric>`.
 | `slatedb.db.sst_filter_false_positive_count` | counter | | Bloom filter false positives |
 | `slatedb.db.sst_filter_positive_count` | counter | | Bloom filter positives |
 | `slatedb.db.sst_filter_negative_count` | counter | | Bloom filter negatives |
+
+SlateDB records one backpressure sample per blocked write across WAL flushes, memtable uploads,
+and timeout retries. Each L0 stall sample ends when SlateDB dispatches the blocked memtable.
+Shutdown discards unfinished L0 stalls. Both histograms use buckets up to 300 seconds.
 
 ### Write-Ahead Log (WAL) (`slatedb.wal.*`)
 
@@ -127,13 +134,18 @@ All metric names use dot-separated notation: `slatedb.<subsystem>.<metric>`.
 
 | Name | Type | Labels | Description |
 |------|------|--------|-------------|
-| `slatedb.compactor.bytes_compacted` | counter | | Total bytes compacted |
+| `slatedb.compactor.bytes_compacted` | counter | `worker_id` | SST data bytes on close |
+| `slatedb.compactor.bytes_committed` | counter | | New SST data bytes in the manifest |
 | `slatedb.compactor.epoch` | gauge | | Current compactor epoch |
 | `slatedb.compactor.incremental_released_bytes` | counter | | Estimated bytes of input SSTs that incremental compaction released (stays at zero unless incremental compaction is on) |
 | `slatedb.compactor.last_compaction_timestamp_sec` | gauge | | Last compaction time (epoch seconds) |
 | `slatedb.compactor.running_compactions` | up_down_counter | | Currently running compactions |
 | `slatedb.compactor.total_bytes_being_compacted` | gauge | | Bytes in active compactions |
 | `slatedb.compactor.total_throughput_bytes_per_sec` | gauge | | Compaction throughput |
+
+Each coordinator counts `bytes_committed` once per new physical SST that its incremental or final
+manifest write retains. Recovery skips bytes that a previous coordinator committed before failover.
+Trivial moves reuse existing SSTs, so neither counter increases.
 
 ### Garbage collector (`slatedb.gc.*`)
 
