@@ -530,6 +530,10 @@ impl fmt::Debug for ObjectStoreMirrorBuilder {
 impl ObjectStoreMirrorBuilder {
     /// Sets the virtual filesystem used for local I/O. The default is
     /// [`StdVfs`].
+    ///
+    /// On Linux, build `slatedb-mirror` with the `io_uring` feature and pass
+    /// `Arc::new(UringDirectVfs::new(UringDirectVfsOptions::default())?)` to
+    /// read local files through `io_uring` with `O_DIRECT`.
     pub fn with_vfs(mut self, vfs: Arc<dyn Vfs>) -> Self {
         self.vfs = vfs;
         self
@@ -1255,6 +1259,70 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, object_store::Error::NotModified { .. }));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64"
+        ),
+        feature = "io_uring"
+    ))]
+    #[tokio::test]
+    async fn should_serve_mirrored_ranges_with_uring_direct_vfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("direct_probe");
+        std::fs::write(&probe, [1u8; 4096]).unwrap();
+        let vfs = Arc::new(crate::UringDirectVfs::new(Default::default()).unwrap());
+        match vfs.read_range(&probe, 0..1).await {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                ) =>
+            {
+                return;
+            }
+            Err(err) => panic!("unexpected direct-I/O probe error: {err}"),
+        }
+        let _ = std::fs::remove_file(&probe);
+        let store = Arc::new(TestStore::default());
+        let policy = TestPolicy::new();
+        let mirror = ObjectStoreMirror::builder(dir.path().join("mirror"), store.clone(), policy)
+            .with_vfs(vfs)
+            .with_remote_scan_interval(None)
+            .build()
+            .await
+            .unwrap();
+        let path = Path::from("data/object.sst");
+        let payload: Vec<u8> = (0..9000).map(|index| (index % 251) as u8).collect();
+        mirror
+            .put(&path, PutPayload::from(Bytes::copy_from_slice(&payload)))
+            .await
+            .unwrap();
+
+        for range in [0..10, 4090..4110, 8990..9000] {
+            let result = mirror
+                .get_opts(
+                    &path,
+                    GetOptions {
+                        range: Some(GetRange::Bounded(range.clone())),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                result.bytes().await.unwrap().as_ref(),
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(store.gets.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
