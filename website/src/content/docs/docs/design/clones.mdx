@@ -41,3 +41,4 @@ The clone path must be different from the source path. Clone creation also fails
 
 Projection assigns a new view ID when the visible range changes, and union clones assign unique L0 view IDs.
 See [union clone view IDs](/docs/operations/compatibility/#union-clone-view-ids) for the limits on existing databases.
+Projection sets `visible_range` only on inherited SST views, not on the database manifest. It does not restrict future writes or reads; enforce database-level key-range boundaries in the application.
