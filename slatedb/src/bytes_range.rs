@@ -142,9 +142,13 @@ impl RangeBounds<Bytes> for BytesRange {
 }
 
 impl BytesRange {
+    /// Build a `BytesRange`. Panics when the start bound does not come before the end bound.
+    ///
+    /// Ordered bounds that hold no key, such as `(Excluded("k"), Excluded("k\0"))`, do not
+    /// panic. A scan over them returns no rows.
     pub(crate) fn new(start_bound: Bound<Bytes>, end_bound: Bound<Bytes>) -> Self {
         let inner = ComparableRange::new(start_bound, end_bound);
-        assert!(inner.non_empty(), "Range must be non-empty");
+        assert!(inner.is_ordered(), "Range must be non-empty");
         Self { inner }
     }
 

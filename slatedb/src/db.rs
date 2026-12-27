@@ -2301,7 +2301,7 @@ mod tests {
         HistogramFn, MetricValue, MetricsRecorder, NoopMetricsRecorder, UpDownCounterFn,
     };
     use std::collections::BTreeMap;
-    use std::collections::Bound::Included;
+    use std::collections::Bound::{Excluded, Included};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::runtime::Runtime;
@@ -2598,6 +2598,59 @@ mod tests {
         assert_eq!(bounded_prefix.next().await.unwrap(), None);
 
         kv_store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_scan_between_adjacent_keys_returns_no_rows() {
+        async fn assert_no_rows<R: DbReadOps + Sync>(reader: &R) {
+            // No key lies between "k" and "k\0".
+            let range = (Excluded(b"k".as_slice()), Excluded(b"k\0".as_slice()));
+            let subrange = (Excluded(b"".as_slice()), Excluded(b"\0".as_slice()));
+            for order in [IterationOrder::Ascending, IterationOrder::Descending] {
+                let options = ScanOptions::default().with_order(order);
+                let mut iter = reader.scan_with_options(range, &options).await.unwrap();
+                assert_eq!(iter.next().await.unwrap(), None);
+
+                let mut iter = reader
+                    .scan_prefix_with_options(b"k", subrange, &options)
+                    .await
+                    .unwrap();
+                assert_eq!(iter.next().await.unwrap(), None);
+            }
+        }
+
+        let path = "/tmp/test_scan_between_adjacent_keys";
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .build()
+            .await
+            .unwrap();
+
+        // Put both keys in an L0 SST, in the memtable, and in the write batch of a transaction.
+        db.put(b"k", b"v0").await.unwrap();
+        db.put(b"k\0", b"v0").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db.put(b"k", b"v1").await.unwrap();
+        db.put(b"k\0", b"v1").await.unwrap();
+        let txn = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        txn.put(b"k", b"v2").unwrap();
+        txn.put(b"k\0", b"v2").unwrap();
+
+        assert_no_rows(&db).await;
+        assert_no_rows(db.snapshot().unwrap().as_ref()).await;
+        assert_no_rows(&txn).await;
+        let reader = DbReaderBuilder::new(path, object_store)
+            .build()
+            .await
+            .unwrap();
+        assert_no_rows(&reader).await;
+
+        db.close().await.unwrap();
     }
 
     #[tokio::test]

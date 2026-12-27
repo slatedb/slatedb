@@ -203,14 +203,23 @@ impl RangeKey for &[u8] {
     }
 }
 
-fn bounds_non_empty<T: RangeKey>(start: &Bound<T>, end: &Bound<T>) -> bool {
+/// Whether `start` comes before `end`. Ordered bounds can still hold no key, see
+/// [`bounds_non_empty`].
+fn bounds_ordered<T: Ord>(start: &Bound<T>, end: &Bound<T>) -> bool {
     match (start, end) {
         (Bound::Included(a), Bound::Included(b)) => a <= b,
         (Bound::Included(a), Bound::Excluded(b)) => a < b,
-        // `a < b` is not enough: no key lies between `a` and the next key after it.
-        (Bound::Excluded(a), Bound::Excluded(b)) => a < b && !b.is_next_key_after(a),
+        (Bound::Excluded(a), Bound::Excluded(b)) => a < b,
         (Bound::Excluded(a), Bound::Included(b)) => a < b,
         (Bound::Unbounded, _) | (_, Bound::Unbounded) => true,
+    }
+}
+
+fn bounds_non_empty<T: RangeKey>(start: &Bound<T>, end: &Bound<T>) -> bool {
+    match (start, end) {
+        // No key lies between `a` and the next key after it.
+        (Bound::Excluded(a), Bound::Excluded(b)) if b.is_next_key_after(a) => false,
+        _ => bounds_ordered(start, end),
     }
 }
 
@@ -235,6 +244,10 @@ impl<T: Ord> ComparableRange<T> {
         let max_start = max(&self.start, &other.start);
         let min_end = min(&self.end, &other.end);
         bounds_non_empty(&max_start.inner, &min_end.inner)
+    }
+
+    pub(crate) fn is_ordered(&self) -> bool {
+        bounds_ordered(&self.start.inner, &self.end.inner)
     }
 
     pub(crate) fn non_empty(&self) -> bool

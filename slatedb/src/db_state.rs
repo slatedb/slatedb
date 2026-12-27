@@ -810,7 +810,7 @@ impl SortedRun {
             bound_as_slice(range.start_bound()),
             bound_as_slice(range.end_bound()),
         );
-        assert!(slice_range.non_empty(), "Range must be non-empty");
+        assert!(slice_range.is_ordered(), "Range must be non-empty");
         let matching_range = self.table_idx_covering_range(&slice_range);
         self.sst_views[matching_range].iter().collect()
     }
@@ -1408,6 +1408,17 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn test_sorted_run_collect_tables_between_adjacent_keys() {
+        let sorted_run = create_sorted_run(0, &BTreeSet::from([Bytes::from_static(b"a")]));
+        // No key lies between "k" and "k\0".
+        let range = (
+            Excluded(Bytes::from_static(b"k")),
+            Excluded(Bytes::from_static(b"k\0")),
+        );
+        assert!(sorted_run.tables_covering_range(range).is_empty());
     }
 
     #[test]
