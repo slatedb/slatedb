@@ -52,7 +52,7 @@
 //! The coordinator emits complementary metrics (`jobs_claimed`, `jobs_reclaimed`,
 //! `worker_last_heartbeat_ms`) on its own recorder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -306,18 +306,14 @@ impl CompactionWorkerHandler {
         }
     }
 
-    fn capacity(&self) -> usize {
-        self.options
-            .max_concurrent_compactions
-            .saturating_sub(self.job_progress.len())
-    }
-
     /// Scans `.compactions` for `Scheduled` entries without a worker, claims up
     /// to remaining capacity via CAS, then validates each claim against a
     /// manifest read *after* the claim and dispatches it to the executor.
     /// Claims that fail validation are released back to `Scheduled`.
     async fn poll_and_claim(&mut self) -> Result<(), SlateDBError> {
-        let capacity = self.capacity();
+        // Jobs stopped by this poll. None of them is claimed again until the
+        // next poll, also when the CAS write below retries.
+        let mut lost: BTreeSet<Ulid> = BTreeSet::new();
 
         // CAS loop: read latest, identify candidates, attempt write.
         // Candidates are filtered on their spec alone here; validating the
@@ -330,6 +326,34 @@ impl CompactionWorkerHandler {
             let mut dirty_compactions = stored.prepare_dirty()?;
             let compactor_epoch = dirty_compactions.value.compactor_epoch;
 
+            // Stop every local job this worker no longer owns before it claims
+            // more. A stale job keeps its destination in the executor, so a new
+            // job with the same destination would hit the executor's assert.
+            let newly_lost: Vec<Ulid> = self
+                .job_progress
+                .keys()
+                .copied()
+                .filter(|id| {
+                    dirty_compactions.value.get(id).is_none_or(|c| {
+                        c.status() != CompactionStatus::Running
+                            || c.worker().map(|w| w.worker_id.as_str())
+                                != Some(self.worker_id.as_str())
+                    })
+                })
+                .collect();
+            for id in newly_lost {
+                info!(
+                    "poll: lost ownership [worker_id={}, compaction_id={}]; stopping execution",
+                    self.worker_id, id
+                );
+                Self::stop_compaction_job(&self.executor, &mut self.job_progress, id);
+                lost.insert(id);
+            }
+            let capacity = self
+                .options
+                .max_concurrent_compactions
+                .saturating_sub(self.job_progress.len());
+
             let mut to_claim: Vec<Compaction> = Vec::new();
             for c in dirty_compactions
                 .value
@@ -341,19 +365,18 @@ impl CompactionWorkerHandler {
                     // a destination can never be executed; neither can become
                     // valid later, so skip them rather than claim and release.
                     warn!("skipping unrunnable compaction spec [id={}]", c.id());
-                } else if self.job_progress.contains_key(&c.id()) {
-                    // It's possible this worker tries to claim a job that it's already running.
-                    // This can happen if coordinator hasn't seen this worker's heartbeat yet,
-                    // and transitions the job back to `Scheduled`. We don't attempt to reclaim
-                    // the job since its context might have diverged or this worker might be
-                    // misbehaving. Instead, stop the local execution so a subsequent poll can
-                    // claim only after local bookkeeping has been cleared.
+                } else if lost.contains(&c.id()) {
+                    // This worker was running this job until this poll. This can happen if
+                    // the coordinator hasn't seen this worker's heartbeat yet, and transitions
+                    // the job back to `Scheduled`. We don't attempt to reclaim the job since
+                    // its context might have diverged or this worker might be misbehaving.
+                    // The local execution was stopped above, so a subsequent poll can claim
+                    // it after local bookkeeping has been cleared.
                     debug!(
-                        "skipping; this compaction is already running [worker_id={}, id={}]",
+                        "skipping; this compaction was running until this poll [worker_id={}, id={}]",
                         self.worker_id,
                         c.id()
                     );
-                    Self::stop_compaction_job(&self.executor, &mut self.job_progress, c.id());
                 } else if to_claim.len() < capacity {
                     to_claim.push(c.clone());
                 }
@@ -1122,6 +1145,44 @@ mod tests {
         );
         let c = fx.read_compaction(id).await.expect("compaction missing");
         assert_eq!(c.status(), CompactionStatus::Running);
+    }
+
+    /// #2401: a poll must stop a local job that this worker no longer owns
+    /// before it claims more, also when the job is no longer `Scheduled`.
+    #[tokio::test]
+    async fn test_worker_stops_lost_job_on_poll_before_claiming_same_destination() {
+        let mut fx = WorkerFixture::new("worker-A").await;
+        let lost = Ulid::from_parts(1, 0);
+        fx.seed_scheduled_compaction(lost, vec![SourceId::SstView(fx.l0_view.id)])
+            .await;
+        fx.handler.poll_and_claim().await.unwrap();
+        let lost_run = fx.job_id(lost);
+
+        // Another worker completes the job while this worker stalls.
+        let mut stored = StoredCompactions::try_load(fx.compactions_store.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut dirty = stored.prepare_dirty().unwrap();
+        let completed = dirty
+            .value
+            .get(&lost)
+            .cloned()
+            .unwrap()
+            .with_status(CompactionStatus::Completed)
+            .with_worker(Some(WorkerSpec::new("worker-B".to_string(), 0)));
+        dirty.value.insert(completed);
+        stored.update(dirty).await.unwrap();
+        // The next job gets the same destination (the fixture always uses 0).
+        let next = Ulid::from_parts(2, 0);
+        fx.seed_scheduled_compaction(next, vec![SourceId::SstView(fx.l0_view.id)])
+            .await;
+
+        fx.handler.poll_and_claim().await.unwrap();
+
+        assert_eq!(fx.executor.stopped_jobs(), vec![lost_run]);
+        assert!(!fx.handler.job_progress.contains_key(&lost));
+        assert!(fx.handler.job_progress.contains_key(&next));
     }
 
     #[tokio::test]
