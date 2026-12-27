@@ -687,13 +687,13 @@ this: **projection** and **union**.
 Projection creates a filtered view of a manifest restricted to a specific key range specified by the client. Given a 
 source manifest and a target range, projection returns a new manifest containing only the SSTs whose key ranges overlap 
 with the target range. SSTs that fall entirely outside the target range are excluded, and SSTs that partially overlap 
-are annotated with a `visible_range` that constrains which keys are accessible.
+are annotated with a `visible_range` that limits which inherited keys are readable from those views.
 
-Write requests that are fully or partially outside the `visible_range` will fail, as well as read requests completely 
-outside the `visible_range`.
-
-The new SSTs produced by Writer and Compactor do not have `visible_range` attached, although the actual range of keys
-in those SSTs lies inside `visible_range` (in the future, we might want to attach `visible_range` to the whole manifest).
+Projection does not enforce a database-wide key range on future writes or reads because
+`visible_range` is stored per `SsTableView`, not on the manifest. Writes outside the projection
+range succeed, and reads for excluded inherited keys return `None` instead of an error. The new
+SSTs produced by Writer and Compactor do not carry a `visible_range`. Callers must enforce
+key-range boundaries in the application if they need them.
 
 The projection process works as follows:
 

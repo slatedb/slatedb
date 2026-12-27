@@ -334,7 +334,7 @@ The extractor must be configured when the database is first created, or never co
 
 [Projection and union](./0004-checkpoints.md#manifest-projection-and-union) operate on the manifest to support database rescaling. Both extend naturally to per-segment LSM state.
 
-**Projection.** For each segment in `segments`, apply the same view-intersection rules as for the unsegmented `l0` and `compacted` lists: drop SST views whose effective range lies fully outside the projection range, and tag boundary views with a `visible_range`. Segments whose views are all excluded are removed from `segments`. The `segment_extractor_name` field is preserved unchanged. After projection a segment's effective range may be narrower than `[prefix, prefix++)`; this is benign, as `visible_range` enforcement on each view governs read and write access.
+**Projection.** For each segment in `segments`, apply the same view-intersection rules as for the unsegmented `l0` and `compacted` lists: drop SST views whose effective range lies fully outside the projection range, and tag boundary views with a `visible_range`. Segments whose views are all excluded are removed from `segments`. The `segment_extractor_name` field is preserved unchanged. After projection a segment's effective range may be narrower than `[prefix, prefix++)`; this is benign, as `visible_range` limits which inherited keys are readable from each projected view. Projection does not restrict future writes; callers must enforce key-range boundaries in the application if they need them.
 
 **Union.** Union of N segmented manifests relaxes one precondition from [RFC 0004](./0004-checkpoints.md#union) and adds two:
 
