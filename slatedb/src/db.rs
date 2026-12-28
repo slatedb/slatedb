@@ -2263,6 +2263,7 @@ mod tests {
     };
     use crate::db::builder::GarbageCollectorBuilder;
     use crate::db_stats::IMMUTABLE_MEMTABLE_FLUSHES;
+    use crate::flatbuffer_types::FlatBufferManifestCodec;
     use crate::format::sst::SsTableFormat;
     use crate::instrumented_object_store::stats::{
         REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT,
@@ -2292,7 +2293,7 @@ mod tests {
     use fail_parallel::FailPointRegistry;
     use futures::{future, future::join_all, FutureExt, StreamExt};
     use object_store::memory::InMemory;
-    use object_store::ObjectStore;
+    use object_store::{ObjectStore, ObjectStoreExt};
     use proptest::test_runner::{TestRng, TestRunner};
     use slatedb_common::clock::DefaultSystemClock;
     use slatedb_common::clock::MockSystemClock;
@@ -8500,6 +8501,29 @@ mod tests {
             .await
             .unwrap();
         reopened.close().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::v1(FlatBufferManifestCodec::create_from_manifest_v1)]
+    #[case::v2(FlatBufferManifestCodec::create_from_manifest)]
+    #[tokio::test]
+    async fn test_open_with_truncated_manifest_maps_to_data(
+        #[case] encode: fn(&Manifest) -> Bytes,
+    ) {
+        let bytes = encode(&Manifest::initial(ManifestCore::new()));
+        let object_store = Arc::new(InMemory::new());
+        let file = Path::from("db/manifest/00000000000000000001.manifest");
+        object_store
+            .put(&file, bytes.slice(..bytes.len() / 2).into())
+            .await
+            .unwrap();
+
+        let err = match Db::open("db", object_store).await {
+            Ok(_) => panic!("expected open to fail"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), crate::ErrorKind::Data);
     }
 
     #[tokio::test]

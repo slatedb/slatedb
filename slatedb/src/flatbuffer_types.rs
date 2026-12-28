@@ -160,14 +160,16 @@ impl ObjectCodec<Manifest> for FlatBufferManifestCodec {
                 let manifest = flatbuffers::root_with_opts::<ManifestV1>(
                     &verifier_options(),
                     unversioned_bytes.as_ref(),
-                )?;
+                )
+                .map_err(SlateDBError::from)?;
                 Self::manifest_v1(&manifest)
             }
             2 => {
                 let manifest = flatbuffers::root_with_opts::<ManifestV2>(
                     &verifier_options(),
                     unversioned_bytes.as_ref(),
-                )?;
+                )
+                .map_err(SlateDBError::from)?;
                 Self::manifest_v2(&manifest)
             }
             _ => Err(Box::new(SlateDBError::InvalidVersion {
