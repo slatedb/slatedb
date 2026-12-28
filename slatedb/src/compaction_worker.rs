@@ -424,9 +424,10 @@ impl CompactionWorkerHandler {
             match Self::build_job_args(&compaction, manifest.core(), compactor_epoch, job_id) {
                 Ok(args) => {
                     info!(
-                        "claimed compaction [worker_id={}, id={}]",
+                        "claimed compaction [worker_id={}, id={}, job_id={}]",
                         self.worker_id,
-                        compaction.id()
+                        compaction.id(),
+                        job_id
                     );
                     self.job_progress.insert(
                         compaction.id(),
@@ -459,10 +460,13 @@ impl CompactionWorkerHandler {
     /// `bytes_processed` is *cumulative* per job (the running byte total), not
     /// a delta.
     fn record_progress(&mut self, id: Ulid, bytes_processed: u64, ctx: CompactionContext) {
-        if let Some(job) = self.job_progress.values_mut().find(|j| j.job_id == id) {
+        if let Some((compaction_id, job)) =
+            self.job_progress.iter_mut().find(|(_, j)| j.job_id == id)
+        {
             debug!(
-                "buffered progress [worker_id={}, id={}, bytes={}, output_ssts={}]",
+                "buffered progress [worker_id={}, id={}, job_id={}, bytes={}, output_ssts={}]",
                 self.worker_id,
+                compaction_id,
                 id,
                 format_bytes_si(bytes_processed),
                 total_output_ssts(ctx.subcompactions())
@@ -834,7 +838,7 @@ mod tests {
     use super::*;
     use crate::block_cache_policy::BlockCachePolicy;
     use crate::bytes_range::BytesRange;
-    use crate::compactor_state::{Compaction, CompactionSpec, SourceId};
+    use crate::compactor_state::{Compaction, CompactionSpec, Compactions, SourceId};
     use crate::db_state::{SsTableHandle, SsTableId, SsTableInfo, SsTableView};
     use crate::format::sst::{SsTableFormat, SST_FORMAT_VERSION_LATEST};
     use crate::manifest::store::StoredManifest;
@@ -854,11 +858,19 @@ mod tests {
 
     const ROOT: &str = "/worker-test";
 
+    /// Executor calls in the order the worker made them, by job id.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ExecutorEvent {
+        Start(Ulid),
+        Stop(Ulid),
+    }
+
     /// Captures `start_compaction_job` calls without executing them, so the
     /// worker handler can be exercised without spinning up actual SST writers.
     struct NoopExecutor {
         jobs: Mutex<Vec<StartCompactionJobArgs>>,
         stopped_jobs: Mutex<Vec<Ulid>>,
+        events: Mutex<Vec<ExecutorEvent>>,
     }
 
     impl NoopExecutor {
@@ -866,6 +878,7 @@ mod tests {
             Self {
                 jobs: Mutex::new(Vec::new()),
                 stopped_jobs: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
             }
         }
 
@@ -876,13 +889,19 @@ mod tests {
         fn stopped_jobs(&self) -> Vec<Ulid> {
             self.stopped_jobs.lock().clone()
         }
+
+        fn events(&self) -> Vec<ExecutorEvent> {
+            self.events.lock().clone()
+        }
     }
 
     impl CompactionExecutor for NoopExecutor {
         fn start_compaction_job(&self, args: StartCompactionJobArgs) {
+            self.events.lock().push(ExecutorEvent::Start(args.id));
             self.jobs.lock().push(args);
         }
         fn stop_compaction_job(&self, id: Ulid) -> bool {
+            self.events.lock().push(ExecutorEvent::Stop(id));
             self.stopped_jobs.lock().push(id);
             true
         }
@@ -1147,42 +1166,90 @@ mod tests {
         assert_eq!(c.status(), CompactionStatus::Running);
     }
 
-    /// #2401: a poll must stop a local job that this worker no longer owns
-    /// before it claims more, also when the job is no longer `Scheduled`.
-    #[tokio::test]
-    async fn test_worker_stops_lost_job_on_poll_before_claiming_same_destination() {
-        let mut fx = WorkerFixture::new("worker-A").await;
+    /// #2401: a poll must stop a local job that this worker no longer owns before it starts a
+    /// new job. `lose` rewrites the claimed entry (`None` removes it). The next job has the
+    /// same destination (the fixture always uses 0), and with one slot it can only start if
+    /// the stop frees capacity in the same poll.
+    async fn assert_poll_stops_lost_job_before_next_start(
+        lose: impl FnOnce(Compaction) -> Option<Compaction>,
+    ) {
+        let mut fx = WorkerFixture::new_with_clock(
+            "worker-A",
+            Arc::new(DefaultSystemClock::new()),
+            CompactionWorkerOptions {
+                max_concurrent_compactions: 1,
+                ..CompactionWorkerOptions::default()
+            },
+        )
+        .await;
         let lost = Ulid::from_parts(1, 0);
         fx.seed_scheduled_compaction(lost, vec![SourceId::SstView(fx.l0_view.id)])
             .await;
         fx.handler.poll_and_claim().await.unwrap();
         let lost_run = fx.job_id(lost);
 
-        // Another worker completes the job while this worker stalls.
         let mut stored = StoredCompactions::try_load(fx.compactions_store.clone())
             .await
             .unwrap()
             .unwrap();
         let mut dirty = stored.prepare_dirty().unwrap();
-        let completed = dirty
-            .value
-            .get(&lost)
-            .cloned()
-            .unwrap()
-            .with_status(CompactionStatus::Completed)
-            .with_worker(Some(WorkerSpec::new("worker-B".to_string(), 0)));
-        dirty.value.insert(completed);
+        let claimed = dirty.value.get(&lost).cloned().unwrap();
+        match lose(claimed) {
+            Some(c) => dirty.value.insert(c),
+            None => dirty.value = Compactions::new(dirty.value.compactor_epoch),
+        }
         stored.update(dirty).await.unwrap();
-        // The next job gets the same destination (the fixture always uses 0).
         let next = Ulid::from_parts(2, 0);
         fx.seed_scheduled_compaction(next, vec![SourceId::SstView(fx.l0_view.id)])
             .await;
 
         fx.handler.poll_and_claim().await.unwrap();
 
-        assert_eq!(fx.executor.stopped_jobs(), vec![lost_run]);
-        assert!(!fx.handler.job_progress.contains_key(&lost));
-        assert!(fx.handler.job_progress.contains_key(&next));
+        let next_run = fx.job_id(next);
+        assert_eq!(
+            fx.executor.events(),
+            vec![
+                ExecutorEvent::Start(lost_run),
+                ExecutorEvent::Stop(lost_run),
+                ExecutorEvent::Start(next_run),
+            ]
+        );
+        assert_eq!(
+            fx.handler.job_progress.keys().copied().collect::<Vec<_>>(),
+            vec![next]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_worker_poll_stops_job_finished_under_same_worker() {
+        // The coordinator keeps the worker on terminal transitions (#2383), so only the
+        // status shows that the job is lost.
+        assert_poll_stops_lost_job_before_next_start(|c| {
+            Some(c.with_status(CompactionStatus::Completed))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_worker_poll_stops_running_job_owned_by_other_worker() {
+        assert_poll_stops_lost_job_before_next_start(|c| {
+            Some(c.with_worker(Some(WorkerSpec::new("worker-B".to_string(), 0))))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_worker_poll_stops_job_missing_from_compactions() {
+        assert_poll_stops_lost_job_before_next_start(|_| None).await;
+    }
+
+    #[tokio::test]
+    async fn test_worker_poll_does_not_reclaim_rescheduled_lost_job() {
+        // The lost job sorts first, so without the skip it would take the only slot.
+        assert_poll_stops_lost_job_before_next_start(|c| {
+            Some(c.with_status(CompactionStatus::Scheduled).with_worker(None))
+        })
+        .await;
     }
 
     #[tokio::test]
