@@ -1983,6 +1983,9 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     }
 
     /// Builds and returns a DbReader instance.
+    ///
+    /// The WAL replay during `build` is best-effort. It can miss recent writes if WAL GC deletes a
+    /// file during the build. To see every durable write, call [`DbReader::refresh`] after `build`.
     pub async fn build(self) -> Result<DbReader, crate::Error> {
         let path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
