@@ -474,8 +474,7 @@ pub struct Compaction {
     status: CompactionStatus,
     /// The output of compaction. Only valid in Compacted state
     output_ssts: Vec<SsTableHandle>,
-    /// The worker that has claimed this compaction. `None` means the
-    /// compaction is unclaimed (only valid when `status == Submitted`).
+    /// The worker that claimed this compaction. The coordinator clears it on completion or failure.
     worker: Option<WorkerSpec>,
     ctx: Option<CompactionContext>,
 }
@@ -694,6 +693,9 @@ impl Compaction {
     /// Sets the current status of this compaction.
     pub(crate) fn set_status(&mut self, status: CompactionStatus) {
         self.status = status;
+        if status.finished() {
+            self.set_worker(None);
+        }
         if status == CompactionStatus::Failed {
             self.clear_ctx();
         }
@@ -702,6 +704,11 @@ impl Compaction {
     /// Sets the current worker of this compaction.
     pub(crate) fn set_worker(&mut self, worker: Option<WorkerSpec>) {
         self.worker = worker;
+    }
+
+    pub(crate) fn is_running_on(&self, worker_id: &str) -> bool {
+        self.status() == CompactionStatus::Running
+            && self.worker().is_some_and(|w| w.worker_id == worker_id)
     }
 
     /// Returns the worker that has claimed this compaction, if any.
@@ -1415,6 +1422,21 @@ mod tests {
             CompactionSpec::new(vec![SourceId::SortedRun(1)], 1),
         )
         .with_ctx(Some(CompactionContext::new(subcompactions, Some(0))))
+    }
+
+    #[test]
+    fn test_terminal_status_clears_worker() {
+        for status in [CompactionStatus::Completed, CompactionStatus::Failed] {
+            let id = Ulid::from_parts(1, 0);
+            let spec = CompactionSpec::new(vec![SstView(id)], 0);
+            let mut job = Compaction::new(id, spec)
+                .with_status(CompactionStatus::Compacted)
+                .with_worker(Some(WorkerSpec::new("worker-A".to_string(), 1)));
+
+            job.set_status(status);
+
+            assert!(job.worker().is_none());
+        }
     }
 
     #[test]
