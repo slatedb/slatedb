@@ -323,6 +323,10 @@ impl ObjectStore for RetryingObjectStore {
         // This keeps the whole requested body in memory. SlateDB reads only
         // manifests, `.compactions` objects, and GC boundaries without a range.
         // Use range reads for large objects.
+        //
+        // Since object_store 0.13, `ObjectStoreExt::get_range` reads the
+        // body after `get_opts` returns. Buffer both range and full GETs
+        // here so that body errors stay inside the retry loop.
         (|| async {
             // Options and location must be owned per-attempt.
             let options = options.clone();
