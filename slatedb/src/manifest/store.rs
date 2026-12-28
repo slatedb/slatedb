@@ -1346,6 +1346,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_latest_manifest_retries_body_failures() {
+        let base = Arc::new(InMemory::new());
+        let core = ManifestCore::new();
+        StoredManifest::create_new_db(
+            Arc::new(ManifestStore::new(&Path::from(ROOT), base.clone())),
+            core.clone(),
+            Arc::new(DefaultSystemClock::new()),
+        )
+        .await
+        .unwrap();
+        let flaky = Arc::new(
+            FlakyObjectStore::new(base, 0)
+                .with_get_body_failures(1)
+                .with_truncated_get_bodies(1),
+        );
+        let retrying = Arc::new(RetryingObjectStore::new(
+            flaky,
+            Arc::new(DbRand::default()),
+            Arc::new(DefaultSystemClock::new()),
+            None,
+        ));
+        let ms = ManifestStore::new(&Path::from(ROOT), retrying);
+
+        let latest = ms.read_latest_manifest().await.unwrap();
+
+        assert_eq!(latest.manifest, super::super::Manifest::initial(core));
+    }
+
+    #[tokio::test]
     async fn test_list_manifests_unbounded() {
         let ms = new_memory_manifest_store();
         let state = ManifestCore::new();

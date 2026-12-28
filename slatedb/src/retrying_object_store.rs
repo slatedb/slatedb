@@ -316,31 +316,37 @@ impl ObjectStore for RetryingObjectStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        // For range reads, drain the body inside the retry closure so a
-        // transient mid-stream error retries the entire range. Pre-0.13
-        // SlateDB explicitly overrode `ObjectStore::get_range`, which
-        // returned `Bytes` and therefore retried the whole read; in 0.13
-        // `get_range` lives on `ObjectStoreExt` and reads the body after
-        // `get_opts` returns, so without this buffering the body bytes
-        // would fall outside the retry loop.
+        // Read the body inside the retry closure, so that a body error retries
+        // the whole read. Callers read the body after `get_opts` returns, which
+        // is outside the retry loop.
+        //
+        // This keeps the whole requested body in memory. SlateDB reads only
+        // manifests, `.compactions` objects, and GC boundaries without a range.
+        // Use range reads for large objects.
+        //
+        // Since object_store 0.13, `ObjectStoreExt::get_range` reads the
+        // body after `get_opts` returns. Buffer both range and full GETs
+        // here so that body errors stay inside the retry loop.
         (|| async {
             // Options and location must be owned per-attempt.
             let options = options.clone();
             let options_range = options.range.clone();
+            let is_head = options.head;
             let result = self.inner.get_opts(location, options).await?;
-            let meta = result.meta.clone();
-            let file_size = meta.size;
 
-            if options_range.is_none() {
-                // No range requested — don't buffer the body. The buffer size
-                // can't be validated without buffering.
+            if is_head {
+                // A HEAD has no body, so the size check below would fail.
                 return Ok(result);
             }
 
-            // Range read: buffer the body and validate against the expected
-            // size (requested range truncated at file size).
-            let expected_len =
-                Self::expected_range_len(&options_range.expect("range is set"), file_size);
+            let meta = result.meta.clone();
+            let file_size = meta.size;
+
+            // Buffer the body and validate against the expected size (requested
+            // range truncated at file size, or the whole file without a range).
+            let expected_len = options_range.map_or(file_size, |range| {
+                Self::expected_range_len(&range, file_size)
+            });
             let range = result.range.clone();
             let attributes = result.attributes.clone();
             let extensions = result.extensions.clone();
@@ -352,8 +358,7 @@ impl ObjectStore for RetryingObjectStore {
                     store: "retrying_object_store",
                     source: format!(
                         "Size check failed: {bytes_len} bytes read, but expected \
-                         {expected_len} bytes (requested range truncated at file \
-                         size {file_size})"
+                         {expected_len} bytes (file size {file_size})"
                     )
                     .into(),
                 });
@@ -650,7 +655,10 @@ mod tests {
     use futures::TryStreamExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+    use object_store::{
+        Attribute, Attributes, GetOptions, GetResult, ObjectStore, ObjectStoreExt, PutMode,
+        PutOptions, PutPayload,
+    };
     use slatedb_common::clock::{DefaultSystemClock, SystemClock};
     use slatedb_common::retry::NonRetryable;
     use slatedb_common::DbRand;
@@ -1309,7 +1317,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_put_opts_preserves_user_attributes() {
-        use object_store::{Attribute, Attributes, GetOptions};
         use std::borrow::Cow;
 
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1426,6 +1433,182 @@ mod tests {
         assert_eq!(bytes, Bytes::from_static(b"hello"));
         // 1 truncated attempt + 1 successful retry
         assert_eq!(flaky.get_range_attempts(), 2);
+    }
+
+    async fn put_bytes(inner: &Arc<dyn ObjectStore>, bytes: &'static [u8]) -> Path {
+        let path = Path::from("/data/obj");
+        inner
+            .put(&path, PutPayload::from_bytes(Bytes::from_static(bytes)))
+            .await
+            .unwrap();
+        path
+    }
+
+    #[rstest::rstest]
+    #[case::no_failure(b"hello world", 0, 0)]
+    #[case::empty_object(b"", 0, 0)]
+    #[case::body_errors(b"hello world", 2, 0)]
+    #[case::truncated_bodies(b"hello world", 0, 2)]
+    #[case::body_error_then_truncated_body(b"hello world", 1, 1)]
+    #[tokio::test]
+    async fn test_get_without_range_retries_body_failures(
+        #[case] expected: &'static [u8],
+        #[case] body_errors: usize,
+        #[case] truncated_bodies: usize,
+    ) {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = put_bytes(&inner, expected).await;
+        let flaky = Arc::new(
+            FlakyObjectStore::new(inner, 0)
+                .with_get_body_failures(body_errors)
+                .with_truncated_get_bodies(truncated_bodies),
+        );
+        let retrying = RetryingObjectStore::new(flaky.clone(), test_rand(), test_clock(), Some(2));
+
+        let result = retrying.get(&path).await.unwrap();
+
+        assert_eq!(result.bytes().await.unwrap(), expected);
+        assert_eq!(flaky.get_attempts(), body_errors + truncated_bodies + 1);
+    }
+
+    #[rstest::rstest]
+    #[case::body_errors(usize::MAX, 0, "injected body error")]
+    #[case::truncated_bodies(0, usize::MAX, "Size check failed")]
+    #[tokio::test]
+    async fn test_get_without_range_body_failures_respect_max_retries(
+        #[case] body_errors: usize,
+        #[case] truncated_bodies: usize,
+        #[case] expected_error: &str,
+    ) {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = put_bytes(&inner, b"hello world").await;
+        let flaky = Arc::new(
+            FlakyObjectStore::new(inner, 0)
+                .with_get_body_failures(body_errors)
+                .with_truncated_get_bodies(truncated_bodies),
+        );
+        let retrying = RetryingObjectStore::new(flaky.clone(), test_rand(), test_clock(), Some(2));
+
+        let err = retrying
+            .get(&path)
+            .await
+            .expect_err("bounded retries should exhaust and surface the body failure");
+
+        assert!(err.to_string().contains(expected_error), "{err}");
+        // 1 initial attempt + 2 retries
+        assert_eq!(flaky.get_attempts(), 3);
+    }
+
+    /// Starts a GET whose first body fails. Changes the object to `replacement`, or
+    /// deletes it, before the retry.
+    async fn get_with_change_before_retry(
+        replacement: Option<&'static [u8]>,
+    ) -> (
+        object_store::Result<GetResult>,
+        Arc<FlakyObjectStore>,
+        Arc<dyn ObjectStore>,
+    ) {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = put_bytes(&inner, b"9").await;
+        let flaky = Arc::new(FlakyObjectStore::new(inner.clone(), 0).with_get_body_failures(1));
+        let clock = Arc::new(MockSystemClock::new());
+        let retrying = RetryingObjectStore::new(flaky.clone(), test_rand(), clock.clone(), None);
+
+        let handle = tokio::spawn({
+            let path = path.clone();
+            async move { retrying.get(&path).await }
+        });
+        // The retry waits for the mock clock, so the change always occurs before it.
+        while flaky.get_attempts() == 0 {
+            tokio::task::yield_now().await;
+        }
+        match replacement {
+            Some(bytes) => {
+                put_bytes(&inner, bytes).await;
+            }
+            None => inner.delete(&path).await.unwrap(),
+        }
+        assert_eq!(flaky.get_attempts(), 1);
+        clock.advance(Duration::from_millis(200)).await;
+
+        // A second retry would wait for the mock clock forever.
+        let result = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("one retry should be enough")
+            .unwrap();
+        (result, flaky, inner)
+    }
+
+    #[tokio::test]
+    async fn test_get_without_range_uses_body_and_metadata_from_same_attempt() {
+        // The size changes too, so the size from the first attempt would be wrong.
+        let (result, flaky, inner) = get_with_change_before_retry(Some(b"10")).await;
+
+        let result = result.expect("the retry should read the new object");
+        let current = inner.head(&result.meta.location).await.unwrap();
+        assert_eq!(result.meta, current);
+        assert_eq!(result.range, 0..2);
+        assert_eq!(result.bytes().await.unwrap(), Bytes::from_static(b"10"));
+        assert_eq!(flaky.get_attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_get_without_range_returns_not_found_when_deleted_before_retry() {
+        let (result, flaky, _) = get_with_change_before_retry(None).await;
+
+        assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+        assert_eq!(flaky.get_attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_get_without_range_preserves_result_fields() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/data/obj");
+        let attributes = Attributes::from_iter([(Attribute::ContentType, "text/plain")]);
+        inner
+            .put_opts(
+                &path,
+                PutPayload::from_bytes(Bytes::from_static(b"hello world")),
+                PutOptions::from(attributes.clone()),
+            )
+            .await
+            .unwrap();
+        let marking: Arc<dyn ObjectStore> = Arc::new(ExtensionObjectStore::new(inner));
+        let retrying = RetryingObjectStore::new(marking, test_rand(), test_clock(), None);
+
+        let result = retrying.get(&path).await.unwrap();
+
+        assert!(result.extensions.get::<ExtensionMarker>().is_some());
+        assert_eq!(result.attributes, attributes);
+        assert_eq!(result.range, 0..11);
+        assert_eq!(
+            result.bytes().await.unwrap(),
+            Bytes::from_static(b"hello world")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_head_does_not_check_body_length() {
+        // A HEAD reports the object's size but has no body.
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = put_bytes(&inner, b"hello world").await;
+        let flaky = Arc::new(FlakyObjectStore::new(inner, 0));
+        let retrying = RetryingObjectStore::new(flaky.clone(), test_rand(), test_clock(), Some(1));
+
+        for range in [None, Some((0..5).into())] {
+            let options = GetOptions {
+                head: true,
+                range,
+                ..GetOptions::default()
+            };
+            let result = retrying
+                .get_opts(&path, options)
+                .await
+                .expect("head should succeed");
+            assert_eq!(result.meta.size, 11);
+        }
+
+        assert_eq!(flaky.head_attempts(), 2);
     }
 
     #[tokio::test]
