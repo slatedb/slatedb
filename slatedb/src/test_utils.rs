@@ -708,6 +708,11 @@ pub(crate) struct FlakyObjectStore {
     truncate_get_range_count: AtomicUsize,
     // Get: return NotFound on the next N GETs
     fail_first_get_not_found: AtomicUsize,
+    // Get without a range: the body fails partway through on first N attempts
+    fail_first_get_body: AtomicUsize,
+    // Get without a range: the body ends early, without an error, on first N attempts
+    truncate_first_get_body: AtomicUsize,
+    get_attempts: AtomicUsize,
 }
 
 impl FlakyObjectStore {
@@ -735,6 +740,9 @@ impl FlakyObjectStore {
             truncate_get_range_bytes: AtomicUsize::new(0),
             truncate_get_range_count: AtomicUsize::new(0),
             fail_first_get_not_found: AtomicUsize::new(0),
+            fail_first_get_body: AtomicUsize::new(0),
+            truncate_first_get_body: AtomicUsize::new(0),
+            get_attempts: AtomicUsize::new(0),
         }
     }
 
@@ -842,6 +850,23 @@ impl FlakyObjectStore {
         self.get_range_attempts.load(Ordering::SeqCst)
     }
 
+    /// The first `n` GETs without a range return `Ok`, but their body fails partway through.
+    pub(crate) fn with_get_body_failures(self, n: usize) -> Self {
+        self.fail_first_get_body.store(n, Ordering::SeqCst);
+        self
+    }
+
+    /// The first `n` GETs without a range return a body that ends early without an error.
+    pub(crate) fn with_truncated_get_bodies(self, n: usize) -> Self {
+        self.truncate_first_get_body.store(n, Ordering::SeqCst);
+        self
+    }
+
+    /// Number of GETs without a range. Does not count HEADs.
+    pub(crate) fn get_attempts(&self) -> usize {
+        self.get_attempts.load(Ordering::SeqCst)
+    }
+
     /// Inject a failure after `fail_after` successful items in the stream.
     ///
     /// ## Args
@@ -920,6 +945,11 @@ impl ObjectStore for FlakyObjectStore {
                     )),
                 });
             }
+            // `InMemory` returns the body for a HEAD. Drop it, because a real
+            // object store returns only the metadata.
+            let mut result = self.inner.get_opts(location, options).await?;
+            result.payload = object_store::GetResultPayload::Stream(stream::empty().boxed());
+            return Ok(result);
         } else if options.range.is_some() {
             self.get_range_attempts.fetch_add(1, Ordering::SeqCst);
             let should_fail = self
@@ -965,6 +995,39 @@ impl ObjectStore for FlakyObjectStore {
                     payload: object_store::GetResultPayload::Stream(
                         stream::once(async { Ok(truncated) }).boxed(),
                     ),
+                    meta,
+                    range,
+                    attributes,
+                    extensions,
+                });
+            }
+        } else {
+            self.get_attempts.fetch_add(1, Ordering::SeqCst);
+            let take_one = |remaining: &AtomicUsize| {
+                remaining
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                    .is_ok()
+            };
+            let should_fail = take_one(&self.fail_first_get_body);
+            if should_fail || take_one(&self.truncate_first_get_body) {
+                let mut result = self.inner.get_opts(location, options).await?;
+                let meta = result.meta.clone();
+                let range = result.range.clone();
+                let attributes = std::mem::take(&mut result.attributes);
+                let extensions = std::mem::take(&mut result.extensions);
+                let body = result.bytes().await?;
+                let mut chunks = vec![Ok(body.slice(..body.len() / 2))];
+                if should_fail {
+                    chunks.push(Err(object_store::Error::Generic {
+                        store: "flaky_get_body",
+                        source: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "injected body error",
+                        )),
+                    }));
+                }
+                return Ok(GetResult {
+                    payload: object_store::GetResultPayload::Stream(stream::iter(chunks).boxed()),
                     meta,
                     range,
                     attributes,

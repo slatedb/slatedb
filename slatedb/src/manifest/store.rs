@@ -419,46 +419,6 @@ impl StoredManifest {
             .await?)
     }
 
-    /// Replace an existing checkpoint with a new checkpoint. If the old checkpoint
-    /// is missing, the new checkpoint will still be added. This helps avoid
-    /// issuing two manifest updates when creating a new checkpoint.
-    pub(crate) async fn replace_checkpoint(
-        &mut self,
-        old_checkpoint_id: Uuid,
-        new_checkpoint_id: Uuid,
-        new_checkpoint_options: &CheckpointOptions,
-    ) -> Result<Checkpoint, SlateDBError> {
-        let clock = Arc::clone(&self.clock);
-        self.inner
-            .maybe_apply_update(|sr| {
-                let mut new_val = sr.object().clone();
-                // compute new checkpoint
-                let checkpoint = Self::new_checkpoint(
-                    &new_val,
-                    sr.id().into(),
-                    clock.as_ref(),
-                    new_checkpoint_id,
-                    new_checkpoint_options,
-                )?;
-                new_val
-                    .core
-                    .checkpoints
-                    .retain(|cp| cp.id != old_checkpoint_id);
-                new_val.core.checkpoints.push(checkpoint);
-                let mut dirty = sr.prepare_dirty()?;
-                dirty.value = new_val;
-                let result: Result<Option<DirtyObject<Manifest>>, SlateDBError> = Ok(Some(dirty));
-                result
-            })
-            .await?;
-        let new_checkpoint = self
-            .db_state()
-            .find_checkpoint(new_checkpoint_id)
-            .expect("update applied but checkpoint not found")
-            .clone();
-        Ok(new_checkpoint)
-    }
-
     pub(crate) async fn refresh_checkpoint(
         &mut self,
         checkpoint_id: Uuid,
@@ -1346,6 +1306,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_latest_manifest_retries_body_failures() {
+        let base = Arc::new(InMemory::new());
+        let core = ManifestCore::new();
+        StoredManifest::create_new_db(
+            Arc::new(ManifestStore::new(&Path::from(ROOT), base.clone())),
+            core.clone(),
+            Arc::new(DefaultSystemClock::new()),
+        )
+        .await
+        .unwrap();
+        let flaky = Arc::new(
+            FlakyObjectStore::new(base, 0)
+                .with_get_body_failures(1)
+                .with_truncated_get_bodies(1),
+        );
+        let retrying = Arc::new(RetryingObjectStore::new(
+            flaky,
+            Arc::new(DbRand::default()),
+            Arc::new(DefaultSystemClock::new()),
+            None,
+        ));
+        let ms = ManifestStore::new(&Path::from(ROOT), retrying);
+
+        let latest = ms.read_latest_manifest().await.unwrap();
+
+        assert_eq!(latest.manifest, super::super::Manifest::initial(core));
+    }
+
+    #[tokio::test]
     async fn test_list_manifests_unbounded() {
         let ms = new_memory_manifest_store();
         let state = ManifestCore::new();
@@ -1728,67 +1717,6 @@ mod tests {
         } else {
             panic!("Unexpected result {result:?}")
         }
-    }
-
-    #[tokio::test]
-    async fn should_replace_checkpoint() {
-        let ms = new_memory_manifest_store();
-        let state = ManifestCore::new();
-        let mut sm = StoredManifest::create_new_db(
-            ms.clone(),
-            state.clone(),
-            Arc::new(DefaultSystemClock::new()),
-        )
-        .await
-        .unwrap();
-
-        let checkpoint = sm
-            .write_checkpoint(uuid::Uuid::new_v4(), &CheckpointOptions::default())
-            .await
-            .unwrap();
-
-        let replaced_checkpoint = sm
-            .replace_checkpoint(
-                checkpoint.id,
-                uuid::Uuid::new_v4(),
-                &CheckpointOptions::default(),
-            )
-            .await
-            .unwrap();
-        assert_ne!(checkpoint.id, replaced_checkpoint.id);
-        assert_eq!(None, sm.manifest().core.find_checkpoint(checkpoint.id));
-        assert_eq!(
-            Some(&replaced_checkpoint),
-            sm.manifest().core.find_checkpoint(replaced_checkpoint.id),
-        );
-    }
-
-    #[tokio::test]
-    async fn should_ignore_missing_checkpoint_if_replacing() {
-        let ms = new_memory_manifest_store();
-        let state = ManifestCore::new();
-        let mut sm = StoredManifest::create_new_db(
-            ms.clone(),
-            state.clone(),
-            Arc::new(DefaultSystemClock::new()),
-        )
-        .await
-        .unwrap();
-
-        let missing_checkpoint_id = uuid::Uuid::new_v4();
-        let replaced_checkpoint = sm
-            .replace_checkpoint(
-                uuid::Uuid::new_v4(),
-                missing_checkpoint_id,
-                &CheckpointOptions::default(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            Some(&replaced_checkpoint),
-            sm.manifest().core.find_checkpoint(replaced_checkpoint.id),
-        );
     }
 
     #[tokio::test]
