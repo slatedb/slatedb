@@ -1328,6 +1328,7 @@ fn slatedb_io_error() -> SlateDBError {
 mod tests {
     use crate::config::TracingOptions;
     use crate::db_cache::CacheKind;
+    use crate::db_cache::NoDbCache;
     use crate::read_trace::{ReadTrace, SstTraceLevel};
     use crate::types::KeyValue;
     use bytes::Bytes;
@@ -2249,7 +2250,7 @@ mod tests {
                     .unwrap();
 
                 let meta_cache = Arc::new(TestCache::new());
-                let cache: Option<Arc<SplitCache>> = if cache_enabled {
+                let cache: Option<Arc<SplitCache<NoDbCache, TestCache>>> = if cache_enabled {
                     Some(Arc::new(
                         SplitCache::new().with_meta_cache(Some(meta_cache)),
                     ))
@@ -2348,7 +2349,7 @@ mod tests {
 
     struct ReadBlocksSpanTest {
         writer: TableStore,
-        reader: TableStore<SplitCache>,
+        reader: TableStore<SplitCache<TestCache, NoDbCache>>,
         block_cache: Arc<TestCache>,
         handle: SsTableHandle,
         index: Arc<SsTableIndexOwned>,

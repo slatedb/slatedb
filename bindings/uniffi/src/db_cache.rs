@@ -1,8 +1,5 @@
 use crate::error::Error;
-use async_trait::async_trait;
-use slatedb::db_cache::{
-    foyer, moka, CacheFetch, CacheKind, CacheLoader, CachedEntry, CachedKey, SplitCache,
-};
+use slatedb::db_cache::{foyer, moka, DefaultDbCache, SplitCache};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,47 +43,34 @@ pub struct DbCache {
     pub(crate) inner: Arc<CacheImpl>,
 }
 
-/// Concrete wrapper around a dynamic [`slatedb::db_cache::DbCache`] so the bindings'
-/// builders and handles use a single cache type parameter.
-pub(crate) struct CacheImpl(pub(crate) Arc<dyn slatedb::db_cache::DbCache>);
-
-#[async_trait]
-impl slatedb::db_cache::DbCache for CacheImpl {
-    async fn get(
-        &self,
-        kind: CacheKind,
-        key: &CachedKey,
-    ) -> Result<Option<CachedEntry>, slatedb::Error> {
-        self.0.get(kind, key).await
+slatedb::db_cache_enum! {
+    /// A cache that a bindings user creates directly. A split cache holds only these caches.
+    pub(crate) enum LeafCache {
+        Foyer(foyer::FoyerCache),
+        Moka(moka::MokaCache),
     }
+}
 
-    async fn insert(&self, key: CachedKey, value: CachedEntry) {
-        self.0.insert(key, value).await
+slatedb::db_cache_enum! {
+    /// The cache kinds that the bindings can use. The builders use one type for all of them.
+    pub(crate) enum CacheImpl {
+        /// The default cache of a builder.
+        Default(Arc<DefaultDbCache>),
+        Leaf(Arc<LeafCache>),
+        Split(SplitCache<LeafCache, LeafCache>),
     }
+}
 
-    async fn remove(&self, key: &CachedKey) {
-        self.0.remove(key).await
-    }
-
-    fn entry_count(&self) -> u64 {
-        self.0.entry_count()
-    }
-
-    async fn close(&self) -> Result<(), slatedb::Error> {
-        self.0.close().await
-    }
-
-    async fn flush_scope(&self, db_cache_id: u64) -> Result<(), slatedb::Error> {
-        self.0.flush_scope(db_cache_id).await
-    }
-
-    async fn fetch(
-        &self,
-        kind: CacheKind,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, slatedb::Error> {
-        self.0.fetch(kind, key, loader).await
+impl DbCache {
+    /// Returns this cache as the `role` half of a split cache. Only a Foyer or Moka cache can be
+    /// a half.
+    fn leaf(&self, role: &str) -> Result<Arc<LeafCache>, Error> {
+        match self.inner.as_ref() {
+            CacheImpl::Leaf(leaf) => Ok(leaf.clone()),
+            CacheImpl::Default(_) | CacheImpl::Split(_) => Err(Error::Invalid {
+                message: format!("the {role} cache of a split cache must be a Foyer or Moka cache"),
+            }),
+        }
     }
 }
 
@@ -96,8 +80,8 @@ impl DbCache {
     #[uniffi::constructor]
     pub fn new_foyer_cache(options: FoyerCacheOptions) -> Result<Arc<Self>, Error> {
         Ok(Arc::new(Self {
-            inner: Arc::new(CacheImpl(Arc::new(foyer::FoyerCache::new_with_opts(
-                options.into(),
+            inner: Arc::new(CacheImpl::Leaf(Arc::new(LeafCache::Foyer(
+                foyer::FoyerCache::new_with_opts(options.into()),
             )))),
         }))
     }
@@ -106,24 +90,48 @@ impl DbCache {
     #[uniffi::constructor]
     pub fn new_moka_cache(options: MokaCacheOptions) -> Result<Arc<Self>, Error> {
         Ok(Arc::new(Self {
-            inner: Arc::new(CacheImpl(Arc::new(moka::MokaCache::new_with_opts(
-                options.into(),
+            inner: Arc::new(CacheImpl::Leaf(Arc::new(LeafCache::Moka(
+                moka::MokaCache::new_with_opts(options.into()),
             )))),
         }))
     }
 
     /// Creates a new split cache with separate block and metadata capacities.
+    ///
+    /// Each half must be a Foyer or Moka cache. A split cache cannot hold another split cache.
     #[uniffi::constructor]
     pub fn new_split_cache(
         block_cache: Arc<Self>,
         meta_cache: Arc<Self>,
     ) -> Result<Arc<Self>, Error> {
-        let inner = Arc::new(CacheImpl(Arc::new(
+        let inner = Arc::new(CacheImpl::Split(
             SplitCache::new()
-                .with_block_cache(Some(block_cache.inner.0.clone()))
-                .with_meta_cache(Some(meta_cache.inner.0.clone()))
+                .with_block_cache(Some(block_cache.leaf("block")?))
+                .with_meta_cache(Some(meta_cache.leaf("meta")?))
                 .build(),
-        )));
+        ));
         Ok(Arc::new(Self { inner }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn foyer_cache() -> Arc<DbCache> {
+        DbCache::new_foyer_cache(FoyerCacheOptions {
+            max_capacity: 1 << 20,
+            shards: 1,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn split_cache_rejects_a_split_half() {
+        let split = DbCache::new_split_cache(foyer_cache(), foyer_cache()).unwrap();
+        let block = DbCache::new_split_cache(split.clone(), foyer_cache());
+        assert!(matches!(block, Err(Error::Invalid { .. })));
+        let meta = DbCache::new_split_cache(foyer_cache(), split);
+        assert!(matches!(meta, Err(Error::Invalid { .. })));
     }
 }

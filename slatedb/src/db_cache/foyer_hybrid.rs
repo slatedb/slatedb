@@ -63,7 +63,6 @@ use crate::{
     error::SlateDBError,
     utils::format_bytes_si,
 };
-use async_trait::async_trait;
 use log::info;
 use std::sync::Arc;
 
@@ -77,7 +76,6 @@ impl FoyerHybridCache {
     }
 }
 
-#[async_trait]
 impl DbCache for FoyerHybridCache {
     async fn get(
         &self,

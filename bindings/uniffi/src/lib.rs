@@ -54,7 +54,7 @@ pub(crate) fn core_db_builder(
     object_store: std::sync::Arc<dyn slatedb::object_store::ObjectStore>,
 ) -> CoreDbBuilder {
     slatedb::Db::builder(path, object_store)
-        .map_db_cache(|cache| std::sync::Arc::new(db_cache::CacheImpl(cache)))
+        .map_db_cache(|cache| std::sync::Arc::new(db_cache::CacheImpl::Default(cache)))
 }
 
 /// Returns a core reader builder that uses the bindings' cache type.
@@ -63,7 +63,7 @@ pub(crate) fn core_db_reader_builder(
     object_store: std::sync::Arc<dyn slatedb::object_store::ObjectStore>,
 ) -> CoreDbReaderBuilder {
     slatedb::DbReader::builder(path, object_store)
-        .map_db_cache(|cache| std::sync::Arc::new(db_cache::CacheImpl(cache)))
+        .map_db_cache(|cache| std::sync::Arc::new(db_cache::CacheImpl::Default(cache)))
 }
 
 pub use admin::Admin;

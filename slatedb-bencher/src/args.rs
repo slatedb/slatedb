@@ -13,7 +13,7 @@ use slatedb::{
     db_cache::{
         foyer::{FoyerCache, FoyerCacheOptions},
         foyer_hybrid::FoyerHybridCache,
-        CachedEntry, DbCache, SplitCache,
+        CachedEntry, SplitCache,
     },
     Error, IsolationLevel,
 };
@@ -147,8 +147,8 @@ pub(crate) struct DbArgs {
 }
 
 impl DbArgs {
-    /// Returns a `(Settings, Option<Arc<SplitCache>>)` struct based on DbArgs's arguments.
-    pub(crate) async fn config(&self) -> Result<(Settings, Option<Arc<SplitCache>>), Error> {
+    /// Returns the settings and the cache that the arguments select.
+    pub(crate) async fn config(&self) -> Result<(Settings, Arc<BenchDbCache>), Error> {
         let settings = if let Some(path) = &self.db_options_path {
             Settings::from_file(path)?
         } else {
@@ -159,30 +159,34 @@ impl DbArgs {
             (Some(capacity), Some(dir)) => {
                 Some(hybrid_cache(capacity, dir, self.block_cache_disk_size).await)
             }
-            (Some(capacity), None) => Some(Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
-                max_capacity: capacity,
-                ..Default::default()
-            })) as Arc<dyn DbCache>),
+            (Some(capacity), None) => Some(Arc::new(BenchCache::Foyer(FoyerCache::new_with_opts(
+                FoyerCacheOptions {
+                    max_capacity: capacity,
+                    ..Default::default()
+                },
+            )))),
             (None, _) => None,
         };
 
         // If we use unified cache, we will increase `block_cache` reference count
         let meta_cache = if self.unified_cache {
-            block_cache.as_ref().map(|cache| cache.clone())
+            block_cache.clone()
         } else {
             self.meta_cache_size.map(|capacity| {
-                Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
-                    max_capacity: capacity,
-                    ..Default::default()
-                })) as Arc<dyn DbCache>
+                Arc::new(BenchCache::Foyer(FoyerCache::new_with_opts(
+                    FoyerCacheOptions {
+                        max_capacity: capacity,
+                        ..Default::default()
+                    },
+                )))
             })
         };
-        let db_cache = Some(Arc::new(
+        let db_cache = Arc::new(
             SplitCache::new()
                 .with_block_cache(block_cache)
                 .with_meta_cache(meta_cache)
                 .build(),
-        ));
+        );
 
         Ok((settings, db_cache))
     }
@@ -190,7 +194,7 @@ impl DbArgs {
 
 /// Builds a Foyer hybrid cache with `memory_bytes` in memory and `disk_bytes`
 /// on disk in `dir`.
-async fn hybrid_cache(memory_bytes: u64, dir: &Path, disk_bytes: u64) -> Arc<dyn DbCache> {
+async fn hybrid_cache(memory_bytes: u64, dir: &Path, disk_bytes: u64) -> Arc<BenchCache> {
     info!(dir = %dir.display(), memory_bytes, disk_bytes, "using hybrid block cache");
     let device = FsDeviceBuilder::new(dir)
         .with_capacity(disk_bytes as usize)
@@ -206,7 +210,18 @@ async fn hybrid_cache(memory_bytes: u64, dir: &Path, disk_bytes: u64) -> Arc<dyn
         .build()
         .await
         .expect("failed to build hybrid block cache");
-    Arc::new(FoyerHybridCache::new_with_cache(cache))
+    Arc::new(BenchCache::Hybrid(FoyerHybridCache::new_with_cache(cache)))
+}
+
+/// The cache that the bencher passes to the database.
+pub(crate) type BenchDbCache = SplitCache<BenchCache, BenchCache>;
+
+slatedb::db_cache_enum! {
+    /// A block or metadata cache that the arguments select.
+    pub(crate) enum BenchCache {
+        Foyer(FoyerCache),
+        Hybrid(FoyerHybridCache),
+    }
 }
 
 #[derive(Args, Clone)]

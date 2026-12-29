@@ -1277,7 +1277,6 @@ mod tests {
     use crate::tablestore::TableStoreKind;
     use crate::test_utils::{assert_kv, SpanRecorder};
     use crate::types::{KeyValue, ValueDeletable};
-    use async_trait::async_trait;
     use object_store::path::Path;
     use object_store::{memory::InMemory, ObjectStore, ObjectStoreExt};
     use rstest::rstest;
@@ -3870,7 +3869,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl DbCache for PointReadCache {
         async fn get(
             &self,

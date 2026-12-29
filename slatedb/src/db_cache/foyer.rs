@@ -37,7 +37,6 @@ use crate::db_cache::{
     DEFAULT_MAX_CAPACITY,
 };
 use crate::error::SlateDBError;
-use async_trait::async_trait;
 use std::sync::Arc;
 use sysinfo::{CpuRefreshKind, System};
 
@@ -124,7 +123,6 @@ impl Default for FoyerCache {
     }
 }
 
-#[async_trait]
 impl DbCache for FoyerCache {
     async fn get(
         &self,
