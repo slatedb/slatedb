@@ -76,7 +76,6 @@ impl StoredCompactions {
     /// Load the current compactions state from the supplied compactions store. If successful,
     /// this method returns a [`Result`] with an instance of [`StoredCompactions`].
     /// If no compactions could be found, the error [`LatestTransactionalObjectVersionMissing`] is returned.
-    #[cfg(test)]
     pub(crate) async fn load(store: Arc<CompactionsStore>) -> Result<Self, SlateDBError> {
         Self::try_load(store)
             .await?

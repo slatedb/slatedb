@@ -195,11 +195,18 @@ impl CompactorStateWriter {
         )
         .await?;
         let stored_compactions =
-            match StoredCompactions::try_load(compactions_store.clone()).await? {
-                Some(compactions) => compactions,
-                None => {
-                    info!("creating new compactions file [compactor_epoch=0]");
-                    StoredCompactions::create(compactions_store.clone(), 0).await?
+            if let Some(stored) = StoredCompactions::try_load(compactions_store.clone()).await? {
+                stored
+            } else {
+                info!("creating new compactions file [compactor_epoch=0]");
+                match StoredCompactions::create(compactions_store.clone(), 0).await {
+                    Ok(stored) => stored,
+                    Err(err) if err.is_sequenced_write_conflict() => {
+                        // A retried create can land behind the GC boundary after
+                        // an Admin submission. Fence the latest version instead.
+                        StoredCompactions::load(compactions_store).await?
+                    }
+                    Err(err) => return Err(err),
                 }
             };
         let fenceable_compactions = FenceableCompactions::init_with_epoch(
@@ -418,6 +425,71 @@ mod tests {
 
         let compactions_result = first_writer.compactions.refresh().await;
         assert!(matches!(compactions_result, Err(SlateDBError::Fenced)));
+    }
+
+    #[rstest::rstest]
+    #[case::already_exists(false)]
+    #[case::behind_gc_boundary(true)]
+    #[tokio::test]
+    async fn test_compactor_startup_survives_lost_create_response(#[case] gc_first_version: bool) {
+        let path = Path::from(ROOT);
+        let inner = Arc::new(InMemory::new());
+        let manifest_store = Arc::new(ManifestStore::new(&path, inner.clone()));
+        let system_clock = Arc::new(DefaultSystemClock::new());
+        StoredManifest::create_new_db(
+            manifest_store.clone(),
+            ManifestCore::new(),
+            system_clock.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Hold the compactor's create after it has observed an empty store.
+        let gated = Arc::new(GatedObjectStore::new(inner.clone()));
+        let compactions_store = Arc::new(CompactionsStore::new(&path, gated.clone()));
+        gated.put_opts_gate.close();
+        let startup = tokio::spawn(async move {
+            CompactorStateWriter::new(
+                manifest_store,
+                compactions_store,
+                system_clock,
+                &CompactorOptions::default(),
+                Arc::new(DbRand::new(7)),
+                None,
+            )
+            .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(1),
+        )
+        .await
+        .expect("compactor did not attempt to create the first compactions file");
+
+        // Model the successful first PUT whose response was lost. Admin writes
+        // version 2 before the blocked PUT retries version 1.
+        let store = Arc::new(CompactionsStore::new(&path, inner.clone()));
+        StoredCompactions::create(store.clone(), 0).await.unwrap();
+        let admin = AdminBuilder::new(ROOT, inner).build();
+        let submitted = admin
+            .submit_compaction(CompactionSpec::new(vec![], 0))
+            .await
+            .unwrap();
+        if gc_first_version {
+            store.advance_boundary(1).await.unwrap();
+            store.delete_compactions(1).await.unwrap();
+        }
+        gated.put_opts_gate.release();
+
+        let writer = startup.await.unwrap().unwrap();
+        let latest = store.read_latest_compactions().await.unwrap();
+        assert_eq!(writer.manifest.local_epoch(), 1);
+        assert_eq!(
+            latest.compactions.compactor_epoch,
+            writer.manifest.local_epoch()
+        );
+        assert_eq!(latest.compactions.get(&submitted.id()), Some(&submitted));
+        assert_eq!(writer.state.compactions().value, latest.compactions);
     }
 
     #[test]
