@@ -1412,13 +1412,23 @@ mod tests {
 
     #[test]
     fn test_sorted_run_collect_tables_between_adjacent_keys() {
-        let sorted_run = create_sorted_run(0, &BTreeSet::from([Bytes::from_static(b"a")]));
         // No key lies between "k" and "k\0".
-        let range = (
+        let range = BytesRange::new(
             Excluded(Bytes::from_static(b"k")),
             Excluded(Bytes::from_static(b"k\0")),
         );
-        assert!(sorted_run.tables_covering_range(range).is_empty());
+        let view = create_compacted_sst_view_with_bounds;
+        for views in [
+            vec![view(b"a", None)],
+            // "k" ends one SST and starts the next SST.
+            vec![view(b"a", Some(b"k")), view(b"k", Some(b"k\0"))],
+            // The SST boundary lies between "k" and "k\0".
+            vec![view(b"a", Some(b"k")), view(b"k\0", Some(b"z"))],
+        ] {
+            let sorted_run = SortedRun::new(0, views);
+            assert!(sorted_run.tables_covering_range(range.clone()).is_empty());
+            assert!(sorted_run.into_tables_covering_range(&range).is_empty());
+        }
     }
 
     #[test]

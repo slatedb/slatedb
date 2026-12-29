@@ -142,7 +142,8 @@ impl RangeBounds<Bytes> for BytesRange {
 }
 
 impl BytesRange {
-    /// Build a `BytesRange`. Panics when the start bound does not come before the end bound.
+    /// Build a `BytesRange`. Panics when the start key is after the end key, or when the keys are
+    /// equal and a bound is `Excluded`.
     ///
     /// Ordered bounds that hold no key, such as `(Excluded("k"), Excluded("k\0"))`, do not
     /// panic. A scan over them returns no rows.
@@ -350,6 +351,17 @@ pub(crate) mod tests {
         let next = Bytes::from_static(b"a\0");
         assert!(BytesRange::try_new(Excluded(a.clone()), Excluded(next.clone())).is_none());
         assert!(BytesRange::try_new(Excluded(a), Included(next)).is_some());
+    }
+
+    #[test]
+    fn test_new_accepts_excluded_bounds_with_no_key_between() {
+        let range = BytesRange::new(
+            Excluded(Bytes::from_static(b"k")),
+            Excluded(Bytes::from_static(b"k\0")),
+        );
+        assert!(!range.non_empty());
+        assert!(!range.intersects(&BytesRange::unbounded()));
+        assert_eq!(range.intersect(&BytesRange::unbounded()), None);
     }
 
     #[test]

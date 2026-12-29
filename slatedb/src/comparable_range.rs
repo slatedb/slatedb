@@ -203,7 +203,8 @@ impl RangeKey for &[u8] {
     }
 }
 
-/// Whether `start` comes before `end`. Ordered bounds can still hold no key, see
+/// Whether the bounds are in order. They are not when the start key is after the end key, or when
+/// the keys are equal and a bound is `Excluded`. Ordered bounds can still hold no key, see
 /// [`bounds_non_empty`].
 fn bounds_ordered<T: Ord>(start: &Bound<T>, end: &Bound<T>) -> bool {
     match (start, end) {
@@ -513,5 +514,26 @@ pub(crate) mod tests {
         let after_b = ComparableRange::new(Bound::Excluded(b()), Bound::Unbounded);
         let before_next = ComparableRange::new(Bound::Unbounded, Bound::Excluded(next()));
         assert_eq!(after_b.intersect(&before_next), None);
+    }
+
+    #[test]
+    fn test_is_ordered() {
+        let k = || Bytes::from_static(b"k");
+        let next = || Bytes::from_static(b"k\0");
+        // Each case is (start, end, is_ordered, non_empty).
+        let cases = vec![
+            // Only these bounds are in order and hold no key.
+            (Bound::Excluded(k()), Bound::Excluded(next()), true, false),
+            (Bound::Included(k()), Bound::Included(k()), true, true),
+            (Bound::Included(k()), Bound::Excluded(k()), false, false),
+            (Bound::Excluded(k()), Bound::Included(k()), false, false),
+            (Bound::Excluded(k()), Bound::Excluded(k()), false, false),
+            (Bound::Included(next()), Bound::Included(k()), false, false),
+        ];
+        for (start, end, is_ordered, non_empty) in cases {
+            let range = ComparableRange::new(start, end);
+            assert_eq!(range.is_ordered(), is_ordered, "{range:?}");
+            assert_eq!(range.non_empty(), non_empty, "{range:?}");
+        }
     }
 }

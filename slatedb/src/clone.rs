@@ -322,7 +322,12 @@ async fn build_source<R: RangeBounds<Bytes> + Clone>(
     let mut manifest_at_checkpoint = manifest_store.read_manifest(checkpoint.manifest_id).await?;
 
     let range: Option<BytesRange> = match (source.projection_range.clone(), projection_range) {
-        (Some(l), Some(r)) => to_byte_range(&l).intersect(&to_byte_range(r)),
+        // `None` applies no projection, so an empty intersection must stay an empty range.
+        (Some(l), Some(r)) => Some(
+            to_byte_range(&l)
+                .intersect(&to_byte_range(r))
+                .unwrap_or_else(BytesRange::new_empty),
+        ),
         (Some(l), None) => Some(to_byte_range(&l)),
         (None, Some(r)) => Some(to_byte_range(r)),
         (None, None) => None,
@@ -2329,6 +2334,57 @@ mod tests {
         let mut full_iter = clone_db.scan(..).await.unwrap();
         test_utils::assert_ranged_db_scan(&expected, .., IterationOrder::Ascending, &mut full_iter)
             .await;
+        clone_db.close().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::disjoint_ranges(
+        (Bound::Unbounded, Bound::Excluded(Bytes::from_static(b"bbb"))),
+        (Bound::Included(Bytes::from_static(b"bbb")), Bound::Unbounded),
+    )]
+    #[case::adjacent_keys(
+        // No key lies between "aaa-001" and "aaa-001\0".
+        (
+            Bound::Excluded(Bytes::from_static(b"aaa-001")),
+            Bound::Excluded(Bytes::from_static(b"aaa-001\0")),
+        ),
+        (Bound::Unbounded, Bound::Unbounded),
+    )]
+    #[tokio::test]
+    async fn should_create_empty_clone_when_projection_ranges_share_no_key(
+        #[case] source_range: (Bound<Bytes>, Bound<Bytes>),
+        #[case] clone_range: (Bound<Bytes>, Bound<Bytes>),
+        #[values(false, true)] with_segment_filter: bool,
+    ) {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let parent_path = Path::from("/tmp/test_parent_empty_projection");
+        let clone_path = Path::from("/tmp/test_clone_empty_projection");
+        let extractor = Arc::new(test_utils::FixedThreeBytePrefixExtractor);
+
+        build_segmented_parent(
+            &parent_path,
+            object_store.clone(),
+            extractor.clone(),
+            Settings::default(),
+            &segmented_table(),
+        )
+        .await;
+
+        let mut builder = crate::db::builder::CloneBuilder::new(
+            clone_path.clone(),
+            CloneSourceSpec::new(parent_path).with_projection_range(source_range),
+            object_store.clone(),
+        )
+        .with_projection_range(Some(clone_range));
+        if with_segment_filter {
+            builder = builder.with_segment_filter(|_| true);
+        }
+        builder.build().await.unwrap();
+
+        let clone_db =
+            open_segmented_clone(&clone_path, object_store, extractor, Settings::default()).await;
+        let mut iter = clone_db.scan(..).await.unwrap();
+        assert_eq!(iter.next().await.unwrap(), None);
         clone_db.close().await.unwrap();
     }
 
