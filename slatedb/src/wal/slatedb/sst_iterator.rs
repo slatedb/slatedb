@@ -68,6 +68,9 @@ pub(crate) struct WalSstIterator {
     fetch_tasks: VecDeque<FetchTask>,
     table_store: Arc<WalTableStore>,
     options: WalSstIteratorOptions,
+    /// The first error from `next`. Each later call returns it again, because the
+    /// iterator would otherwise skip the rows of the failed fetch.
+    invalidated_error: Option<SlateDBError>,
 }
 
 impl WalSstIterator {
@@ -86,6 +89,7 @@ impl WalSstIterator {
             fetch_tasks: VecDeque::new(),
             table_store,
             options,
+            invalidated_error: None,
         })
     }
 
@@ -96,8 +100,20 @@ impl WalSstIterator {
         self.do_spawn_fetches(false)
     }
 
-    /// Returns the next WAL row in ascending sequence order.
+    /// Returns the next WAL row in ascending sequence order. After an error, each
+    /// later call returns the same error.
     pub(crate) async fn next(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
+        if let Some(error) = &self.invalidated_error {
+            return Err(error.clone());
+        }
+        let result = self.next_inner().await;
+        if let Err(error) = &result {
+            self.invalidated_error = Some(error.clone());
+        }
+        result
+    }
+
+    async fn next_inner(&mut self) -> Result<Option<RowEntry>, SlateDBError> {
         loop {
             if let Some(iter) = &mut self.block_iter {
                 if let Some(row) = iter.next().await? {
@@ -189,15 +205,14 @@ impl WalSstIterator {
                 self.do_spawn_fetches(true);
             }
 
-            let fetched_blocks = match self.fetch_tasks.front_mut() {
-                Some(FetchTask::InFlight { join_handle, .. }) => Some(
-                    join_handle
-                        .await
-                        .map_err(|error| block_fetch_join_error(error, self.table.id.value()))??,
-                ),
+            // Await a mutable reference so cancellation leaves the task in the queue.
+            let fetch_result = match self.fetch_tasks.front_mut() {
+                Some(FetchTask::InFlight { join_handle, .. }) => Some(join_handle.await),
                 _ => None,
             };
-            if let Some(blocks) = fetched_blocks {
+            if let Some(result) = fetch_result {
+                // Remove the finished task before returning its error. A `JoinHandle`
+                // panics if it is polled again after it completes.
                 let buffer_guard = match self.fetch_tasks.pop_front().expect("task must exist") {
                     FetchTask::InFlight {
                         _fetch_guard: fetch_guard,
@@ -209,6 +224,8 @@ impl WalSstIterator {
                     }
                     FetchTask::Finished { .. } => unreachable!("task state changed unexpectedly"),
                 };
+                let blocks = result
+                    .map_err(|error| block_fetch_join_error(error, self.table.id.value()))??;
                 self.fetch_tasks.push_front(FetchTask::Finished {
                     blocks,
                     _buffer_guard: buffer_guard,
@@ -254,6 +271,7 @@ fn block_fetch_join_error(error: JoinError, wal_id: u64) -> SlateDBError {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::ObjectStore;
@@ -413,5 +431,73 @@ mod tests {
 
         drop(iter);
         assert!(buffer_limiter.allocate(buffer_usage, false).is_some());
+    }
+
+    #[tokio::test]
+    async fn repeats_error_after_failed_fetch() {
+        let store = test_store();
+        let rows = test_rows();
+        let table = write_test_wal(&store, 1, &rows).await;
+        let options = WalSstIteratorOptions::default();
+        let fetch_limiter = options.fetch_limiter.clone();
+        let mut iter = WalSstIterator::new(table, Arc::clone(&store), options)
+            .await
+            .unwrap();
+        store.delete_sst(1.into()).await.unwrap();
+
+        let first = iter.next().await.unwrap_err();
+        assert!(first.has_object_store_not_found());
+        assert!(iter.fetch_tasks.is_empty());
+        assert!(fetch_limiter.allocate(1, false).is_some());
+
+        // Restore the file. The iterator must not skip the failed blocks and continue.
+        write_test_wal(&store, 1, &rows).await;
+        for _ in 0..2 {
+            let next = iter.next().await.unwrap_err();
+            assert_eq!(next.to_string(), first.to_string());
+            assert!(next.has_object_store_not_found());
+        }
+    }
+
+    #[tokio::test]
+    async fn repeats_error_after_panicked_fetch_task() {
+        let store = test_store();
+        let table = write_test_wal(&store, 1, &test_rows()).await;
+        let mut iter = WalSstIterator::new(table, store, WalSstIteratorOptions::default())
+            .await
+            .unwrap();
+        let (fetch_guard, buffer_guard) = iter.allocate_fetch_resources(1, true).unwrap();
+        iter.fetch_tasks.push_back(FetchTask::InFlight {
+            join_handle: AbortOnDropHandle::new(tokio::spawn(async { panic!("injected panic") })),
+            _fetch_guard: fetch_guard,
+            _buffer_guard: buffer_guard,
+        });
+
+        for _ in 0..3 {
+            assert!(matches!(
+                iter.next().await,
+                Err(SlateDBError::BackgroundTaskPanic(name)) if name == "wal_sst_block_fetch[1]"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_fetch_task_when_next_is_cancelled() {
+        let store = test_store();
+        let rows = test_rows();
+        let table = write_test_wal(&store, 1, &rows).await;
+        let mut iter = WalSstIterator::new(table, store, WalSstIteratorOptions::default())
+            .await
+            .unwrap();
+
+        // The spawned fetch cannot run before the first poll of `next` returns.
+        assert!(iter.next().now_or_never().is_none());
+        assert_eq!(iter.fetch_tasks.len(), 1);
+
+        let mut actual = Vec::new();
+        while let Some(row) = iter.next().await.unwrap() {
+            actual.push(row);
+        }
+        assert_eq!(actual, rows);
     }
 }
