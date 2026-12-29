@@ -77,6 +77,7 @@ use crate::compactions_store::{CompactionsStore, StoredCompactions};
 use crate::compactor::stats::CompactionStats;
 use crate::compactor_state_protocols::CompactorStateWriter;
 use crate::config::CompactorOptions;
+use crate::db_cache::DefaultDbCache;
 use crate::db_state::{SortedRun, SsTableId, SsTableView};
 use crate::db_status::ClosedResultWriter;
 use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, MessageTickerDef};
@@ -445,7 +446,7 @@ impl Compactor {
                 compression_codec: worker_options.compression_codec,
                 ..self.sst_format.clone()
             };
-            let table_store = Arc::new(TableStore::new_with_fp_registry(
+            let table_store = Arc::new(TableStore::<DefaultDbCache>::new_with_fp_registry(
                 self.main_object_store.clone(),
                 sst_format,
                 PathResolver::new_with_external_ssts(self.path.clone(), external_ssts),

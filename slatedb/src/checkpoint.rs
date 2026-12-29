@@ -160,6 +160,7 @@ mod tests {
         Settings,
     };
     use crate::db::Db;
+    use crate::db_cache::DefaultDbCache;
     use crate::db_reader::{DbReader, DbReaderMode};
     use crate::db_state::{SsTableId, SsTableView};
     use crate::format::sst::SsTableFormat;
@@ -1267,7 +1268,7 @@ mod tests {
         table_id: &SsTableId,
         kv: (&Bytes, &Bytes),
     ) {
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             Arc::clone(&object_store),
             SsTableFormat::default(),
             path.clone(),

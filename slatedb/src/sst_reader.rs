@@ -101,7 +101,7 @@ impl SstReader {
                     .with_meta_cache(Some(cache)),
             )
         });
-        let table_store = Arc::new(TableStore::new_with_cache(
+        let table_store = Arc::new(TableStore::new(
             object_store,
             sst_format,
             root_path.into(),

@@ -4832,7 +4832,7 @@ mod tests {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("/tmp/test_kv_store");
         let sst_format = SsTableFormat::default();
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             sst_format,
             path.clone(),
@@ -4935,7 +4935,7 @@ mod tests {
             min_filter_keys: 10,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             sst_format,
             path,
@@ -5139,7 +5139,7 @@ mod tests {
             min_filter_keys: 10,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             sst_format,
             path,
@@ -9463,7 +9463,7 @@ mod tests {
 
         // Build a read-only TableStore sharing the same underlying object store
         // and assert that the referenced L0 SST still exists.
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             SsTableFormat::default(),
             path.clone(),

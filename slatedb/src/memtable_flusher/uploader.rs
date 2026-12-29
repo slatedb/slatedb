@@ -425,7 +425,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let table_store = Arc::new(TableStore::new_with_cache_and_fp_registry(
+        let table_store = Arc::new(TableStore::new_with_fp_registry(
             Arc::clone(&object_store),
             SsTableFormat::default(),
             PathResolver::from_root(Path::from(path)),

@@ -484,6 +484,7 @@ mod tests {
     use crate::block_cache_policy::BlockCachePolicy;
     use crate::block_iterator::{BlockIteratorLatest, BlockLike};
     use crate::bytes_range::BytesRange;
+    use crate::db_cache::DefaultDbCache;
     use crate::db_state::{SsTableId, SsTableView};
     use crate::filter_policy::{BloomFilterPolicy, FilterQuery};
     use crate::flatbuffer_types::{SsTableIndex, SsTableIndexArgs};
@@ -585,7 +586,7 @@ mod tests {
         };
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             format.clone(),
             root_path.clone(),
@@ -701,7 +702,7 @@ mod tests {
             block_size: 32,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -758,7 +759,7 @@ mod tests {
             block_size: 32,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format.clone(),
             root_path,
@@ -1072,7 +1073,7 @@ mod tests {
             block_size: 64,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format.clone(),
             Path::from(""),
@@ -1278,7 +1279,7 @@ mod tests {
     ) {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format.clone(),
             root_path,
@@ -1373,7 +1374,7 @@ mod tests {
             compression_codec: compression,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -1463,7 +1464,7 @@ mod tests {
             compression_codec: compression,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             format,
             root_path.clone(),
@@ -1492,7 +1493,7 @@ mod tests {
             compression_codec: dummy_codec,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -1573,7 +1574,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format.clone(),
             root_path,
@@ -1627,7 +1628,7 @@ mod tests {
             ..SsTableFormat::default()
         };
 
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -1709,7 +1710,7 @@ mod tests {
             ..SsTableFormat::default()
         };
 
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format.clone(),
             root_path,
@@ -1766,7 +1767,7 @@ mod tests {
             block_size: 1024,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -1891,7 +1892,7 @@ mod tests {
             block_transformer: Some(transformer.clone()),
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -1969,7 +1970,7 @@ mod tests {
             compression_codec: compression,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2072,7 +2073,7 @@ mod tests {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format.clone(),
             root_path,
@@ -2146,7 +2147,7 @@ mod tests {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format.clone(),
             root_path,
@@ -2217,7 +2218,7 @@ mod tests {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2326,7 +2327,7 @@ mod tests {
             compression_codec: compression,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2370,7 +2371,7 @@ mod tests {
             block_transformer: Some(transformer),
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2417,7 +2418,7 @@ mod tests {
             block_size: 32,
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2516,7 +2517,7 @@ mod tests {
             filter_policies: vec![policy1.clone(), policy2.clone()],
             ..SsTableFormat::default()
         };
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             format,
             root_path.clone(),
@@ -2580,7 +2581,7 @@ mod tests {
             filter_policies: vec![policy1.clone()],
             ..SsTableFormat::default()
         };
-        let store_partial = TableStore::new(
+        let store_partial = TableStore::<DefaultDbCache>::new(
             object_store,
             format_partial,
             root_path,

@@ -1306,7 +1306,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -1570,7 +1570,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             format.clone(),
             root_path.clone(),
@@ -1599,7 +1599,7 @@ mod tests {
 
         let meta_cache = Arc::new(TestCache::new());
         let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
-        let reader = Arc::new(TableStore::new_with_cache(
+        let reader = Arc::new(TableStore::new(
             object_store,
             format,
             root_path,
@@ -1663,7 +1663,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<DefaultDbCache>::new(
             object_store.clone(),
             format.clone(),
             root_path.clone(),
@@ -1692,7 +1692,7 @@ mod tests {
 
         let meta_cache = Arc::new(TestCache::new());
         let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
-        let reader = Arc::new(TableStore::new_with_cache(
+        let reader = Arc::new(TableStore::new(
             object_store,
             format,
             root_path,
@@ -1801,7 +1801,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -1996,7 +1996,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             Path::from(""),
@@ -2229,7 +2229,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -2428,7 +2428,7 @@ mod tests {
                 .with_block_cache(Some(block_cache.clone()))
                 .with_meta_cache(Some(meta_cache)),
         );
-        let table_store = Arc::new(TableStore::new_with_cache(
+        let table_store = Arc::new(TableStore::new(
             object_store,
             format,
             root_path.clone(),
@@ -2657,7 +2657,7 @@ mod tests {
             min_filter_keys: 1000,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2726,7 +2726,7 @@ mod tests {
             min_filter_keys: 1000,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2808,7 +2808,7 @@ mod tests {
             min_filter_keys: 1000,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2867,7 +2867,7 @@ mod tests {
             min_filter_keys: 1000,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -2932,7 +2932,7 @@ mod tests {
             min_filter_keys: 100,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -3085,7 +3085,7 @@ mod tests {
             min_filter_keys: 100,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -3168,7 +3168,7 @@ mod tests {
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -3270,7 +3270,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -3355,7 +3355,7 @@ mod tests {
     #[tokio::test]
     async fn test_next_iter_prefetch_task_cancelled() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             SsTableFormat::default(),
             Path::from(""),
@@ -3824,7 +3824,7 @@ mod tests {
             filter_policies: vec![Arc::new(RangeCapablePolicy)],
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,
@@ -3924,7 +3924,7 @@ mod tests {
     ) {
         let cache = point_read_cache();
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let table_store = Arc::new(TableStore::new_with_cache(
+        let table_store = Arc::new(TableStore::new(
             object_store.clone(),
             SsTableFormat::default(),
             Path::from("point-inline"),
@@ -4133,7 +4133,7 @@ mod tests {
     async fn point_inline_reads_all_versions_after_cancelled_next() {
         use std::sync::atomic::Ordering::SeqCst;
         let cache = point_read_cache();
-        let store = Arc::new(TableStore::new_with_cache(
+        let store = Arc::new(TableStore::new(
             Arc::new(InMemory::new()),
             SsTableFormat {
                 block_size: 128,
@@ -4253,7 +4253,7 @@ mod tests {
             filter_policies: vec![Arc::new(RangeCapablePolicy)],
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path,

@@ -667,7 +667,7 @@ impl<P: Into<Path>, C: DbCache> DbBuilder<P, C> {
                 db_cache.owner,
             ))
         });
-        let table_store = Arc::new(TableStore::new_with_cache_and_fp_registry(
+        let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_main_object_store.clone(),
             sst_format.clone(),
             path_resolver.clone(),
@@ -813,7 +813,7 @@ impl<P: Into<Path>, C: DbCache> DbBuilder<P, C> {
                 ObjectStoreComponent::Compactor,
                 ObjectStoreType::Main,
             );
-            let compactor_table_store = Arc::new(TableStore::new_with_cache_and_fp_registry(
+            let compactor_table_store = Arc::new(TableStore::new_with_fp_registry(
                 compactor_main_object_store,
                 sst_format.clone(),
                 path_resolver.clone(),
@@ -1759,7 +1759,7 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
                 None => HashMap::new(),
             };
         let path_resolver = PathResolver::new_with_external_ssts(path, external_ssts);
-        let table_store = Arc::new(TableStore::new_with_fp_registry(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new_with_fp_registry(
             retrying_main_object_store,
             SsTableFormat {
                 filter_policies: self.filter_policies.clone(),
@@ -2152,7 +2152,7 @@ impl<P: Into<Path>, C: DbCache> DbReaderBuilder<P, C> {
         };
         let path_resolver = PathResolver::new_with_external_ssts(path, external_ssts);
         let fp_registry = Arc::new(FailPointRegistry::new());
-        let table_store = Arc::new(TableStore::new_with_cache_and_fp_registry(
+        let table_store = Arc::new(TableStore::new_with_fp_registry(
             retrying_object_store,
             sst_format.clone(),
             path_resolver.clone(),
