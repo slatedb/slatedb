@@ -99,6 +99,9 @@ pub(crate) enum SlateDBError {
     #[error("wal truncated at wal file `{0}`")]
     WalTruncated(u64),
 
+    #[error("WAL writer epoch {wal_epoch} is newer than manifest writer epoch {manifest_epoch}")]
+    WalWriterEpochAhead { wal_epoch: u64, manifest_epoch: u64 },
+
     #[error("wal unavailable")]
     WalUnavailable(Arc<dyn std::error::Error + Sync + Send + 'static>),
 
@@ -837,6 +840,7 @@ impl From<SlateDBError> for Error {
             SlateDBError::CloneIncorrectExternalDbCheckpoint { .. } => Error::data(msg),
             SlateDBError::CloneIncorrectFinalCheckpoint { .. } => Error::data(msg),
             SlateDBError::WalTruncated(_) => Error::data(msg),
+            SlateDBError::WalWriterEpochAhead { .. } => Error::data(msg),
             SlateDBError::WalDataError(src) => Error::data(msg).with_source(Box::new(src)),
 
             // Internal errors
