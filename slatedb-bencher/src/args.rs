@@ -147,7 +147,7 @@ pub(crate) struct DbArgs {
 }
 
 impl DbArgs {
-    /// Returns the settings and the cache that the arguments select.
+    /// Returns the settings and caches configured by the CLI arguments.
     pub(crate) async fn config(&self) -> Result<(Settings, BenchCaches), Error> {
         let settings = if let Some(path) = &self.db_options_path {
             Settings::from_file(path)?
@@ -211,24 +211,20 @@ async fn hybrid_cache(memory_bytes: u64, dir: &Path, disk_bytes: u64) -> Arc<Ben
     Arc::new(BenchCache::Hybrid(FoyerHybridCache::new_with_cache(cache)))
 }
 
-/// The block and metadata caches that the arguments select. Both can be the same cache.
+/// Block and metadata caches selected by CLI arguments (may share a single instance).
 pub(crate) struct BenchCaches {
     pub(crate) block: Option<Arc<BenchCache>>,
     pub(crate) meta: Option<Arc<BenchCache>>,
 }
 
 impl BenchCaches {
-    /// Closes each cache once.
+    /// Closes each distinct cache once.
     pub(crate) async fn close(&self) -> Result<(), Error> {
         if let Some(block) = &self.block {
             block.close().await?;
         }
         if let Some(meta) = &self.meta {
-            if !self
-                .block
-                .as_ref()
-                .is_some_and(|block| Arc::ptr_eq(block, meta))
-            {
+            if self.block.as_ref().is_none_or(|b| !Arc::ptr_eq(b, meta)) {
                 meta.close().await?;
             }
         }

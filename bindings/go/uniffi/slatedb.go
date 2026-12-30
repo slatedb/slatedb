@@ -729,7 +729,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_dbbuilder_with_db_caches()
 		})
-		if checksum != 29469 {
+		if checksum != 42354 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbbuilder_with_db_caches: UniFFI API checksum mismatch")
 		}
@@ -855,7 +855,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_dbreaderbuilder_with_db_caches()
 		})
-		if checksum != 2254 {
+		if checksum != 30799 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbreaderbuilder_with_db_caches: UniFFI API checksum mismatch")
 		}
@@ -5286,8 +5286,8 @@ type DbBuilderInterface interface {
 	WithDbCache(dbCache *DbCache, dbCacheId uint64) error
 	// Disables the SST block and metadata cache.
 	WithDbCacheDisabled() error
-	// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
-	// kind of entry. `db_cache_id` works as for `with_db_cache`.
+	// Sets separate caches for data blocks and SST metadata. Omit either cache to disable
+	// caching for that entry kind. See `with_db_cache` for `db_cache_id`.
 	WithDbCaches(blockCache **DbCache, metaCache **DbCache, dbCacheId uint64) error
 	// Sets the filter policies used for SST filter construction and evaluation.
 	//
@@ -5425,8 +5425,8 @@ func (_self *DbBuilder) WithDbCacheDisabled() error {
 	return _uniffiErr.AsError()
 }
 
-// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
-// kind of entry. `db_cache_id` works as for `with_db_cache`.
+// Sets separate caches for data blocks and SST metadata. Omit either cache to disable
+// caching for that entry kind. See `with_db_cache` for `db_cache_id`.
 func (_self *DbBuilder) WithDbCaches(blockCache **DbCache, metaCache **DbCache, dbCacheId uint64) error {
 	_pointer := _self.ffiObject.incrementPointer("*DbBuilder")
 	defer _self.ffiObject.decrementPointer()
@@ -6471,8 +6471,8 @@ type DbReaderBuilderInterface interface {
 	WithDbCache(dbCache *DbCache, dbCacheId uint64) error
 	// Disables the SST block and metadata cache.
 	WithDbCacheDisabled() error
-	// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
-	// kind of entry. `db_cache_id` works as for `with_db_cache`.
+	// Sets separate caches for data blocks and SST metadata. Omit either cache to disable
+	// caching for that entry kind. See `with_db_cache` for `db_cache_id`.
 	WithDbCaches(blockCache **DbCache, metaCache **DbCache, dbCacheId uint64) error
 	// Sets the filter policies used when decoding SST filter blocks.
 	//
@@ -6588,8 +6588,8 @@ func (_self *DbReaderBuilder) WithDbCacheDisabled() error {
 	return _uniffiErr.AsError()
 }
 
-// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
-// kind of entry. `db_cache_id` works as for `with_db_cache`.
+// Sets separate caches for data blocks and SST metadata. Omit either cache to disable
+// caching for that entry kind. See `with_db_cache` for `db_cache_id`.
 func (_self *DbReaderBuilder) WithDbCaches(blockCache **DbCache, metaCache **DbCache, dbCacheId uint64) error {
 	_pointer := _self.ffiObject.incrementPointer("*DbReaderBuilder")
 	defer _self.ffiObject.decrementPointer()

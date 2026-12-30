@@ -513,16 +513,12 @@ pub(crate) enum CacheOwner {
     Caller,
 }
 
-/// A [`DbCache`] paired with its `db_cache_id` and [`CacheOwner`].
-///
-/// Built by [`with_db_cache`](crate::db::builder::DbBuilder::with_db_cache) and the default cache
-/// setup to keep the cache, its scope id, and its ownership together internally, instead of
-/// passing them around as separate, easily-mismatched fields.
+/// Configured block/metadata caches paired with their scope ID and ownership.
 pub(crate) struct DbCacheAndScope<C> {
-    pub block_cache: Option<Arc<C>>,
-    pub meta_cache: Option<Arc<C>>,
-    pub db_cache_id: u64,
-    pub owner: CacheOwner,
+    block_cache: Option<Arc<C>>,
+    meta_cache: Option<Arc<C>>,
+    db_cache_id: u64,
+    owner: CacheOwner,
 }
 
 impl<C> DbCacheAndScope<C> {
@@ -540,8 +536,7 @@ impl<C> DbCacheAndScope<C> {
         }
     }
 
-    /// Changes each cache with `f` and keeps the id and the owner. A cache that both halves
-    /// share goes to `f` once and stays shared.
+    /// Maps each distinct cache through `f`, preserving sharing, scope ID, and ownership.
     pub(crate) fn map<C2>(self, mut f: impl FnMut(Arc<C>) -> Arc<C2>) -> DbCacheAndScope<C2> {
         let shared = is_shared(&self.block_cache, &self.meta_cache);
         let block_cache = self.block_cache.map(&mut f);
@@ -552,9 +547,37 @@ impl<C> DbCacheAndScope<C> {
         };
         DbCacheAndScope::new(block_cache, meta_cache, self.db_cache_id, self.owner)
     }
+
+    pub(crate) fn into_wrapper(
+        self,
+        recorder: &MetricsRecorderHelper,
+        system_clock: Arc<dyn SystemClock>,
+    ) -> DbCacheWrapper<C>
+    where
+        C: DbCache,
+    {
+        DbCacheWrapper::new(
+            self.block_cache,
+            self.meta_cache,
+            recorder,
+            system_clock,
+            self.db_cache_id,
+            self.owner,
+        )
+    }
 }
 
-/// Returns true if `block_cache` and `meta_cache` are the same cache.
+impl Default for DbCacheAndScope<DefaultDbCache> {
+    fn default() -> Self {
+        Self::new(
+            default_cache(DEFAULT_BLOCK_CACHE_CAPACITY),
+            default_cache(DEFAULT_META_CACHE_CAPACITY),
+            0,
+            CacheOwner::Db,
+        )
+    }
+}
+
 fn is_shared<C>(block_cache: &Option<Arc<C>>, meta_cache: &Option<Arc<C>>) -> bool {
     matches!((block_cache, meta_cache), (Some(b), Some(m)) if Arc::ptr_eq(b, m))
 }
@@ -743,16 +766,16 @@ impl CachedEntry {
     }
 }
 
-/// Wraps the block cache and the metadata cache of a database to add statistics, error logging,
-/// cache scoping, and ownership-aware closing.
+/// Wraps optional block and metadata caches to add routing, metrics, error logging, key scoping,
+/// and ownership-aware closing.
 ///
 /// ## Routing
-/// Data blocks go to `block_cache`. Indexes, filters, and stats go to `meta_cache`. A missing
-/// cache stores nothing. Both halves can be the same cache.
+/// Data blocks go to `block_cache`; indexes, filters, and stats go to `meta_cache`. Either may be
+/// `None` (uncached), or both may point to the same cache.
 ///
 /// ## Ownership
-/// [`CacheOwner::Db`] propagates [`DbCache::close`] to the wrapped cache; [`CacheOwner::Caller`]
-/// leaves it open so a cache shared across instances stays usable until the caller closes it.
+/// [`CacheOwner::Db`] propagates [`DbCache::close`] to the wrapped caches; [`CacheOwner::Caller`]
+/// leaves them open so a cache shared across instances stays usable until the caller closes it.
 ///
 /// ## Scoping
 /// When multiple `Db`/`DbReader` instances share the same underlying cache object, this
@@ -802,15 +825,13 @@ impl<C: DbCache> DbCacheWrapper<C> {
         }
     }
 
-    /// Wraps `cache` for a store that has no `Db`. Both halves use `cache`. See
-    /// [`Self::unscoped_split`].
+    /// Wraps `cache` for both blocks and metadata without a `Db` (scope id `0`, no-op metrics,
+    /// caller-owned).
     pub(crate) fn unscoped(cache: Arc<C>) -> Arc<Self> {
         Self::unscoped_split(Some(cache.clone()), Some(cache))
     }
 
-    /// Wraps the caches for a store that has no `Db`. Scope id `0` does not change the keys, the
-    /// metrics are no-ops, and [`DbCache::close`] leaves the caches open. The wrapper still logs
-    /// errors from `get` and `fetch`.
+    /// Like [`Self::unscoped`], with separate optional block and metadata caches.
     pub(crate) fn unscoped_split(
         block_cache: Option<Arc<C>>,
         meta_cache: Option<Arc<C>>,
@@ -833,7 +854,6 @@ impl<C: DbCache> DbCacheWrapper<C> {
         result
     }
 
-    /// Returns the cache for entries of `kind`.
     fn cache_for(&self, kind: CacheKind) -> Option<&Arc<C>> {
         match kind {
             CacheKind::Block => self.block_cache.as_ref(),
@@ -841,7 +861,7 @@ impl<C: DbCache> DbCacheWrapper<C> {
         }
     }
 
-    /// Returns each cache once, also when both halves share it.
+    // Yields each distinct cache once (deduplicating when block and meta share one).
     fn caches(&self) -> impl Iterator<Item = &Arc<C>> {
         let meta_cache = if is_shared(&self.block_cache, &self.meta_cache) {
             None
@@ -1017,9 +1037,9 @@ type DefaultInnerCache = moka::MokaCache;
 #[cfg(not(any(feature = "foyer", feature = "moka")))]
 type DefaultInnerCache = NoDbCache;
 
-/// The cache type that a database uses when the caller sets no cache. It is a `foyer` cache, a
-/// `moka` cache, or no cache, in that order of preference. The database makes one cache of this
-/// type for blocks and one for metadata.
+/// Default [`DbCache`] implementation selected by enabled features (`foyer`, then `moka`,
+/// otherwise [`NoDbCache`]). By default, SlateDB creates separate instances of this type for data
+/// blocks and SST metadata.
 ///
 /// Because Cargo feature unification can enable `foyer` elsewhere in a workspace, callers that
 /// supply an explicit cache should name `Db<MyCache>` rather than relying on `DefaultDbCache`
@@ -1027,7 +1047,7 @@ type DefaultInnerCache = NoDbCache;
 pub type DefaultDbCache = DefaultInnerCache;
 
 #[cfg(feature = "foyer")]
-pub(crate) fn default_cache(max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
+fn default_cache(max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
     Some(Arc::new(foyer::FoyerCache::new_with_opts(
         foyer::FoyerCacheOptions {
             max_capacity,
@@ -1037,7 +1057,7 @@ pub(crate) fn default_cache(max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
 }
 
 #[cfg(all(not(feature = "foyer"), feature = "moka"))]
-pub(crate) fn default_cache(max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
+fn default_cache(max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
     Some(Arc::new(moka::MokaCache::new_with_opts(
         moka::MokaCacheOptions {
             max_capacity,
@@ -1048,7 +1068,7 @@ pub(crate) fn default_cache(max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
 }
 
 #[cfg(not(any(feature = "foyer", feature = "moka")))]
-pub(crate) fn default_cache(_max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
+fn default_cache(_max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
     None
 }
 

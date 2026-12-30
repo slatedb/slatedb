@@ -41,9 +41,7 @@ slatedb::db_cache_enum! {
     /// Database cache used to store blocks in memory.
     #[derive(uniffi::Object)]
     pub enum DbCache {
-        /// An `Arc`, so that the builders can wrap the default caches.
         Foyer(Arc<foyer::FoyerCache>),
-        /// An `Arc`, to match `Foyer`.
         Moka(Arc<moka::MokaCache>),
     }
 }

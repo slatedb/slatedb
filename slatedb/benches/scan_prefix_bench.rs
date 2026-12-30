@@ -28,8 +28,6 @@ use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
 use slatedb::{BloomFilterPolicy, Db, FilterPolicy, PrefixExtractor, PrefixTarget};
 use tokio::runtime::Runtime;
 
-type CacheDb = Db<FoyerCache>;
-
 const NUM_PREFIXES: usize = 100;
 const PREFIXES_PER_FLUSH: usize = 10;
 const VERSIONS_PER_FLUSH: usize = 5;
@@ -130,7 +128,7 @@ fn recency_scan_options() -> ScanOptions {
     }
 }
 
-async fn populate(db: &CacheDb) {
+async fn populate(db: &Db<FoyerCache>) {
     let write_opts = WriteOptions::default();
     let put_opts = PutOptions::default();
     let mut next_version = [0u64; NUM_PREFIXES];
@@ -166,7 +164,7 @@ async fn populate(db: &CacheDb) {
     }
 }
 
-async fn warmup_meta_cache(db: &CacheDb) {
+async fn warmup_meta_cache(db: &Db<FoyerCache>) {
     // Scans cache filter and index blocks independently of data-block caching,
     // so this warms metadata without warming data blocks.
     let warmup_opts = ScanOptions {
@@ -187,7 +185,7 @@ async fn warmup_meta_cache(db: &CacheDb) {
 }
 
 struct BenchDb {
-    db: CacheDb,
+    db: Db<FoyerCache>,
     store: Arc<ThrottledStore<InMemory>>,
 }
 

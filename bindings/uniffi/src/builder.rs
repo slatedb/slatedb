@@ -83,8 +83,8 @@ impl DbBuilder {
             .map_err(Into::into)
     }
 
-    /// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
-    /// kind of entry. `db_cache_id` works as for `with_db_cache`.
+    /// Sets separate caches for data blocks and SST metadata. Omit either cache to disable
+    /// caching for that entry kind. See `with_db_cache` for `db_cache_id`.
     pub fn with_db_caches(
         &self,
         block_cache: Option<Arc<DbCache>>,
@@ -259,8 +259,8 @@ impl DbReaderBuilder {
             .map_err(Into::into)
     }
 
-    /// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
-    /// kind of entry. `db_cache_id` works as for `with_db_cache`.
+    /// Sets separate caches for data blocks and SST metadata. Omit either cache to disable
+    /// caching for that entry kind. See `with_db_cache` for `db_cache_id`.
     pub fn with_db_caches(
         &self,
         block_cache: Option<Arc<DbCache>>,
