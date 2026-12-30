@@ -39,10 +39,7 @@ use {
     std::{
         collections::{BTreeSet, VecDeque},
         ops::Sub,
-        sync::{
-            atomic::{AtomicU64, Ordering},
-            Arc, LazyLock,
-        },
+        sync::{Arc, LazyLock},
     },
     tokio::{runtime::Handle, sync::oneshot},
     uuid::Uuid,
@@ -134,8 +131,6 @@ struct DbReaderInner {
     options: DbReaderOptions,
     mode: DbReaderMode,
     state: RwLock<Arc<ReaderState>>,
-    /// Where the next WAL probe starts if GC passed the installed state. It is not a watermark.
-    probe_cursor: AtomicU64,
     system_clock: Arc<dyn SystemClock>,
     oracle: Arc<DbReaderOracle>,
     reader: Reader,
@@ -253,8 +248,9 @@ impl DbReaderInner {
             BTreeSet::default(),
         );
 
+        let checkpoint_id = checkpoint.as_ref().map(|checkpoint| checkpoint.id);
         let initial_state = Arc::new(
-            Self::build_reader_state(
+            match Self::build_reader_state(
                 checkpoint,
                 manifest_id,
                 initial_manifest,
@@ -266,13 +262,16 @@ impl DbReaderInner {
                 segment_extractor.as_ref(),
             )
             .await
-            .map_err(|error| {
-                if pinned {
-                    error
-                } else {
-                    Self::retryable_if_epoch_ahead(error)
+            {
+                Ok(state) => state,
+                Err(error) if pinned => return Err(error),
+                Err(error) => {
+                    if let Some(id) = checkpoint_id {
+                        Self::discard_checkpoint(&mut manifest, id).await;
+                    }
+                    return Err(Self::retryable_if_epoch_ahead(error));
                 }
-            })?,
+            },
         );
 
         let mono_clock = Arc::new(MonotonicClock::new(
@@ -308,7 +307,6 @@ impl DbReaderInner {
             options,
             mode,
             state,
-            probe_cursor: AtomicU64::new(0),
             system_clock,
             oracle,
             reader,
@@ -394,7 +392,8 @@ impl DbReaderInner {
             .await
     }
 
-    fn should_reestablish_checkpoint(&self, latest: &ManifestCore) -> bool {
+    fn should_reestablish_checkpoint(&self, latest_manifest: &Manifest) -> bool {
+        let latest = &latest_manifest.core;
         let read_guard = self.state.read();
         let current_state = read_guard.core();
         latest.tree.last_compacted_l0_sst_view_id
@@ -406,6 +405,9 @@ impl DbReaderInner {
             // diff above. Structural equality on `Segment` covers each
             // segment's tree state, so any change retires the snapshot.
             || latest.segments != current_state.segments
+            // Replay rejects the WAL of a newer writer until the reader installs its manifest.
+            || (!self.options.skip_wal_replay
+                && latest_manifest.writer_epoch > read_guard.manifest.writer_epoch)
     }
 
     /// A live reader can load a newer manifest, so a WAL epoch ahead of its manifest is transient.
@@ -420,6 +422,7 @@ impl DbReaderInner {
 
     async fn capture_replay(
         &self,
+        probe_cursor: u64,
         truncation_policy: WalTruncationPolicy,
     ) -> Result<WalReplay, SlateDBError> {
         if self.options.skip_wal_replay {
@@ -428,7 +431,6 @@ impl DbReaderInner {
                 truncation_policy,
             });
         }
-        let probe_cursor = self.probe_cursor.load(Ordering::SeqCst);
         let cursor = self.state.read().last_wal_id.max(probe_cursor);
         WalReplay::capture(
             self.wal_reader.as_ref(),
@@ -464,16 +466,18 @@ impl DbReaderInner {
             .write_checkpoint(new_checkpoint_id, &options)
             .await?;
         if let Err(error) = self.reestablish_checkpoint(checkpoint, replay).await {
-            if let Err(cleanup_error) = stored_manifest.delete_checkpoint(new_checkpoint_id).await {
-                warn!("failed to delete reader checkpoint [error={cleanup_error:?}]");
-            }
+            Self::discard_checkpoint(stored_manifest, new_checkpoint_id).await;
             return Err(error);
         }
-        // The old checkpoint expires on its own if this delete fails.
-        if let Err(cleanup_error) = stored_manifest.delete_checkpoint(old_checkpoint_id).await {
-            warn!("failed to delete old reader checkpoint [error={cleanup_error:?}]");
-        }
+        Self::discard_checkpoint(stored_manifest, old_checkpoint_id).await;
         Ok(())
+    }
+
+    /// Deletes a checkpoint of this reader. The checkpoint expires on its own if the delete fails.
+    async fn discard_checkpoint(stored_manifest: &mut StoredManifest, id: Uuid) {
+        if let Err(error) = stored_manifest.delete_checkpoint(id).await {
+            warn!("failed to delete reader checkpoint [checkpoint_id={id}, error={error:?}]");
+        }
     }
 
     async fn reestablish_checkpoint(
@@ -631,9 +635,10 @@ impl DbReaderInner {
 
     async fn refresh_latest_manifest(
         &self,
+        probe_cursor: u64,
         truncation_policy: WalTruncationPolicy,
     ) -> Result<(), SlateDBError> {
-        let replay = self.capture_replay(truncation_policy).await?;
+        let replay = self.capture_replay(probe_cursor, truncation_policy).await?;
         let latest_manifest = self.manifest_store.read_latest_manifest().await?;
         self.apply_latest_manifest(latest_manifest, replay).await
     }
@@ -661,10 +666,12 @@ impl DbReaderInner {
         Ok(())
     }
 
+    /// Extends the checkpoint lease if its refresh deadline passed. If GC removed the checkpoint,
+    /// `replacement_replay` builds the state of a new one. `None` leaves that to the next attempt.
     async fn maybe_refresh_checkpoint(
         &self,
         stored_manifest: &mut StoredManifest,
-        replay: WalReplay,
+        replacement_replay: Option<WalReplay>,
     ) -> Result<(), SlateDBError> {
         let checkpoint = self
             .state
@@ -688,6 +695,9 @@ impl DbReaderInner {
             {
                 Ok(refreshed_checkpoint) => refreshed_checkpoint,
                 Err(SlateDBError::CheckpointMissing(id)) => {
+                    let Some(replay) = replacement_replay else {
+                        return Ok(());
+                    };
                     // Our self-established checkpoint lapsed (e.g. a stalled poll tick
                     // outlived the lease during an object-store outage) and the writer's
                     // GC reaped it. Re-establish a fresh checkpoint against the latest
@@ -734,6 +744,7 @@ impl DbReaderInner {
     ) -> Result<SafeSender<DbReaderMessage>, SlateDBError> {
         let poller = ManifestPoller {
             inner: Arc::clone(self),
+            probe_cursor: 0,
         };
         let (tx, rx) = SafeSender::unbounded_channel(self.status_manager.result_reader());
         task_executor.add_handler(
@@ -888,6 +899,8 @@ impl DbReaderInner {
 
 struct ManifestPoller {
     inner: Arc<DbReaderInner>,
+    /// Where the next WAL probe starts if GC passed the installed state. It is not a watermark.
+    probe_cursor: u64,
 }
 
 impl ManifestPoller {
@@ -895,7 +908,10 @@ impl ManifestPoller {
         &self,
         truncation_policy: WalTruncationPolicy,
     ) -> Result<(), SlateDBError> {
-        let replay = self.inner.capture_replay(truncation_policy).await?;
+        let replay = self
+            .inner
+            .capture_replay(self.probe_cursor, truncation_policy)
+            .await?;
         let mut manifest = StoredManifest::load(
             Arc::clone(&self.inner.manifest_store),
             self.inner.system_clock.clone(),
@@ -906,20 +922,15 @@ impl ManifestPoller {
         // The writer only advances `replay_after_wal_id` with an L0 flush, which
         // also advances `last_l0_seq`. `should_reestablish_checkpoint` already
         // covers that case, so we only need to check checkpoint presence here.
-        let (checkpoint_id, writer_epoch) = {
+        let checkpoint_id = {
             let state = self.inner.state.read();
-            let checkpoint = state
+            state
                 .checkpoint
                 .as_ref()
-                .expect("managed reader must have a checkpoint");
-            (checkpoint.id, state.manifest.writer_epoch)
+                .expect("managed reader must have a checkpoint")
+                .id
         };
-        // Replay rejects the WAL of a newer writer until the reader installs its manifest.
-        let has_newer_writer = replay.end.is_some() && latest_manifest.writer_epoch > writer_epoch;
-        let result = if self
-            .inner
-            .should_reestablish_checkpoint(&latest_manifest.core)
-            || has_newer_writer
+        let result = if self.inner.should_reestablish_checkpoint(latest_manifest)
             || latest_manifest
                 .core
                 .find_checkpoint(checkpoint_id)
@@ -932,15 +943,16 @@ impl ManifestPoller {
             self.inner.maybe_replay_new_wals(replay).await
         };
 
-        // A rejected WAL keeps the current state installed, so keep its checkpoint alive too.
-        if matches!(
-            result,
-            Ok(()) | Err(SlateDBError::WalWriterEpochAhead { .. })
-        ) {
-            self.inner
-                .maybe_refresh_checkpoint(&mut manifest, replay)
-                .await?;
-        }
+        let replacement_replay = match &result {
+            Ok(()) => Some(replay),
+            // A rejected WAL keeps the current state installed, so keep its checkpoint alive too.
+            // Do not replay again, because this attempt already failed.
+            Err(SlateDBError::WalWriterEpochAhead { .. }) => None,
+            Err(_) => return result,
+        };
+        self.inner
+            .maybe_refresh_checkpoint(&mut manifest, replacement_replay)
+            .await?;
         result
     }
 
@@ -965,7 +977,7 @@ impl ManifestPoller {
             DbReaderMode::FollowLatest => {
                 let result = self
                     .inner
-                    .refresh_latest_manifest(WalTruncationPolicy::StopReplay)
+                    .refresh_latest_manifest(self.probe_cursor, WalTruncationPolicy::StopReplay)
                     .await;
                 if let Err(error) = result {
                     warn!("failed to refresh reader to latest manifest [error={error:?}]");
@@ -978,7 +990,7 @@ impl ManifestPoller {
     }
 
     /// Makes one refresh attempt. The callers own the retry policy.
-    async fn refresh(&self) -> Result<(), SlateDBError> {
+    async fn refresh(&mut self) -> Result<(), SlateDBError> {
         let result = match self.inner.mode {
             DbReaderMode::ManagedCheckpoint => {
                 self.poll_managed_checkpoint(WalTruncationPolicy::Error)
@@ -986,7 +998,7 @@ impl ManifestPoller {
             }
             DbReaderMode::FollowLatest => {
                 self.inner
-                    .refresh_latest_manifest(WalTruncationPolicy::Error)
+                    .refresh_latest_manifest(self.probe_cursor, WalTruncationPolicy::Error)
                     .await
             }
             DbReaderMode::Checkpoint(_) => unreachable!("pinned checkpoint has no poller"),
@@ -1000,9 +1012,7 @@ impl ManifestPoller {
                 }
                 // A newer L0 covers the missing WAL, so GC won a race and no data is lost.
                 // The next refresh starts from the newer manifest.
-                self.inner
-                    .probe_cursor
-                    .fetch_max(replay_after_wal_id, Ordering::SeqCst);
+                self.probe_cursor = self.probe_cursor.max(replay_after_wal_id);
                 Err(SlateDBError::WalUnavailable(Arc::new(
                     SlateDBError::WalTruncated(id),
                 )))
@@ -1923,6 +1933,7 @@ mod tests {
             .await;
         let mut poller = ManifestPoller {
             inner: reader.clone(),
+            probe_cursor: 0,
         };
         let options = ReadOptions::default();
         let status = reader.status_manager.subscribe();
@@ -1988,6 +1999,7 @@ mod tests {
         let reader = provider.open_reader_inner(mode, options, None).await;
         let mut poller = ManifestPoller {
             inner: reader.clone(),
+            probe_cursor: 0,
         };
         let status = reader.status_manager.subscribe();
         let prior = reader.state.read().clone();
@@ -2066,13 +2078,19 @@ mod tests {
         // GC can remove the checkpoint of a stalled reader. A rejected WAL must not close it.
         let checkpoint = reader.state.read().checkpoint.clone();
         if let Some(checkpoint) = checkpoint {
+            manifest.refresh().await.unwrap();
             manifest.delete_checkpoint(checkpoint.id).await.unwrap();
             clock.advance(Duration::from_secs(3)).await;
             write_wal_sst_in_epoch(wal, 3, 3, vec![RowEntry::new_value(b"newest", b"3", 3)])
                 .await
                 .unwrap();
+            let manifest_id = manifest.id();
             poller.background_poll().await.unwrap();
             assert_eq!(reader.state.read().last_wal_id, 2);
+            // One attempt creates and deletes one checkpoint. A second attempt can install state
+            // after the poll fails.
+            manifest.refresh().await.unwrap();
+            assert_eq!(manifest.id(), manifest_id + 2);
         }
     }
 
@@ -2122,6 +2140,11 @@ mod tests {
             .err()
             .expect("reader should reject a WAL epoch ahead of its manifest");
         assert_eq!(error.kind(), kind);
+
+        // A failed open deletes the checkpoint that it created, but not a supplied checkpoint.
+        manifest.refresh().await.unwrap();
+        let expected = usize::from(matches!(mode, DbReaderMode::Checkpoint(_)));
+        assert_eq!(manifest.db_state().checkpoints.len(), expected);
     }
 
     async fn advance(poller: &mut ManifestPoller, explicit_refresh: bool) {
@@ -2158,6 +2181,7 @@ mod tests {
             .await;
         let mut poller = ManifestPoller {
             inner: reader.clone(),
+            probe_cursor: 0,
         };
         let mut manifest = StoredManifest::load(manifest_store, clock.clone())
             .await
@@ -2750,6 +2774,7 @@ mod tests {
         // The next background poll moves the reader to a new checkpoint and deletes the old one.
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
+            probe_cursor: 0,
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
         let latest = reader
@@ -2801,6 +2826,7 @@ mod tests {
         let old_manifest_id = reader.manifest().id;
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
+            probe_cursor: 0,
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
         assert!(!wal_reader.armed.load(Ordering::SeqCst));
@@ -3048,7 +3074,7 @@ mod tests {
         assert!(seq > previous_status.durable_seq);
         let inner = Arc::clone(&reader.inner);
         let replay = inner
-            .capture_replay(WalTruncationPolicy::StopReplay)
+            .capture_replay(0, WalTruncationPolicy::StopReplay)
             .await
             .unwrap();
         let (release_lock, lock_holder) = hold_state_read_lock(Arc::clone(&reader.inner)).await;
@@ -3511,6 +3537,7 @@ mod tests {
 
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
+            probe_cursor: 0,
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
 
@@ -3525,7 +3552,7 @@ mod tests {
         flush_wal(&db).await;
         let replay = reader
             .inner
-            .capture_replay(WalTruncationPolicy::StopReplay)
+            .capture_replay(0, WalTruncationPolicy::StopReplay)
             .await
             .unwrap();
         reader
@@ -3593,6 +3620,7 @@ mod tests {
 
         let mut poller = ManifestPoller {
             inner: Arc::clone(&reader.inner),
+            probe_cursor: 0,
         };
         poller.handle(DbReaderMessage::PollManifest).await.unwrap();
 
@@ -3737,43 +3765,21 @@ mod tests {
         let mut test_provider = TestProvider::new(path, Arc::clone(&object_store));
         test_provider.system_clock = clock.clone();
 
-        let manifest_store = test_provider.manifest_store();
-        let table_store = test_provider.table_store();
-
         // Seed the DB with its initial manifest. Opening a reader without a
         // user-provided checkpoint will add a second manifest containing the
         // self-established reader checkpoint.
-        let stored_manifest = StoredManifest::create_new_db(
-            Arc::clone(&manifest_store),
-            ManifestCore::new(),
-            clock.clone(),
-        )
-        .await
-        .unwrap();
-        let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
+        let manifest_store = test_provider.seed_manifest(&ManifestCore::new()).await;
 
         // Build DbReaderInner directly instead of DbReader so no spawned poller
         // can race the manual calls to maybe_refresh_checkpoint below.
-        let inner = DbReaderInner::new(
-            Arc::clone(&manifest_store),
-            table_store,
-            test_provider.wal_store(),
-            None,
-            DbReaderOptions {
-                manifest_poll_interval: Duration::from_millis(100),
-                checkpoint_lifetime: Duration::from_millis(1000),
-                ..DbReaderOptions::default()
-            },
-            DbReaderMode::ManagedCheckpoint,
-            None,
-            None,
-            clock.clone(),
-            test_provider.rand.clone(),
-            recorder,
-            stored_manifest,
-        )
-        .await
-        .unwrap();
+        let options = DbReaderOptions {
+            manifest_poll_interval: Duration::from_millis(100),
+            checkpoint_lifetime: Duration::from_millis(1000),
+            ..DbReaderOptions::default()
+        };
+        let inner = test_provider
+            .open_reader_inner(DbReaderMode::ManagedCheckpoint, options, None)
+            .await;
 
         // Manifest 1 is the initial DB manifest. Manifest 2 is written when
         // DbReaderInner creates its checkpoint.
@@ -3789,14 +3795,14 @@ mod tests {
         // This refresh is expected and should write exactly one new manifest.
         clock.advance(Duration::from_millis(501)).await;
         let replay = inner
-            .capture_replay(WalTruncationPolicy::StopReplay)
+            .capture_replay(0, WalTruncationPolicy::StopReplay)
             .await
             .unwrap();
         let mut stored_manifest = StoredManifest::load(Arc::clone(&manifest_store), clock.clone())
             .await
             .unwrap();
         inner
-            .maybe_refresh_checkpoint(&mut stored_manifest, replay)
+            .maybe_refresh_checkpoint(&mut stored_manifest, Some(replay))
             .await
             .unwrap();
 
@@ -3809,14 +3815,14 @@ mod tests {
         // the in-memory checkpoint expiry was not updated after the refresh.
         clock.advance(Duration::from_millis(100)).await;
         let replay = inner
-            .capture_replay(WalTruncationPolicy::StopReplay)
+            .capture_replay(0, WalTruncationPolicy::StopReplay)
             .await
             .unwrap();
         let mut stored_manifest = StoredManifest::load(Arc::clone(&manifest_store), clock.clone())
             .await
             .unwrap();
         inner
-            .maybe_refresh_checkpoint(&mut stored_manifest, replay)
+            .maybe_refresh_checkpoint(&mut stored_manifest, Some(replay))
             .await
             .unwrap();
 
@@ -3845,40 +3851,18 @@ mod tests {
         let mut test_provider = TestProvider::new(path, Arc::clone(&object_store));
         test_provider.system_clock = clock.clone();
 
-        let manifest_store = test_provider.manifest_store();
-        let table_store = test_provider.table_store();
-
-        let stored_manifest = StoredManifest::create_new_db(
-            Arc::clone(&manifest_store),
-            ManifestCore::new(),
-            clock.clone(),
-        )
-        .await
-        .unwrap();
-        let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
+        let manifest_store = test_provider.seed_manifest(&ManifestCore::new()).await;
 
         // Build DbReaderInner directly so no spawned poller can race the
         // manual call to maybe_refresh_checkpoint below.
-        let inner = DbReaderInner::new(
-            Arc::clone(&manifest_store),
-            table_store,
-            test_provider.wal_store(),
-            None,
-            DbReaderOptions {
-                manifest_poll_interval: Duration::from_millis(100),
-                checkpoint_lifetime: Duration::from_millis(1000),
-                ..DbReaderOptions::default()
-            },
-            DbReaderMode::ManagedCheckpoint,
-            None,
-            None,
-            clock.clone(),
-            test_provider.rand.clone(),
-            recorder,
-            stored_manifest,
-        )
-        .await
-        .unwrap();
+        let options = DbReaderOptions {
+            manifest_poll_interval: Duration::from_millis(100),
+            checkpoint_lifetime: Duration::from_millis(1000),
+            ..DbReaderOptions::default()
+        };
+        let inner = test_provider
+            .open_reader_inner(DbReaderMode::ManagedCheckpoint, options, None)
+            .await;
         let reader_checkpoint_id = inner.state.read().checkpoint.as_ref().unwrap().id;
 
         // Simulate the writer's GC reaping the expired checkpoint.
@@ -3893,14 +3877,14 @@ mod tests {
         // Move past the refresh deadline (checkpoint_lifetime / 2) and poll.
         clock.advance(Duration::from_millis(501)).await;
         let replay = inner
-            .capture_replay(WalTruncationPolicy::StopReplay)
+            .capture_replay(0, WalTruncationPolicy::StopReplay)
             .await
             .unwrap();
         let mut stored_manifest = StoredManifest::load(Arc::clone(&manifest_store), clock.clone())
             .await
             .unwrap();
         inner
-            .maybe_refresh_checkpoint(&mut stored_manifest, replay)
+            .maybe_refresh_checkpoint(&mut stored_manifest, Some(replay))
             .await
             .unwrap();
 
@@ -4336,7 +4320,7 @@ mod tests {
 
         let result = reader
             .inner
-            .capture_replay(WalTruncationPolicy::Error)
+            .capture_replay(0, WalTruncationPolicy::Error)
             .await;
         assert!(matches!(result, Err(SlateDBError::WalTruncated(2))));
         assert_eq!(
@@ -5036,7 +5020,6 @@ mod tests {
             },
             mode: DbReaderMode::ManagedCheckpoint,
             state: parking_lot::RwLock::new(Arc::new(prior_state)),
-            probe_cursor: AtomicU64::new(0),
             system_clock: test_provider.system_clock.clone(),
             oracle,
             reader,
@@ -5127,7 +5110,6 @@ mod tests {
             options: DbReaderOptions::default(),
             mode: DbReaderMode::ManagedCheckpoint,
             state: parking_lot::RwLock::new(Arc::new(prior_state)),
-            probe_cursor: AtomicU64::new(0),
             system_clock: test_provider.system_clock.clone(),
             oracle,
             reader,
@@ -5151,14 +5133,21 @@ mod tests {
         current_core.last_l0_seq = 10;
         current_core.next_wal_sst_id = 2;
 
-        let inner = build_db_reader_inner(&test_provider, &current_core);
+        let mut inner = build_db_reader_inner(&test_provider, &current_core);
 
-        assert!(!inner.should_reestablish_checkpoint(&current_core));
+        assert!(!inner.should_reestablish_checkpoint(&Manifest::initial(current_core.clone())));
 
         let mut latest = current_core.clone();
         latest.last_l0_seq = 11;
 
+        assert!(inner.should_reestablish_checkpoint(&Manifest::initial(latest)));
+
+        // A newer writer epoch matters only to a reader that replays the WAL.
+        let mut latest = Manifest::initial(current_core);
+        latest.writer_epoch += 1;
         assert!(inner.should_reestablish_checkpoint(&latest));
+        inner.options.skip_wal_replay = true;
+        assert!(!inner.should_reestablish_checkpoint(&latest));
     }
 
     #[test]
@@ -5209,7 +5198,7 @@ mod tests {
         let inner = build_db_reader_inner(&test_provider, &current_core);
 
         // Identical segments → no refresh.
-        assert!(!inner.should_reestablish_checkpoint(&current_core));
+        assert!(!inner.should_reestablish_checkpoint(&Manifest::initial(current_core.clone())));
 
         // New segment appears.
         let mut latest = current_core.clone();
@@ -5217,7 +5206,7 @@ mod tests {
             .segments
             .push(segment_with(b"hour=13/", tree_l0(vec![view(2)])));
         assert!(
-            inner.should_reestablish_checkpoint(&latest),
+            inner.should_reestablish_checkpoint(&Manifest::initial(latest)),
             "adding a segment should retire the snapshot"
         );
 
@@ -5225,7 +5214,7 @@ mod tests {
         let mut latest = current_core.clone();
         latest.segments = vec![segment_with(b"hour=12/", tree_l0(vec![view(1), view(3)]))];
         assert!(
-            inner.should_reestablish_checkpoint(&latest),
+            inner.should_reestablish_checkpoint(&Manifest::initial(latest)),
             "segment L0 change should retire the snapshot"
         );
 
@@ -5241,7 +5230,7 @@ mod tests {
             },
         )];
         assert!(
-            inner.should_reestablish_checkpoint(&latest),
+            inner.should_reestablish_checkpoint(&Manifest::initial(latest)),
             "segment compacted change should retire the snapshot"
         );
 
@@ -5257,7 +5246,7 @@ mod tests {
             },
         )];
         assert!(
-            inner.should_reestablish_checkpoint(&latest),
+            inner.should_reestablish_checkpoint(&Manifest::initial(latest)),
             "segment drain marker should retire the snapshot"
         );
     }
