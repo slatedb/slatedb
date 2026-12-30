@@ -25,12 +25,10 @@ use slatedb::config::{
     DurabilityLevel, FlushOptions, FlushType, PutOptions, ScanOptions, Settings, WriteOptions,
 };
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
-use slatedb::db_cache::{NoDbCache, SplitCache};
 use slatedb::{BloomFilterPolicy, Db, FilterPolicy, PrefixExtractor, PrefixTarget};
 use tokio::runtime::Runtime;
 
-type BenchCache = SplitCache<NoDbCache, FoyerCache>;
-type CacheDb = Db<BenchCache>;
+type CacheDb = Db<FoyerCache>;
 
 const NUM_PREFIXES: usize = 100;
 const PREFIXES_PER_FLUSH: usize = 10;
@@ -93,12 +91,11 @@ fn disable_throttle(store: &ThrottledStore<InMemory>) {
 
 // Cache filter and index blocks (so the filter check itself is free) but not
 // data blocks, so each surviving SST still pays the throttled GET cost.
-fn meta_only_cache() -> Arc<BenchCache> {
-    let meta = Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
+fn meta_cache() -> Arc<FoyerCache> {
+    Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
         max_capacity: 256 * 1024 * 1024,
         ..Default::default()
-    }));
-    Arc::new(SplitCache::new().with_meta_cache(Some(meta)).build())
+    }))
 }
 
 fn base_settings() -> Settings {
@@ -198,7 +195,7 @@ async fn build_db(path: &str, filter_policies: Vec<Arc<dyn FilterPolicy>>) -> Be
     let store = make_throttled_store();
     let db = Db::builder(path, store.clone())
         .with_settings(base_settings())
-        .with_db_cache(meta_only_cache(), 0)
+        .with_db_caches(None, Some(meta_cache()), 0)
         .with_filter_policies(filter_policies)
         .build()
         .await

@@ -1265,7 +1265,6 @@ mod tests {
     use crate::config::TracingOptions;
     use crate::db_cache::test_utils::TestCache;
     use crate::db_cache::CacheKind;
-    use crate::db_cache::SplitCache;
     use crate::db_cache::{DbCache, DbCacheWrapper};
     use crate::db_state::{SsTableId, SsTableView};
     use crate::db_stats::DbStats;
@@ -1597,12 +1596,14 @@ mod tests {
         let handle = SsTableView::identity(sst);
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
         let reader = Arc::new(TableStore::new(
             object_store,
             format,
             root_path,
-            Some(DbCacheWrapper::unscoped(cache)),
+            Some(DbCacheWrapper::unscoped_split(
+                None,
+                Some(meta_cache.clone()),
+            )),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -1690,12 +1691,14 @@ mod tests {
         let handle = SsTableView::identity(sst);
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
         let reader = Arc::new(TableStore::new(
             object_store,
             format,
             root_path,
-            Some(DbCacheWrapper::unscoped(cache)),
+            Some(DbCacheWrapper::unscoped_split(
+                None,
+                Some(meta_cache.clone()),
+            )),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -2412,7 +2415,6 @@ mod tests {
     async fn test_sst_iter_cache_blocks() {
         use crate::db_cache::moka::MokaCache;
         use crate::db_cache::DbCache;
-        use crate::db_cache::SplitCache;
 
         let root_path = Path::from("");
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2422,16 +2424,14 @@ mod tests {
         };
         let block_cache = Arc::new(MokaCache::new());
         let meta_cache = Arc::new(MokaCache::new());
-        let split_cache = Arc::new(
-            SplitCache::new()
-                .with_block_cache(Some(block_cache.clone()))
-                .with_meta_cache(Some(meta_cache)),
-        );
         let table_store = Arc::new(TableStore::new(
             object_store,
             format,
             root_path.clone(),
-            Some(DbCacheWrapper::unscoped(split_cache.clone())),
+            Some(DbCacheWrapper::unscoped_split(
+                Some(block_cache.clone()),
+                Some(meta_cache),
+            )),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));

@@ -518,12 +518,8 @@ func TestDbLifecycleAndStatus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFoyerCache: %v", err)
 		}
-		dbCache, err := slatedb.DbCacheNewSplitCache(blockCache, metaCache)
-		if err != nil {
-			t.Fatalf("NewSplitCache: %v", err)
-		}
-		if err := builder.WithDbCache(dbCache, 0); err != nil {
-			t.Fatalf("WithMergeOperator(): %v", err)
+		if err := builder.WithDbCaches(&blockCache, &metaCache, 0); err != nil {
+			t.Fatalf("WithDbCaches(): %v", err)
 		}
 	})
 

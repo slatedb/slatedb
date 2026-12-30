@@ -167,8 +167,8 @@ macro_rules! db_cache_enum {
 
 pub use crate::db_cache_enum;
 
-/// A placeholder [`DbCache`] for handles (such as [`SstReader`](crate::SstReader) or an unset
-/// [`SplitCache`] half) configured without a cache. It has no values.
+/// A placeholder [`DbCache`] for handles (such as [`SstReader`](crate::SstReader)) configured
+/// without a cache. It has no values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NoDbCache {}
 
@@ -519,24 +519,44 @@ pub(crate) enum CacheOwner {
 /// setup to keep the cache, its scope id, and its ownership together internally, instead of
 /// passing them around as separate, easily-mismatched fields.
 pub(crate) struct DbCacheAndScope<C> {
-    pub cache: Arc<C>,
+    pub block_cache: Option<Arc<C>>,
+    pub meta_cache: Option<Arc<C>>,
     pub db_cache_id: u64,
     pub owner: CacheOwner,
 }
 
 impl<C> DbCacheAndScope<C> {
-    pub(crate) fn new(cache: Arc<C>, db_cache_id: u64, owner: CacheOwner) -> Self {
+    pub(crate) fn new(
+        block_cache: Option<Arc<C>>,
+        meta_cache: Option<Arc<C>>,
+        db_cache_id: u64,
+        owner: CacheOwner,
+    ) -> Self {
         Self {
-            cache,
+            block_cache,
+            meta_cache,
             db_cache_id,
             owner,
         }
     }
 
-    /// Changes the cache with `f` and keeps the id and the owner.
-    pub(crate) fn map<C2>(self, f: impl FnOnce(Arc<C>) -> Arc<C2>) -> DbCacheAndScope<C2> {
-        DbCacheAndScope::new(f(self.cache), self.db_cache_id, self.owner)
+    /// Changes each cache with `f` and keeps the id and the owner. A cache that both halves
+    /// share goes to `f` once and stays shared.
+    pub(crate) fn map<C2>(self, mut f: impl FnMut(Arc<C>) -> Arc<C2>) -> DbCacheAndScope<C2> {
+        let shared = is_shared(&self.block_cache, &self.meta_cache);
+        let block_cache = self.block_cache.map(&mut f);
+        let meta_cache = if shared {
+            block_cache.clone()
+        } else {
+            self.meta_cache.map(f)
+        };
+        DbCacheAndScope::new(block_cache, meta_cache, self.db_cache_id, self.owner)
     }
+}
+
+/// Returns true if `block_cache` and `meta_cache` are the same cache.
+fn is_shared<C>(block_cache: &Option<Arc<C>>, meta_cache: &Option<Arc<C>>) -> bool {
+    matches!((block_cache, meta_cache), (Some(b), Some(m)) if Arc::ptr_eq(b, m))
 }
 
 /// A key used to identify a cached entry.
@@ -723,158 +743,12 @@ impl CachedEntry {
     }
 }
 
-pub struct SplitCache<B = NoDbCache, M = NoDbCache> {
-    // Cache for block data
-    block_cache: Option<Arc<B>>,
-    // Cache for indices and filters
-    meta_cache: Option<Arc<M>>,
-}
-
-impl SplitCache {
-    pub fn new() -> Self {
-        Self {
-            block_cache: None,
-            meta_cache: None,
-        }
-    }
-}
-
-impl<B, M> SplitCache<B, M> {
-    pub fn with_block_cache<B2: DbCache>(self, cache: Option<Arc<B2>>) -> SplitCache<B2, M> {
-        SplitCache {
-            block_cache: cache,
-            meta_cache: self.meta_cache,
-        }
-    }
-
-    pub fn with_meta_cache<M2: DbCache>(self, cache: Option<Arc<M2>>) -> SplitCache<B, M2> {
-        SplitCache {
-            block_cache: self.block_cache,
-            meta_cache: cache,
-        }
-    }
-
-    pub fn build(self) -> Self {
-        self
-    }
-}
-
-impl Default for SplitCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<B: DbCache, M: DbCache> DbCache for SplitCache<B, M> {
-    async fn get(
-        &self,
-        kind: CacheKind,
-        key: &CachedKey,
-    ) -> Result<Option<CachedEntry>, crate::Error> {
-        match kind {
-            CacheKind::Block => match &self.block_cache {
-                Some(cache) => cache.get(kind, key).await,
-                None => Ok(None),
-            },
-            CacheKind::Index | CacheKind::Filter | CacheKind::Stats => match &self.meta_cache {
-                Some(cache) => cache.get(kind, key).await,
-                None => Ok(None),
-            },
-        }
-    }
-
-    async fn insert(&self, key: CachedKey, value: CachedEntry) {
-        match &value.item {
-            CachedItem::Block(_) => {
-                if let Some(ref cache) = self.block_cache {
-                    cache.insert(key, value).await;
-                } else {
-                    trace!("no block cache available for insertion");
-                }
-            }
-            CachedItem::SsTableIndex(_) | CachedItem::Filters(_) | CachedItem::SstStats(_) => {
-                if let Some(ref cache) = self.meta_cache {
-                    cache.insert(key, value).await;
-                } else {
-                    trace!("no meta cache available for insertion");
-                }
-            }
-            // EncodedFilters only exist as the transient output of
-            // disk-cache deserialization, which happens inside the
-            // underlying cache impl (foyer) and never flows back through
-            // `SplitCache::insert`. A direct insert of an encoded entry
-            // would indicate the invariant was bypassed.
-            CachedItem::EncodedFilters(_) => {
-                error!(
-                    "SplitCache::insert called with EncodedFilters; encoded \
-                     entries only exist inside foyer's deserialization path"
-                );
-                debug_assert!(false, "EncodedFilters in SplitCache::insert");
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    async fn remove(&self, key: &CachedKey) {
-        // Because `CachedKey` is uniquely identified by (scope ID, SST ID, offset), given a
-        // `CachedKey`, it will only appear in the block cache or meta cache, which is safe and
-        // will not cause duplicate deletion.
-        if let Some(ref cache) = self.block_cache {
-            cache.remove(key).await;
-        }
-        if let Some(ref cache) = self.meta_cache {
-            cache.remove(key).await;
-        }
-    }
-
-    fn entry_count(&self) -> u64 {
-        self.block_cache.as_ref().map_or(0, |c| c.entry_count())
-            + self.meta_cache.as_ref().map_or(0, |c| c.entry_count())
-    }
-
-    async fn close(&self) -> Result<(), crate::Error> {
-        if let Some(ref cache) = self.block_cache {
-            cache.close().await?;
-        }
-        if let Some(ref cache) = self.meta_cache {
-            cache.close().await?;
-        }
-        Ok(())
-    }
-
-    async fn flush_scope(&self, db_cache_id: u64) -> Result<(), crate::Error> {
-        let block_result = match &self.block_cache {
-            Some(cache) => cache.flush_scope(db_cache_id).await,
-            None => Ok(()),
-        };
-        let meta_result = match &self.meta_cache {
-            Some(cache) => cache.flush_scope(db_cache_id).await,
-            None => Ok(()),
-        };
-        block_result.and(meta_result)
-    }
-
-    async fn fetch(
-        &self,
-        kind: CacheKind,
-        key: CachedKey,
-        loader: CacheLoader,
-    ) -> Result<CacheFetch, crate::Error> {
-        match kind {
-            CacheKind::Block => match &self.block_cache {
-                Some(cache) => cache.fetch(kind, key, loader).await,
-                None => loader().await.map(CacheFetch::miss),
-            },
-            CacheKind::Index | CacheKind::Filter | CacheKind::Stats => match &self.meta_cache {
-                Some(cache) => cache.fetch(kind, key, loader).await,
-                None => loader().await.map(CacheFetch::miss),
-            },
-        }
-    }
-}
-
-/// Wraps a [`DbCache`] to add statistics, error logging, cache scoping, and ownership-aware
-/// closing.
+/// Wraps the block cache and the metadata cache of a database to add statistics, error logging,
+/// cache scoping, and ownership-aware closing.
+///
+/// ## Routing
+/// Data blocks go to `block_cache`. Indexes, filters, and stats go to `meta_cache`. A missing
+/// cache stores nothing. Both halves can be the same cache.
 ///
 /// ## Ownership
 /// [`CacheOwner::Db`] propagates [`DbCache::close`] to the wrapped cache; [`CacheOwner::Caller`]
@@ -893,7 +767,8 @@ impl<B: DbCache, M: DbCache> DbCache for SplitCache<B, M> {
 pub(crate) struct DbCacheWrapper<C = DefaultDbCache> {
     stats: DbCacheStats,
     system_clock: Arc<dyn SystemClock>,
-    cache: Arc<C>,
+    block_cache: Option<Arc<C>>,
+    meta_cache: Option<Arc<C>>,
     /// Decides whether [`DbCache::close`] closes the wrapped cache.
     owner: CacheOwner,
     /// Identifier applied to every key passed through this wrapper, supplied by
@@ -909,7 +784,8 @@ pub(crate) struct DbCacheWrapper<C = DefaultDbCache> {
 
 impl<C: DbCache> DbCacheWrapper<C> {
     pub(crate) fn new(
-        cache: Arc<C>,
+        block_cache: Option<Arc<C>>,
+        meta_cache: Option<Arc<C>>,
         recorder: &MetricsRecorderHelper,
         system_clock: Arc<dyn SystemClock>,
         db_cache_id: u64,
@@ -917,7 +793,8 @@ impl<C: DbCache> DbCacheWrapper<C> {
     ) -> Self {
         Self {
             stats: DbCacheStats::new(recorder),
-            cache,
+            block_cache,
+            meta_cache,
             owner,
             db_cache_id,
             last_err_log_time: Mutex::new(None),
@@ -925,12 +802,22 @@ impl<C: DbCache> DbCacheWrapper<C> {
         }
     }
 
-    /// Wraps `cache` for a store that has no `Db`. Scope id `0` does not change the keys, the
-    /// metrics are no-ops, and [`DbCache::close`] leaves `cache` open. The wrapper still logs
-    /// errors from `get` and `fetch`.
+    /// Wraps `cache` for a store that has no `Db`. Both halves use `cache`. See
+    /// [`Self::unscoped_split`].
     pub(crate) fn unscoped(cache: Arc<C>) -> Arc<Self> {
+        Self::unscoped_split(Some(cache.clone()), Some(cache))
+    }
+
+    /// Wraps the caches for a store that has no `Db`. Scope id `0` does not change the keys, the
+    /// metrics are no-ops, and [`DbCache::close`] leaves the caches open. The wrapper still logs
+    /// errors from `get` and `fetch`.
+    pub(crate) fn unscoped_split(
+        block_cache: Option<Arc<C>>,
+        meta_cache: Option<Arc<C>>,
+    ) -> Arc<Self> {
         Arc::new(Self::new(
-            cache,
+            block_cache,
+            meta_cache,
             &MetricsRecorderHelper::noop(),
             Arc::new(slatedb_common::clock::DefaultSystemClock::default()),
             0,
@@ -939,7 +826,29 @@ impl<C: DbCache> DbCacheWrapper<C> {
     }
 
     pub(crate) async fn flush_to_disk(&self) -> Result<(), crate::Error> {
-        self.cache.flush_scope(self.db_cache_id).await
+        let mut result = Ok(());
+        for cache in self.caches() {
+            result = result.and(cache.flush_scope(self.db_cache_id).await);
+        }
+        result
+    }
+
+    /// Returns the cache for entries of `kind`.
+    fn cache_for(&self, kind: CacheKind) -> Option<&Arc<C>> {
+        match kind {
+            CacheKind::Block => self.block_cache.as_ref(),
+            CacheKind::Index | CacheKind::Filter | CacheKind::Stats => self.meta_cache.as_ref(),
+        }
+    }
+
+    /// Returns each cache once, also when both halves share it.
+    fn caches(&self) -> impl Iterator<Item = &Arc<C>> {
+        let meta_cache = if is_shared(&self.block_cache, &self.meta_cache) {
+            None
+        } else {
+            self.meta_cache.as_ref()
+        };
+        self.block_cache.iter().chain(meta_cache)
     }
 }
 
@@ -1003,13 +912,15 @@ impl<C: DbCache> DbCache for DbCacheWrapper<C> {
         kind: CacheKind,
         key: &CachedKey,
     ) -> Result<Option<CachedEntry>, crate::Error> {
-        let scoped_key = self.scoped_key(key);
-        let entry = match self.cache.get(kind, &scoped_key).await {
-            Ok(e) => e,
-            Err(err) => {
-                self.record_get_err(kind.label(), &err);
-                return Err(err);
-            }
+        let entry = match self.cache_for(kind) {
+            Some(cache) => match cache.get(kind, &self.scoped_key(key)).await {
+                Ok(e) => e,
+                Err(err) => {
+                    self.record_get_err(kind.label(), &err);
+                    return Err(err);
+                }
+            },
+            None => None,
         };
         let (hit, miss) = self.stats.hit_miss(kind);
         if entry.is_some() {
@@ -1021,25 +932,44 @@ impl<C: DbCache> DbCache for DbCacheWrapper<C> {
     }
 
     async fn insert(&self, key: CachedKey, value: CachedEntry) {
-        let scoped_key = self.scoped_key(&key);
-        self.cache.insert(scoped_key, value).await;
+        // EncodedFilters only exist as the transient output of disk-cache deserialization, which
+        // happens inside the underlying cache impl (foyer) and never flows back through this
+        // method. A direct insert of an encoded entry would indicate the invariant was bypassed.
+        if let CachedItem::EncodedFilters(_) = value.item {
+            error!(
+                "DbCacheWrapper::insert called with EncodedFilters; encoded entries only exist \
+                 inside foyer's deserialization path"
+            );
+            debug_assert!(false, "EncodedFilters in DbCacheWrapper::insert");
+            return;
+        }
+        let kind = value.kind();
+        match self.cache_for(kind) {
+            Some(cache) => cache.insert(self.scoped_key(&key), value).await,
+            None => trace!("no {} cache available for insertion", kind.label()),
+        }
     }
 
     #[allow(dead_code)]
     async fn remove(&self, key: &CachedKey) {
+        // A key is in at most one of the caches, so removing it from both is safe.
         let scoped_key = self.scoped_key(key);
-        self.cache.remove(&scoped_key).await
+        for cache in self.caches() {
+            cache.remove(&scoped_key).await;
+        }
     }
 
     fn entry_count(&self) -> u64 {
-        self.cache.entry_count()
+        self.caches().map(|cache| cache.entry_count()).sum()
     }
 
     async fn close(&self) -> Result<(), crate::Error> {
-        match self.owner {
-            CacheOwner::Db => self.cache.close().await,
-            CacheOwner::Caller => Ok(()),
+        if let CacheOwner::Db = self.owner {
+            for cache in self.caches() {
+                cache.close().await?;
+            }
         }
+        Ok(())
     }
 
     async fn fetch(
@@ -1048,8 +978,10 @@ impl<C: DbCache> DbCache for DbCacheWrapper<C> {
         key: CachedKey,
         loader: CacheLoader,
     ) -> Result<CacheFetch, crate::Error> {
-        let scoped_key = self.scoped_key(&key);
-        let result = self.cache.fetch(kind, scoped_key, loader).await;
+        let result = match self.cache_for(kind) {
+            Some(cache) => cache.fetch(kind, self.scoped_key(&key), loader).await,
+            None => loader().await.map(CacheFetch::miss),
+        };
         self.record_fetch_outcome(kind, &result);
         result
     }
@@ -1085,22 +1017,17 @@ type DefaultInnerCache = moka::MokaCache;
 #[cfg(not(any(feature = "foyer", feature = "moka")))]
 type DefaultInnerCache = NoDbCache;
 
-/// The cache that a database uses when the caller sets no cache. It is a [`SplitCache`] of
-/// `foyer` caches, `moka` caches, or no caches, in that order of preference.
+/// The cache type that a database uses when the caller sets no cache. It is a `foyer` cache, a
+/// `moka` cache, or no cache, in that order of preference. The database makes one cache of this
+/// type for blocks and one for metadata.
 ///
 /// Because Cargo feature unification can enable `foyer` elsewhere in a workspace, callers that
 /// supply an explicit cache should name `Db<MyCache>` rather than relying on `DefaultDbCache`
 /// matching a particular feature-selected backend.
-pub type DefaultDbCache = SplitCache<DefaultInnerCache, DefaultInnerCache>;
-
-pub(crate) fn new_default_db_cache() -> DefaultDbCache {
-    SplitCache::new()
-        .with_block_cache(default_inner_cache(DEFAULT_BLOCK_CACHE_CAPACITY))
-        .with_meta_cache(default_inner_cache(DEFAULT_META_CACHE_CAPACITY))
-}
+pub type DefaultDbCache = DefaultInnerCache;
 
 #[cfg(feature = "foyer")]
-fn default_inner_cache(max_capacity: u64) -> Option<Arc<DefaultInnerCache>> {
+pub(crate) fn default_cache(max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
     Some(Arc::new(foyer::FoyerCache::new_with_opts(
         foyer::FoyerCacheOptions {
             max_capacity,
@@ -1110,7 +1037,7 @@ fn default_inner_cache(max_capacity: u64) -> Option<Arc<DefaultInnerCache>> {
 }
 
 #[cfg(all(not(feature = "foyer"), feature = "moka"))]
-fn default_inner_cache(max_capacity: u64) -> Option<Arc<DefaultInnerCache>> {
+pub(crate) fn default_cache(max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
     Some(Arc::new(moka::MokaCache::new_with_opts(
         moka::MokaCacheOptions {
             max_capacity,
@@ -1121,7 +1048,7 @@ fn default_inner_cache(max_capacity: u64) -> Option<Arc<DefaultInnerCache>> {
 }
 
 #[cfg(not(any(feature = "foyer", feature = "moka")))]
-fn default_inner_cache(_max_capacity: u64) -> Option<Arc<DefaultInnerCache>> {
+pub(crate) fn default_cache(_max_capacity: u64) -> Option<Arc<DefaultDbCache>> {
     None
 }
 
@@ -1309,7 +1236,6 @@ mod tests {
 
     use crate::db_cache::{
         CacheFetch, CacheLoader, CacheLookup, CachedEntry, CachedKey, DbCache, DbCacheWrapper,
-        SplitCache,
     };
     use crate::db_state::SsTableId;
     use crate::filter_policy::{BloomFilterPolicy, FilterPolicy, NamedFilter};
@@ -1385,8 +1311,10 @@ mod tests {
                     .unwrap());
                 let entry = CachedEntry::with_block(&builder.build().unwrap());
                 let block = entry.block().unwrap();
+                let inner = Arc::new(ReportedLookupCache { lookup, entry });
                 let cache = DbCacheWrapper::new(
-                    Arc::new(ReportedLookupCache { lookup, entry }),
+                    Some(inner.clone()),
+                    Some(inner),
                     &helper,
                     Arc::new(DefaultSystemClock::default()),
                     1,
@@ -1431,16 +1359,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetch_lookup_outcomes_split_cache() {
-        check_fetch_lookup_outcomes(Arc::new(SplitCache::new()), false).await;
+    async fn test_fetch_lookup_outcomes_wrapper_without_caches() {
+        let cache = DbCacheWrapper::<TestCache>::unscoped_split(None, None);
+        check_fetch_lookup_outcomes(cache, false).await;
     }
 
     #[tokio::test]
-    async fn test_fetch_lookup_outcomes_split_cache_with_delegates() {
-        let cache = SplitCache::new()
-            .with_block_cache(Some(Arc::new(TestCache::new())))
-            .with_meta_cache(Some(Arc::new(TestCache::new())));
-        check_fetch_lookup_outcomes(Arc::new(cache), true).await;
+    async fn test_fetch_lookup_outcomes_wrapper_with_split_caches() {
+        let cache = DbCacheWrapper::unscoped_split(
+            Some(Arc::new(TestCache::new())),
+            Some(Arc::new(TestCache::new())),
+        );
+        check_fetch_lookup_outcomes(cache, true).await;
     }
 
     #[cfg(feature = "foyer")]
@@ -1835,7 +1765,8 @@ mod tests {
         let helper = MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default());
         let failing_cache = Arc::new(super::test_utils::FailingCache);
         let cache = DbCacheWrapper::new(
-            failing_cache,
+            Some(failing_cache.clone()),
+            Some(failing_cache),
             &helper,
             Arc::new(DefaultSystemClock::default()),
             1,
@@ -1863,14 +1794,16 @@ mod tests {
         let system_clock = Arc::new(DefaultSystemClock::default());
         let shared_cache = Arc::new(TestCache::new());
         let cache_a = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_a,
             system_clock.clone(),
             1,
             CacheOwner::Caller,
         );
         let cache_b = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_b,
             system_clock,
             2,
@@ -1926,14 +1859,16 @@ mod tests {
         let system_clock = Arc::new(DefaultSystemClock::default());
         let shared_cache = Arc::new(TestCache::new());
         let cache_a = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_a,
             system_clock.clone(),
             1,
             CacheOwner::Caller,
         );
         let cache_b = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_b,
             system_clock,
             2,
@@ -1965,14 +1900,16 @@ mod tests {
         let system_clock = Arc::new(DefaultSystemClock::default());
         let shared_cache = Arc::new(TestCache::new());
         let cache_a = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_a,
             system_clock.clone(),
             1,
             CacheOwner::Caller,
         );
         let cache_b = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_b,
             system_clock,
             2,
@@ -2005,14 +1942,16 @@ mod tests {
         let system_clock = Arc::new(DefaultSystemClock::default());
         let shared_cache = Arc::new(TestCache::new());
         let cache_a = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_a,
             system_clock.clone(),
             1,
             CacheOwner::Caller,
         );
         let cache_b = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_b,
             system_clock,
             2,
@@ -2041,12 +1980,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_split_cache_flush_scope_attempts_meta_cache_despite_block_cache_error() {
+    async fn test_flush_to_disk_attempts_meta_cache_despite_block_cache_error() {
+        db_cache_enum! {
+            enum MixedCache {
+                Failing(super::test_utils::FailingCache),
+                Test(Arc<TestCache>),
+            }
+        }
+
         let meta = Arc::new(TestCache::new());
-        let split = SplitCache::new()
-            .with_block_cache(Some(Arc::new(super::test_utils::FailingCache)))
-            .with_meta_cache(Some(meta.clone()))
-            .build();
+        let wrapper = DbCacheWrapper::unscoped_split(
+            Some(Arc::new(MixedCache::Failing(
+                super::test_utils::FailingCache,
+            ))),
+            Some(Arc::new(MixedCache::Test(meta.clone()))),
+        );
         let key = CachedKey::from((SST_ID, 6u64));
         meta.insert(
             key.clone(),
@@ -2054,7 +2002,7 @@ mod tests {
         )
         .await;
 
-        let result = split.flush_scope(0).await;
+        let result = wrapper.flush_to_disk().await;
 
         assert!(result.is_err(), "block cache's error should surface");
         assert!(
@@ -2073,7 +2021,8 @@ mod tests {
         // given: a wrapper (simulating a `Db` reopen passed the same caller-supplied
         // db_cache_id) populates an entry...
         let first_open = DbCacheWrapper::new(
-            shared_cache.clone(),
+            Some(shared_cache.clone()),
+            Some(shared_cache.clone()),
             &recorder_1,
             system_clock.clone(),
             1,
@@ -2090,7 +2039,8 @@ mod tests {
 
         // when: a brand-new wrapper is constructed with the *same* db_cache_id...
         let reopened = DbCacheWrapper::new(
-            shared_cache,
+            Some(shared_cache.clone()),
+            Some(shared_cache),
             &recorder_2,
             system_clock,
             1,
@@ -2166,19 +2116,15 @@ mod tests {
         assert_eq!(clamps.load(Ordering::Relaxed), 1);
     }
 
-    type TestWrapper = DbCacheWrapper<SplitCache<TestCache, TestCache>>;
+    type TestWrapper = DbCacheWrapper<TestCache>;
 
     #[fixture]
     fn cache() -> (TestWrapper, Arc<DefaultMetricsRecorder>) {
         let recorder = Arc::new(DefaultMetricsRecorder::new());
         let helper = MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default());
-        let cache = SplitCache::new()
-            .with_block_cache(Some(Arc::new(TestCache::new())))
-            .with_meta_cache(Some(Arc::new(TestCache::new())))
-            .build();
-
         let wrapper = DbCacheWrapper::new(
-            Arc::new(cache),
+            Some(Arc::new(TestCache::new())),
+            Some(Arc::new(TestCache::new())),
             &helper,
             Arc::new(DefaultSystemClock::default()),
             1,
@@ -2263,7 +2209,8 @@ mod tests {
             marker,
         });
         let unowned = DbCacheWrapper::new(
-            probe.clone(),
+            Some(probe.clone()),
+            Some(probe.clone()),
             &MetricsRecorderHelper::noop(),
             Arc::new(DefaultSystemClock::default()),
             0,
@@ -2314,7 +2261,8 @@ mod tests {
         );
 
         let owned = DbCacheWrapper::new(
-            probe.clone(),
+            Some(probe.clone()),
+            Some(probe.clone()),
             &MetricsRecorderHelper::noop(),
             Arc::new(DefaultSystemClock::default()),
             0,

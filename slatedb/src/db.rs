@@ -12873,7 +12873,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_db_reader_cache_scoping() {
-        use crate::db_cache::SplitCache;
+        use crate::db_cache::test_utils::TestCache;
 
         // Create two separate databases
         let object_store_a: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -12899,7 +12899,7 @@ mod tests {
         db_b.close().await.unwrap();
 
         // Create a shared cache
-        let shared_cache = Arc::new(SplitCache::new());
+        let shared_cache = Arc::new(TestCache::new());
 
         // Open both databases as readers with the shared cache
         let reader_a = DbReaderBuilder::new("/tmp/test_reader_cache_a", object_store_a)

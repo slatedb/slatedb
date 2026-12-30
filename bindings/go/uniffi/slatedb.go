@@ -727,6 +727,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_dbbuilder_with_db_caches()
+		})
+		if checksum != 29469 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbbuilder_with_db_caches: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_dbbuilder_with_filter_policies()
 		})
 		if checksum != 9193 {
@@ -840,6 +849,15 @@ func uniffiCheckChecksums() {
 		if checksum != 43175 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbreaderbuilder_with_db_cache_disabled: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_dbreaderbuilder_with_db_caches()
+		})
+		if checksum != 2254 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbreaderbuilder_with_db_caches: UniFFI API checksum mismatch")
 		}
 	}
 	{
@@ -2109,15 +2127,6 @@ func uniffiCheckChecksums() {
 		if checksum != 35589 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_constructor_dbcache_new_moka_cache: UniFFI API checksum mismatch")
-		}
-	}
-	{
-		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
-			return C.uniffi_slatedb_uniffi_checksum_constructor_dbcache_new_split_cache()
-		})
-		if checksum != 36494 {
-			// If this happens try cleaning and rebuilding your project
-			panic("slatedb: uniffi_slatedb_uniffi_checksum_constructor_dbcache_new_split_cache: UniFFI API checksum mismatch")
 		}
 	}
 	{
@@ -5277,6 +5286,9 @@ type DbBuilderInterface interface {
 	WithDbCache(dbCache *DbCache, dbCacheId uint64) error
 	// Disables the SST block and metadata cache.
 	WithDbCacheDisabled() error
+	// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
+	// kind of entry. `db_cache_id` works as for `with_db_cache`.
+	WithDbCaches(blockCache **DbCache, metaCache **DbCache, dbCacheId uint64) error
 	// Sets the filter policies used for SST filter construction and evaluation.
 	//
 	// Pass an empty vec to disable filters entirely. When unset, the default
@@ -5408,6 +5420,19 @@ func (_self *DbBuilder) WithDbCacheDisabled() error {
 	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
 		C.uniffi_slatedb_uniffi_fn_method_dbbuilder_with_db_cache_disabled(
 			_pointer, _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
+// kind of entry. `db_cache_id` works as for `with_db_cache`.
+func (_self *DbBuilder) WithDbCaches(blockCache **DbCache, metaCache **DbCache, dbCacheId uint64) error {
+	_pointer := _self.ffiObject.incrementPointer("*DbBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_dbbuilder_with_db_caches(
+			_pointer, FfiConverterOptionalDbCacheINSTANCE.Lower(blockCache), FfiConverterOptionalDbCacheINSTANCE.Lower(metaCache), FfiConverterUint64INSTANCE.Lower(dbCacheId), _uniffiStatus)
 		return false
 	})
 	return _uniffiErr.AsError()
@@ -5614,21 +5639,6 @@ func DbCacheNewFoyerCache(options FoyerCacheOptions) (*DbCache, error) {
 func DbCacheNewMokaCache(options MokaCacheOptions) (*DbCache, error) {
 	_uniffiRV, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) C.uint64_t {
 		return C.uniffi_slatedb_uniffi_fn_constructor_dbcache_new_moka_cache(FfiConverterMokaCacheOptionsINSTANCE.Lower(options), _uniffiStatus)
-	})
-	if _uniffiErr != nil {
-		var _uniffiDefaultValue *DbCache
-		return _uniffiDefaultValue, _uniffiErr
-	} else {
-		return FfiConverterDbCacheINSTANCE.Lift(_uniffiRV), nil
-	}
-}
-
-// Creates a new split cache with separate block and metadata capacities.
-//
-// Each half must be a Foyer or Moka cache. A split cache cannot hold another split cache.
-func DbCacheNewSplitCache(blockCache *DbCache, metaCache *DbCache) (*DbCache, error) {
-	_uniffiRV, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) C.uint64_t {
-		return C.uniffi_slatedb_uniffi_fn_constructor_dbcache_new_split_cache(FfiConverterDbCacheINSTANCE.Lower(blockCache), FfiConverterDbCacheINSTANCE.Lower(metaCache), _uniffiStatus)
 	})
 	if _uniffiErr != nil {
 		var _uniffiDefaultValue *DbCache
@@ -6461,6 +6471,9 @@ type DbReaderBuilderInterface interface {
 	WithDbCache(dbCache *DbCache, dbCacheId uint64) error
 	// Disables the SST block and metadata cache.
 	WithDbCacheDisabled() error
+	// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
+	// kind of entry. `db_cache_id` works as for `with_db_cache`.
+	WithDbCaches(blockCache **DbCache, metaCache **DbCache, dbCacheId uint64) error
 	// Sets the filter policies used when decoding SST filter blocks.
 	//
 	// Must match (or be a superset of) the writer's policies so SST filter
@@ -6570,6 +6583,19 @@ func (_self *DbReaderBuilder) WithDbCacheDisabled() error {
 	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
 		C.uniffi_slatedb_uniffi_fn_method_dbreaderbuilder_with_db_cache_disabled(
 			_pointer, _uniffiStatus)
+		return false
+	})
+	return _uniffiErr.AsError()
+}
+
+// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
+// kind of entry. `db_cache_id` works as for `with_db_cache`.
+func (_self *DbReaderBuilder) WithDbCaches(blockCache **DbCache, metaCache **DbCache, dbCacheId uint64) error {
+	_pointer := _self.ffiObject.incrementPointer("*DbReaderBuilder")
+	defer _self.ffiObject.decrementPointer()
+	_, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) bool {
+		C.uniffi_slatedb_uniffi_fn_method_dbreaderbuilder_with_db_caches(
+			_pointer, FfiConverterOptionalDbCacheINSTANCE.Lower(blockCache), FfiConverterOptionalDbCacheINSTANCE.Lower(metaCache), FfiConverterUint64INSTANCE.Lower(dbCacheId), _uniffiStatus)
 		return false
 	})
 	return _uniffiErr.AsError()
@@ -15967,6 +15993,47 @@ type FfiDestroyerOptionalBytes struct{}
 func (_ FfiDestroyerOptionalBytes) Destroy(value *[]byte) {
 	if value != nil {
 		FfiDestroyerBytes{}.Destroy(*value)
+	}
+}
+
+type FfiConverterOptionalDbCache struct{}
+
+var FfiConverterOptionalDbCacheINSTANCE = FfiConverterOptionalDbCache{}
+
+func (c FfiConverterOptionalDbCache) Lift(rb RustBufferI) **DbCache {
+	return LiftFromRustBuffer[**DbCache](c, rb)
+}
+
+func (_ FfiConverterOptionalDbCache) Read(reader io.Reader) **DbCache {
+	if readInt8(reader) == 0 {
+		return nil
+	}
+	temp := FfiConverterDbCacheINSTANCE.Read(reader)
+	return &temp
+}
+
+func (c FfiConverterOptionalDbCache) Lower(value **DbCache) C.RustBuffer {
+	return LowerIntoRustBuffer[**DbCache](c, value)
+}
+
+func (c FfiConverterOptionalDbCache) LowerExternal(value **DbCache) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[**DbCache](c, value))
+}
+
+func (_ FfiConverterOptionalDbCache) Write(writer io.Writer, value **DbCache) {
+	if value == nil {
+		writeInt8(writer, 0)
+	} else {
+		writeInt8(writer, 1)
+		FfiConverterDbCacheINSTANCE.Write(writer, *value)
+	}
+}
+
+type FfiDestroyerOptionalDbCache struct{}
+
+func (_ FfiDestroyerOptionalDbCache) Destroy(value **DbCache) {
+	if value != nil {
+		FfiDestroyerDbCache{}.Destroy(*value)
 	}
 }
 

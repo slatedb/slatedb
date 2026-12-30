@@ -13,7 +13,7 @@ use slatedb::{
     db_cache::{
         foyer::{FoyerCache, FoyerCacheOptions},
         foyer_hybrid::FoyerHybridCache,
-        CachedEntry, SplitCache,
+        CachedEntry, DbCache,
     },
     Error, IsolationLevel,
 };
@@ -148,7 +148,7 @@ pub(crate) struct DbArgs {
 
 impl DbArgs {
     /// Returns the settings and the cache that the arguments select.
-    pub(crate) async fn config(&self) -> Result<(Settings, Arc<BenchDbCache>), Error> {
+    pub(crate) async fn config(&self) -> Result<(Settings, BenchCaches), Error> {
         let settings = if let Some(path) = &self.db_options_path {
             Settings::from_file(path)?
         } else {
@@ -181,14 +181,12 @@ impl DbArgs {
                 )))
             })
         };
-        let db_cache = Arc::new(
-            SplitCache::new()
-                .with_block_cache(block_cache)
-                .with_meta_cache(meta_cache)
-                .build(),
-        );
+        let caches = BenchCaches {
+            block: block_cache,
+            meta: meta_cache,
+        };
 
-        Ok((settings, db_cache))
+        Ok((settings, caches))
     }
 }
 
@@ -213,8 +211,30 @@ async fn hybrid_cache(memory_bytes: u64, dir: &Path, disk_bytes: u64) -> Arc<Ben
     Arc::new(BenchCache::Hybrid(FoyerHybridCache::new_with_cache(cache)))
 }
 
-/// The cache that the bencher passes to the database.
-pub(crate) type BenchDbCache = SplitCache<BenchCache, BenchCache>;
+/// The block and metadata caches that the arguments select. Both can be the same cache.
+pub(crate) struct BenchCaches {
+    pub(crate) block: Option<Arc<BenchCache>>,
+    pub(crate) meta: Option<Arc<BenchCache>>,
+}
+
+impl BenchCaches {
+    /// Closes each cache once.
+    pub(crate) async fn close(&self) -> Result<(), Error> {
+        if let Some(block) = &self.block {
+            block.close().await?;
+        }
+        if let Some(meta) = &self.meta {
+            if !self
+                .block
+                .as_ref()
+                .is_some_and(|block| Arc::ptr_eq(block, meta))
+            {
+                meta.close().await?;
+            }
+        }
+        Ok(())
+    }
+}
 
 slatedb::db_cache_enum! {
     /// A block or metadata cache that the arguments select.

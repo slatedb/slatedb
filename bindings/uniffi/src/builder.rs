@@ -79,7 +79,19 @@ impl DbBuilder {
     /// `Db`/`DbReader` sharing the same cache; the caller is responsible for its
     /// uniqueness and stability across reopens.
     pub fn with_db_cache(&self, db_cache: Arc<DbCache>, db_cache_id: u64) -> Result<(), Error> {
-        self.update_builder(|builder| builder.with_db_cache(db_cache.inner.clone(), db_cache_id))
+        self.update_builder(|builder| builder.with_db_cache(db_cache, db_cache_id))
+            .map_err(Into::into)
+    }
+
+    /// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
+    /// kind of entry. `db_cache_id` works as for `with_db_cache`.
+    pub fn with_db_caches(
+        &self,
+        block_cache: Option<Arc<DbCache>>,
+        meta_cache: Option<Arc<DbCache>>,
+        db_cache_id: u64,
+    ) -> Result<(), Error> {
+        self.update_builder(|builder| builder.with_db_caches(block_cache, meta_cache, db_cache_id))
             .map_err(Into::into)
     }
 
@@ -243,7 +255,19 @@ impl DbReaderBuilder {
     /// `Db`/`DbReader` sharing the same cache; the caller is responsible for its
     /// uniqueness and stability across reopens.
     pub fn with_db_cache(&self, db_cache: Arc<DbCache>, db_cache_id: u64) -> Result<(), Error> {
-        self.update_builder(|builder| builder.with_db_cache(db_cache.inner.clone(), db_cache_id))
+        self.update_builder(|builder| builder.with_db_cache(db_cache, db_cache_id))
+            .map_err(Into::into)
+    }
+
+    /// Sets one cache for data blocks and another for metadata. Pass no cache to not cache that
+    /// kind of entry. `db_cache_id` works as for `with_db_cache`.
+    pub fn with_db_caches(
+        &self,
+        block_cache: Option<Arc<DbCache>>,
+        meta_cache: Option<Arc<DbCache>>,
+        db_cache_id: u64,
+    ) -> Result<(), Error> {
+        self.update_builder(|builder| builder.with_db_caches(block_cache, meta_cache, db_cache_id))
             .map_err(Into::into)
     }
 

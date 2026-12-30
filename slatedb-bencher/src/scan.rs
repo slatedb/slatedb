@@ -145,11 +145,11 @@ fn dump_stats(stats: &ScanStats, elapsed: Duration, complete: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::{BencherArgs, BencherCommands};
+    use crate::args::{BenchCaches, BencherArgs, BencherCommands};
     use clap::Parser;
     use object_store::memory::InMemory;
     use slatedb::config::{FlushOptions, FlushType};
-    use slatedb::db_cache::{CacheKind, DbCache};
+    use slatedb::db_cache::{CacheKind, CachedKey, DbCache};
 
     #[tokio::test]
     async fn scan_counts_rows_at_the_limit_and_at_eof() {
@@ -240,35 +240,34 @@ mod tests {
         };
         for block_cache_size in [None, Some(1024 * 1024)] {
             args.db_args.block_cache_size = block_cache_size;
-            let (mut config, cache) = args.db_args.config().await.unwrap();
+            let (mut config, caches) = args.db_args.config().await.unwrap();
             config.compactor_options = None;
             let db = Arc::new(
                 Db::builder("scan", store.clone())
                     .with_settings(config)
-                    .with_db_cache(cache.clone(), 0)
+                    .with_db_caches(caches.block.clone(), caches.meta.clone(), 0)
                     .build()
                     .await
                     .unwrap(),
             );
             let cache_key = (db.manifest().l0().front().unwrap().sst.id, 0).into();
-            assert!(cache
-                .get(CacheKind::Block, &cache_key)
-                .await
-                .unwrap()
-                .is_none());
+            assert!(!block_cached(&caches, &cache_key).await);
             for _ in 0..2 {
                 assert_eq!(run(db.clone(), args.clone()).await.unwrap().rows, 1);
                 assert_eq!(
-                    cache
-                        .get(CacheKind::Block, &cache_key)
-                        .await
-                        .unwrap()
-                        .is_some(),
+                    block_cached(&caches, &cache_key).await,
                     block_cache_size.is_some()
                 );
             }
             db.close().await.unwrap();
-            cache.close().await.unwrap();
+            caches.close().await.unwrap();
+        }
+    }
+
+    async fn block_cached(caches: &BenchCaches, key: &CachedKey) -> bool {
+        match &caches.block {
+            Some(cache) => cache.get(CacheKind::Block, key).await.unwrap().is_some(),
+            None => false,
         }
     }
 }

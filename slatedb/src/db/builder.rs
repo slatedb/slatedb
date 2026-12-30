@@ -136,7 +136,10 @@ use crate::config::GarbageCollectorOptions;
 use crate::config::{CompactionWorkerOptions, CompactorOptions};
 use crate::config::{EpochClaim, Settings, SstBlockSize};
 use crate::db::{Db, DbInner};
-use crate::db_cache::{CacheOwner, DbCache, DbCacheAndScope, DbCacheWrapper, DefaultDbCache};
+use crate::db_cache::{
+    default_cache, CacheOwner, DbCache, DbCacheAndScope, DbCacheWrapper, DefaultDbCache,
+    DEFAULT_BLOCK_CACHE_CAPACITY, DEFAULT_META_CACHE_CAPACITY,
+};
 use crate::db_reader::{DbReader, DbReaderMode};
 use crate::db_status::{ClosedResultWriter, DbStatusManager};
 use crate::dispatcher::MessageHandlerExecutor;
@@ -293,7 +296,9 @@ impl<P: Into<Path>, C: DbCache> DbBuilder<P, C> {
     /// Sets the cache to use for the database for caching sst blocks
     ///
     /// SlateDB uses a cache to efficiently store and retrieve blocks and SST metadata locally.
-    /// [`DefaultDbCache`] is used by default.
+    /// By default, SlateDB makes two [`DefaultDbCache`] caches: one for blocks and one for
+    /// metadata. This method uses `db_cache` for both. To set two caches, use
+    /// [`Self::with_db_caches`].
     ///
     /// A cache passed in here remains owned by the caller: it is safe to share it across
     /// multiple `Db`/`DbReader` instances, and [`Db::close`](crate::Db::close) will *not*
@@ -307,20 +312,44 @@ impl<P: Into<Path>, C: DbCache> DbBuilder<P, C> {
         db_cache: Arc<C2>,
         db_cache_id: u64,
     ) -> DbBuilder<P, C2> {
-        let db_cache = DbCacheAndScope::new(db_cache, db_cache_id, CacheOwner::Caller);
+        let db_cache = DbCacheAndScope::new(
+            Some(db_cache.clone()),
+            Some(db_cache),
+            db_cache_id,
+            CacheOwner::Caller,
+        );
         self.retype(|_| Some(db_cache))
     }
 
-    /// Changes the cache type by passing the current cache to `f`. Use it to keep the default
-    /// cache but put it inside your own [`DbCache`] type. In contrast, [`Self::with_db_cache`]
-    /// replaces the current cache with a new cache of any type.
+    /// Sets one cache for data blocks and another for metadata (indexes, filters, and stats).
+    /// Pass `None` to not cache that kind of entry. Both caches have the same type. To use two
+    /// cache implementations, put them in an enum made with
+    /// [`db_cache_enum!`](crate::db_cache_enum).
     ///
-    /// `f` runs only if a cache is set. If the cache is disabled, only the builder type changes.
+    /// Ownership and `db_cache_id` work as for [`Self::with_db_cache`].
+    pub fn with_db_caches<C2: DbCache>(
+        self,
+        block_cache: Option<Arc<C2>>,
+        meta_cache: Option<Arc<C2>>,
+        db_cache_id: u64,
+    ) -> DbBuilder<P, C2> {
+        let db_cache =
+            DbCacheAndScope::new(block_cache, meta_cache, db_cache_id, CacheOwner::Caller);
+        self.retype(|_| Some(db_cache))
+    }
+
+    /// Changes the cache type by passing each current cache to `f`. Use it to keep the default
+    /// caches but put them inside your own [`DbCache`] type. In contrast, [`Self::with_db_cache`]
+    /// replaces the current caches with new caches of any type.
+    ///
+    /// `f` runs once for each cache that is set: once if the block and metadata caches are the
+    /// same cache, and twice for the default caches. If the cache is disabled, only the builder
+    /// type changes.
     ///
     /// The `db_cache_id` and the owner do not change. If SlateDB made the cache (the default
-    /// cache), [`Db::close`](crate::Db::close) closes the cache that `f` returns. If you passed the
+    /// cache), [`Db::close`](crate::Db::close) closes the caches that `f` returns. If you passed the
     /// cache to [`Self::with_db_cache`], you must still close it yourself.
-    pub fn map_db_cache<C2: DbCache>(self, f: impl FnOnce(Arc<C>) -> Arc<C2>) -> DbBuilder<P, C2> {
+    pub fn map_db_cache<C2: DbCache>(self, f: impl FnMut(Arc<C>) -> Arc<C2>) -> DbBuilder<P, C2> {
         self.retype(|cache| cache.map(|c| c.map(f)))
     }
 
@@ -659,7 +688,8 @@ impl<P: Into<Path>, C: DbCache> DbBuilder<P, C> {
         let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
         let db_cache = self.db_cache.as_ref().map(|db_cache| {
             Arc::new(DbCacheWrapper::new(
-                db_cache.cache.clone(),
+                db_cache.block_cache.clone(),
+                db_cache.meta_cache.clone(),
                 &recorder,
                 system_clock.clone(),
                 db_cache.db_cache_id,
@@ -1949,7 +1979,9 @@ impl<P: Into<Path>, C: DbCache> DbReaderBuilder<P, C> {
     /// Sets the cache to use for the database for caching sst blocks
     ///
     /// SlateDB uses a cache to efficiently store and retrieve blocks and SST metadata locally.
-    /// [`DefaultDbCache`] is used by default.
+    /// By default, SlateDB makes two [`DefaultDbCache`] caches: one for blocks and one for
+    /// metadata. This method uses `db_cache` for both. To set two caches, use
+    /// [`Self::with_db_caches`].
     ///
     /// A cache passed in here remains owned by the caller: it is safe to share it across
     /// multiple `Db`/`DbReader` instances, and [`DbReader::close`](crate::DbReader::close)
@@ -1964,22 +1996,46 @@ impl<P: Into<Path>, C: DbCache> DbReaderBuilder<P, C> {
         db_cache: Arc<C2>,
         db_cache_id: u64,
     ) -> DbReaderBuilder<P, C2> {
-        let db_cache = DbCacheAndScope::new(db_cache, db_cache_id, CacheOwner::Caller);
+        let db_cache = DbCacheAndScope::new(
+            Some(db_cache.clone()),
+            Some(db_cache),
+            db_cache_id,
+            CacheOwner::Caller,
+        );
         self.retype(|_| Some(db_cache))
     }
 
-    /// Changes the cache type by passing the current cache to `f`. Use it to keep the default
-    /// cache but put it inside your own [`DbCache`] type. In contrast, [`Self::with_db_cache`]
-    /// replaces the current cache with a new cache of any type.
+    /// Sets one cache for data blocks and another for metadata (indexes, filters, and stats).
+    /// Pass `None` to not cache that kind of entry. Both caches have the same type. To use two
+    /// cache implementations, put them in an enum made with
+    /// [`db_cache_enum!`](crate::db_cache_enum).
     ///
-    /// `f` runs only if a cache is set. If the cache is disabled, only the builder type changes.
+    /// Ownership and `db_cache_id` work as for [`Self::with_db_cache`].
+    pub fn with_db_caches<C2: DbCache>(
+        self,
+        block_cache: Option<Arc<C2>>,
+        meta_cache: Option<Arc<C2>>,
+        db_cache_id: u64,
+    ) -> DbReaderBuilder<P, C2> {
+        let db_cache =
+            DbCacheAndScope::new(block_cache, meta_cache, db_cache_id, CacheOwner::Caller);
+        self.retype(|_| Some(db_cache))
+    }
+
+    /// Changes the cache type by passing each current cache to `f`. Use it to keep the default
+    /// caches but put them inside your own [`DbCache`] type. In contrast, [`Self::with_db_cache`]
+    /// replaces the current caches with new caches of any type.
+    ///
+    /// `f` runs once for each cache that is set: once if the block and metadata caches are the
+    /// same cache, and twice for the default caches. If the cache is disabled, only the builder
+    /// type changes.
     ///
     /// The `db_cache_id` and the owner do not change. If SlateDB made the cache (the default
-    /// cache), [`DbReader::close`] closes the cache that `f` returns. If you passed the cache to
+    /// cache), [`DbReader::close`] closes the caches that `f` returns. If you passed the cache to
     /// [`Self::with_db_cache`], you must still close it yourself.
     pub fn map_db_cache<C2: DbCache>(
         self,
-        f: impl FnOnce(Arc<C>) -> Arc<C2>,
+        f: impl FnMut(Arc<C>) -> Arc<C2>,
     ) -> DbReaderBuilder<P, C2> {
         self.retype(|cache| cache.map(|c| c.map(f)))
     }
@@ -2136,7 +2192,8 @@ impl<P: Into<Path>, C: DbCache> DbReaderBuilder<P, C> {
 
         let wrapped_cache = self.db_cache.as_ref().map(|db_cache| {
             Arc::new(DbCacheWrapper::new(
-                db_cache.cache.clone(),
+                db_cache.block_cache.clone(),
+                db_cache.meta_cache.clone(),
                 &recorder,
                 self.system_clock.clone(),
                 db_cache.db_cache_id,
@@ -2192,7 +2249,8 @@ fn default_filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
 
 fn default_db_cache() -> Option<DbCacheAndScope<DefaultDbCache>> {
     Some(DbCacheAndScope::new(
-        Arc::new(crate::db_cache::new_default_db_cache()),
+        default_cache(DEFAULT_BLOCK_CACHE_CAPACITY),
+        default_cache(DEFAULT_META_CACHE_CAPACITY),
         0,
         CacheOwner::Db,
     ))

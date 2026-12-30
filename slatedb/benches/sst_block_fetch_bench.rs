@@ -26,7 +26,6 @@ use object_store::memory::InMemory;
 use pprof::criterion::{Output, PProfProfiler};
 use slatedb::config::{FlushOptions, FlushType, PutOptions, ScanOptions, Settings, WriteOptions};
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
-use slatedb::db_cache::SplitCache;
 use slatedb::Db;
 use tokio::runtime::Runtime;
 
@@ -51,19 +50,11 @@ fn settings(num_ssts: usize) -> Settings {
     }
 }
 
-fn block_cache() -> Arc<SplitCache<FoyerCache, FoyerCache>> {
-    let cache = |capacity| {
-        Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
-            max_capacity: capacity,
-            ..Default::default()
-        }))
-    };
-    Arc::new(
-        SplitCache::new()
-            .with_block_cache(Some(cache(256 * 1024 * 1024)))
-            .with_meta_cache(Some(cache(64 * 1024 * 1024)))
-            .build(),
-    )
+fn cache(capacity: u64) -> Option<Arc<FoyerCache>> {
+    Some(Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
+        max_capacity: capacity,
+        ..Default::default()
+    })))
 }
 
 fn scan_options() -> ScanOptions {
@@ -78,7 +69,7 @@ fn scan_options() -> ScanOptions {
 async fn build_db(path: &str, num_ssts: usize) -> Db {
     let db = Db::builder(path, Arc::new(InMemory::new()))
         .with_settings(settings(num_ssts))
-        .with_db_cache(block_cache(), 0)
+        .with_db_caches(cache(256 * 1024 * 1024), cache(64 * 1024 * 1024), 0)
         .build()
         .await
         .expect("failed to build db");

@@ -28,25 +28,25 @@ mod write_batch;
 mod write_handle;
 
 /// The core database type behind [`Db`].
-pub(crate) type CoreDb = slatedb::Db<db_cache::CacheImpl>;
+pub(crate) type CoreDb = slatedb::Db<db_cache::DbCache>;
 
 /// The core reader type behind [`DbReader`].
-pub(crate) type CoreDbReader = slatedb::DbReader<db_cache::CacheImpl>;
+pub(crate) type CoreDbReader = slatedb::DbReader<db_cache::DbCache>;
 
 /// The core iterator type behind [`DbIterator`].
-pub(crate) type CoreDbIterator = slatedb::DbIterator<db_cache::CacheImpl>;
+pub(crate) type CoreDbIterator = slatedb::DbIterator<db_cache::DbCache>;
 
 /// The core snapshot type behind [`DbSnapshot`].
-pub(crate) type CoreDbSnapshot = slatedb::DbSnapshot<db_cache::CacheImpl>;
+pub(crate) type CoreDbSnapshot = slatedb::DbSnapshot<db_cache::DbCache>;
 
 /// The core transaction type behind [`DbTransaction`].
-pub(crate) type CoreDbTransaction = slatedb::DbTransaction<db_cache::CacheImpl>;
+pub(crate) type CoreDbTransaction = slatedb::DbTransaction<db_cache::DbCache>;
 
 /// The core builder type behind [`DbBuilder`].
-pub(crate) type CoreDbBuilder = slatedb::DbBuilder<String, db_cache::CacheImpl>;
+pub(crate) type CoreDbBuilder = slatedb::DbBuilder<String, db_cache::DbCache>;
 
 /// The core builder type behind [`DbReaderBuilder`].
-pub(crate) type CoreDbReaderBuilder = slatedb::DbReaderBuilder<String, db_cache::CacheImpl>;
+pub(crate) type CoreDbReaderBuilder = slatedb::DbReaderBuilder<String, db_cache::DbCache>;
 
 /// Returns a core builder that uses the bindings' cache type.
 pub(crate) fn core_db_builder(
@@ -54,7 +54,7 @@ pub(crate) fn core_db_builder(
     object_store: std::sync::Arc<dyn slatedb::object_store::ObjectStore>,
 ) -> CoreDbBuilder {
     slatedb::Db::builder(path, object_store)
-        .map_db_cache(|cache| std::sync::Arc::new(db_cache::CacheImpl::Default(cache)))
+        .map_db_cache(|cache| std::sync::Arc::new(db_cache::DbCache::Foyer(cache)))
 }
 
 /// Returns a core reader builder that uses the bindings' cache type.
@@ -63,7 +63,7 @@ pub(crate) fn core_db_reader_builder(
     object_store: std::sync::Arc<dyn slatedb::object_store::ObjectStore>,
 ) -> CoreDbReaderBuilder {
     slatedb::DbReader::builder(path, object_store)
-        .map_db_cache(|cache| std::sync::Arc::new(db_cache::CacheImpl::Default(cache)))
+        .map_db_cache(|cache| std::sync::Arc::new(db_cache::DbCache::Foyer(cache)))
 }
 
 pub use admin::Admin;

@@ -39,7 +39,6 @@ use object_store::ObjectStore;
 use pprof::criterion::{Output, PProfProfiler};
 use slatedb::config::{CompactorOptions, FlushOptions, FlushType, ScanOptions, Settings};
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
-use slatedb::db_cache::SplitCache;
 use slatedb::{BloomFilterPolicy, Db, FilterPolicy, PrefixExtractor, PrefixTarget};
 use slatedb_common::clock::{DefaultSystemClock, SystemClock};
 use tokio::runtime::Runtime;
@@ -132,19 +131,11 @@ fn filter_policies() -> Vec<Arc<dyn FilterPolicy>> {
     )]
 }
 
-fn cache() -> Arc<SplitCache<FoyerCache, FoyerCache>> {
-    let cache = |capacity| {
-        Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
-            max_capacity: capacity,
-            ..Default::default()
-        }))
-    };
-    Arc::new(
-        SplitCache::new()
-            .with_block_cache(Some(cache(256 * 1024 * 1024)))
-            .with_meta_cache(Some(cache(64 * 1024 * 1024)))
-            .build(),
-    )
+fn cache(capacity: u64) -> Option<Arc<FoyerCache>> {
+    Some(Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
+        max_capacity: capacity,
+        ..Default::default()
+    })))
 }
 
 /// With `compactor` set, each compaction merges `SORTED_RUN_SOURCES` L0 SSTs
@@ -190,7 +181,7 @@ async fn open(
 ) -> Db {
     Db::builder(PATH, store)
         .with_settings(settings(compactor))
-        .with_db_cache(cache(), 0)
+        .with_db_caches(cache(256 * 1024 * 1024), cache(64 * 1024 * 1024), 0)
         .with_filter_policies(filter_policies())
         .with_fp_registry(fp_registry)
         .build()

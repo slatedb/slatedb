@@ -1328,7 +1328,6 @@ fn slatedb_io_error() -> SlateDBError {
 mod tests {
     use crate::config::TracingOptions;
     use crate::db_cache::CacheKind;
-    use crate::db_cache::NoDbCache;
     use crate::read_trace::{ReadTrace, SstTraceLevel};
     use crate::types::KeyValue;
     use bytes::Bytes;
@@ -1345,7 +1344,6 @@ mod tests {
     use crate::block_cache_policy::BlockCachePolicy;
     use crate::db_cache::test_utils::TestCache;
     use crate::db_cache::CacheTarget;
-    use crate::db_cache::SplitCache;
     use crate::db_cache::{CacheOwner, CachedKey, DbCache, DbCacheWrapper, DefaultDbCache};
     use crate::db_state::SstEpoch;
     use crate::db_state::{SsTableHandle, SsTableInfo};
@@ -1930,7 +1928,7 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "moka")]
     async fn test_tablestore_sst_and_partial_cache_hits() {
-        use crate::db_cache::{moka::MokaCache, SplitCache};
+        use crate::db_cache::moka::MokaCache;
 
         // Setup
         let os = Arc::new(InMemory::new());
@@ -1943,14 +1941,9 @@ mod tests {
         let block_cache = Arc::new(MokaCache::new());
         let meta_cache = Arc::new(MokaCache::new());
 
-        let split_cache = Arc::new(
-            SplitCache::new()
-                .with_block_cache(Some(block_cache.clone()))
-                .with_meta_cache(Some(meta_cache)),
-        );
-
         let wrapper = Arc::new(DbCacheWrapper::new(
-            split_cache,
+            Some(block_cache.clone()),
+            Some(meta_cache),
             &recorder,
             Arc::new(DefaultSystemClock::default()),
             1,
@@ -2153,12 +2146,14 @@ mod tests {
             .unwrap();
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
         let reader = TableStore::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
-            Some(DbCacheWrapper::unscoped(cache)),
+            Some(DbCacheWrapper::unscoped_split(
+                None,
+                Some(meta_cache.clone()),
+            )),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         );
@@ -2250,10 +2245,8 @@ mod tests {
                     .unwrap();
 
                 let meta_cache = Arc::new(TestCache::new());
-                let cache: Option<Arc<SplitCache<NoDbCache, TestCache>>> = if cache_enabled {
-                    Some(Arc::new(
-                        SplitCache::new().with_meta_cache(Some(meta_cache)),
-                    ))
+                let cache = if cache_enabled {
+                    Some(DbCacheWrapper::unscoped_split(None, Some(meta_cache)))
                 } else {
                     None
                 };
@@ -2261,7 +2254,7 @@ mod tests {
                     main_store,
                     format,
                     Path::from(ROOT),
-                    cache.map(DbCacheWrapper::unscoped),
+                    cache,
                     TableStoreKind::Main,
                     BlockCachePolicy::default(),
                 );
@@ -2349,7 +2342,7 @@ mod tests {
 
     struct ReadBlocksSpanTest {
         writer: TableStore,
-        reader: TableStore<SplitCache<TestCache, NoDbCache>>,
+        reader: TableStore<TestCache>,
         block_cache: Arc<TestCache>,
         handle: SsTableHandle,
         index: Arc<SsTableIndexOwned>,
@@ -2420,12 +2413,14 @@ mod tests {
                 .unwrap();
 
             let block_cache = Arc::new(TestCache::new());
-            let cache = Arc::new(SplitCache::new().with_block_cache(Some(block_cache.clone())));
             let reader = TableStore::new(
                 main_store,
                 format,
                 Path::from(ROOT),
-                Some(DbCacheWrapper::unscoped(cache)),
+                Some(DbCacheWrapper::unscoped_split(
+                    Some(block_cache.clone()),
+                    None,
+                )),
                 TableStoreKind::Main,
                 BlockCachePolicy::default(),
             );
@@ -2644,12 +2639,14 @@ mod tests {
             .unwrap();
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
         let reader = TableStore::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
-            Some(DbCacheWrapper::unscoped(cache)),
+            Some(DbCacheWrapper::unscoped_split(
+                None,
+                Some(meta_cache.clone()),
+            )),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         );
@@ -2713,12 +2710,14 @@ mod tests {
         assert!(handle.info.stats_len > 0);
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
         let reader = TableStore::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
-            Some(DbCacheWrapper::unscoped(cache)),
+            Some(DbCacheWrapper::unscoped_split(
+                None,
+                Some(meta_cache.clone()),
+            )),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         );
@@ -2759,14 +2758,9 @@ mod tests {
 
         let block_cache = Arc::new(TestCache::new());
         let meta_cache = Arc::new(TestCache::new());
-        let split_cache = Arc::new(
-            SplitCache::new()
-                .with_block_cache(Some(block_cache.clone()))
-                .with_meta_cache(Some(meta_cache)),
-        );
-
         let wrapper = Arc::new(DbCacheWrapper::new(
-            split_cache,
+            Some(block_cache.clone()),
+            Some(meta_cache),
             &recorder,
             Arc::new(DefaultSystemClock::default()),
             1,
@@ -2813,7 +2807,8 @@ mod tests {
         let recorder = slatedb_common::metrics::MetricsRecorderHelper::noop();
         let cache = Arc::new(TestCache::new());
         let wrapper = Arc::new(DbCacheWrapper::new(
-            cache.clone(),
+            Some(cache.clone()),
+            Some(cache.clone()),
             &recorder,
             Arc::new(DefaultSystemClock::default()),
             1,
