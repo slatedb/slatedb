@@ -52,7 +52,7 @@
 //! The coordinator emits complementary metrics (`jobs_claimed`, `jobs_reclaimed`,
 //! `worker_last_heartbeat_ms`) on its own recorder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -193,7 +193,13 @@ pub(crate) struct CompactionWorkerHandler {
     /// to `.compactions` with the next heartbeat tick (see
     /// [`Self::heartbeat_owned_jobs`]); progress reports themselves never
     /// write.
-    job_progress: BTreeMap<Ulid, Option<CompactionContext>>,
+    job_progress: BTreeMap<Ulid, ActiveJob>,
+}
+
+struct ActiveJob {
+    /// New for each claim, so messages from an earlier run do not match.
+    job_id: Ulid,
+    ctx: Option<CompactionContext>,
 }
 
 impl CompactionWorkerHandler {
@@ -300,18 +306,14 @@ impl CompactionWorkerHandler {
         }
     }
 
-    fn capacity(&self) -> usize {
-        self.options
-            .max_concurrent_compactions
-            .saturating_sub(self.job_progress.len())
-    }
-
     /// Scans `.compactions` for `Scheduled` entries without a worker, claims up
     /// to remaining capacity via CAS, then validates each claim against a
     /// manifest read *after* the claim and dispatches it to the executor.
     /// Claims that fail validation are released back to `Scheduled`.
     async fn poll_and_claim(&mut self) -> Result<(), SlateDBError> {
-        let capacity = self.capacity();
+        // Jobs stopped by this poll. None of them is claimed again until the
+        // next poll, also when the CAS write below retries.
+        let mut lost: BTreeSet<Ulid> = BTreeSet::new();
 
         // CAS loop: read latest, identify candidates, attempt write.
         // Candidates are filtered on their spec alone here; validating the
@@ -324,6 +326,33 @@ impl CompactionWorkerHandler {
             let mut dirty_compactions = stored.prepare_dirty()?;
             let compactor_epoch = dirty_compactions.value.compactor_epoch;
 
+            // Stop every local job this worker no longer owns before it claims
+            // more. A stale job keeps its destination in the executor, so a new
+            // job with the same destination would hit the executor's assert.
+            let newly_lost: Vec<Ulid> = self
+                .job_progress
+                .keys()
+                .copied()
+                .filter(|id| {
+                    dirty_compactions
+                        .value
+                        .get(id)
+                        .is_none_or(|c| !c.is_running_on(&self.worker_id))
+                })
+                .collect();
+            for id in newly_lost {
+                info!(
+                    "poll: lost ownership [worker_id={}, compaction_id={}]; stopping execution",
+                    self.worker_id, id
+                );
+                Self::stop_compaction_job(&self.executor, &mut self.job_progress, id);
+                lost.insert(id);
+            }
+            let capacity = self
+                .options
+                .max_concurrent_compactions
+                .saturating_sub(self.job_progress.len());
+
             let mut to_claim: Vec<Compaction> = Vec::new();
             for c in dirty_compactions
                 .value
@@ -335,19 +364,18 @@ impl CompactionWorkerHandler {
                     // a destination can never be executed; neither can become
                     // valid later, so skip them rather than claim and release.
                     warn!("skipping unrunnable compaction spec [id={}]", c.id());
-                } else if self.job_progress.contains_key(&c.id()) {
-                    // It's possible this worker tries to claim a job that it's already running.
-                    // This can happen if coordinator hasn't seen this worker's heartbeat yet,
-                    // and transitions the job back to `Scheduled`. We don't attempt to reclaim
-                    // the job since its context might have diverged or this worker might be
-                    // misbehaving. Instead, stop the local execution so a subsequent poll can
-                    // claim only after local bookkeeping has been cleared.
+                } else if lost.contains(&c.id()) {
+                    // This worker was running this job until this poll. This can happen if
+                    // the coordinator hasn't seen this worker's heartbeat yet, and transitions
+                    // the job back to `Scheduled`. We don't attempt to reclaim the job since
+                    // its context might have diverged or this worker might be misbehaving.
+                    // The local execution was stopped above, so a subsequent poll can claim
+                    // it after local bookkeeping has been cleared.
                     debug!(
-                        "skipping; this compaction is already running [worker_id={}, id={}]",
+                        "skipping; this compaction was running until this poll [worker_id={}, id={}]",
                         self.worker_id,
                         c.id()
                     );
-                    Self::stop_compaction_job(&self.executor, &mut self.job_progress, c.id());
                 } else if to_claim.len() < capacity {
                     to_claim.push(c.clone());
                 }
@@ -391,20 +419,22 @@ impl CompactionWorkerHandler {
         let manifest = self.manifest_store.read_latest_manifest().await?;
 
         for compaction in claimed {
-            match Self::build_job_args(
-                &compaction,
-                manifest.core(),
-                compactor_epoch,
-                &self.worker_id,
-            ) {
+            let job_id = self.rand.rng().gen_ulid(self.clock.as_ref());
+            match Self::build_job_args(&compaction, manifest.core(), compactor_epoch, job_id) {
                 Ok(args) => {
                     info!(
-                        "claimed compaction [worker_id={}, id={}]",
+                        "claimed compaction [worker_id={}, id={}, job_id={}]",
                         self.worker_id,
-                        compaction.id()
+                        compaction.id(),
+                        job_id
                     );
-                    self.job_progress
-                        .insert(compaction.id(), compaction.ctx().cloned());
+                    self.job_progress.insert(
+                        compaction.id(),
+                        ActiveJob {
+                            job_id,
+                            ctx: compaction.ctx().cloned(),
+                        },
+                    );
                     Self::dispatch_to_executor(&self.executor, args);
                 }
                 Err(e) => {
@@ -429,15 +459,18 @@ impl CompactionWorkerHandler {
     /// `bytes_processed` is *cumulative* per job (the running byte total), not
     /// a delta.
     fn record_progress(&mut self, id: Ulid, bytes_processed: u64, ctx: CompactionContext) {
-        if let Some(latest) = self.job_progress.get_mut(&id) {
+        if let Some((compaction_id, job)) =
+            self.job_progress.iter_mut().find(|(_, j)| j.job_id == id)
+        {
             debug!(
-                "buffered progress [worker_id={}, id={}, bytes={}, output_ssts={}]",
+                "buffered progress [worker_id={}, id={}, job_id={}, bytes={}, output_ssts={}]",
                 self.worker_id,
+                compaction_id,
                 id,
                 format_bytes_si(bytes_processed),
                 total_output_ssts(ctx.subcompactions())
             );
-            *latest = Some(ctx);
+            job.ctx = Some(ctx);
         }
     }
 
@@ -445,7 +478,7 @@ impl CompactionWorkerHandler {
         compaction: &Compaction,
         db_state: &ManifestCore,
         compactor_epoch: u64,
-        _worker_id: &str,
+        job_id: Ulid,
     ) -> Result<StartCompactionJobArgs, SlateDBError> {
         let destination = compaction
             .spec()
@@ -490,9 +523,7 @@ impl CompactionWorkerHandler {
         };
 
         Ok(StartCompactionJobArgs {
-            // Use compaction_id as job id so completion messages line up with
-            // the entry in `.compactions`. (One-job-per-Compaction in phase 2.)
-            id: compaction.id(),
+            id: job_id,
             compaction_id: compaction.id(),
             segment: compaction.spec().segment().clone(),
             destination,
@@ -558,7 +589,7 @@ impl CompactionWorkerHandler {
                 }
 
                 let mut updated = existing.with_worker(Some(worker_spec.clone()));
-                if let Some(ctx) = self.job_progress.get(&id).and_then(|ctx| ctx.clone()) {
+                if let Some(ctx) = self.job_progress.get(&id).and_then(|job| job.ctx.clone()) {
                     published_output_ssts += total_output_ssts(ctx.subcompactions());
                     updated.set_ctx(Some(ctx));
                 }
@@ -655,11 +686,12 @@ impl CompactionWorkerHandler {
     // To release ownership of a job, use `release_claim` instead.
     fn stop_compaction_job(
         executor: &Arc<dyn CompactionExecutor + Send + Sync>,
-        job_progress: &mut BTreeMap<Ulid, Option<CompactionContext>>,
+        job_progress: &mut BTreeMap<Ulid, ActiveJob>,
         compaction_id: Ulid,
     ) {
-        executor.stop_compaction_job(compaction_id);
-        job_progress.remove(&compaction_id);
+        if let Some(job) = job_progress.remove(&compaction_id) {
+            executor.stop_compaction_job(job.job_id);
+        }
     }
 
     /// Returns a claim to `Scheduled` so it can be re-attempted by any worker
@@ -704,12 +736,25 @@ impl CompactionWorkerHandler {
         id: Ulid,
         result: Result<SortedRun, SlateDBError>,
     ) -> Result<(), SlateDBError> {
-        self.job_progress.remove(&id);
+        // A message from an earlier run matches no active job.
+        let Some(compaction_id) = self
+            .job_progress
+            .iter()
+            .find(|(_, job)| job.job_id == id)
+            .map(|(compaction_id, _)| *compaction_id)
+        else {
+            debug!("ignoring finish of inactive job [id={}]", id);
+            return Ok(());
+        };
+        self.job_progress.remove(&compaction_id);
         match result {
-            Ok(sorted_run) => self.write_compacted(id, sorted_run).await?,
+            Ok(sorted_run) => self.write_compacted(compaction_id, sorted_run).await?,
             Err(e) => {
-                error!("compaction job failed [id={}, error={:?}]", id, e);
-                self.release_claim(id).await?;
+                error!(
+                    "compaction job failed [id={}, error={:?}]",
+                    compaction_id, e
+                );
+                self.release_claim(compaction_id).await?;
             }
         }
         Ok(())
@@ -795,7 +840,7 @@ mod tests {
     use super::*;
     use crate::block_cache_policy::BlockCachePolicy;
     use crate::bytes_range::BytesRange;
-    use crate::compactor_state::{Compaction, CompactionSpec, SourceId};
+    use crate::compactor_state::{Compaction, CompactionSpec, Compactions, SourceId};
     use crate::db_state::{SsTableHandle, SsTableId, SsTableInfo, SsTableView};
     use crate::format::sst::{SsTableFormat, SST_FORMAT_VERSION_LATEST};
     use crate::manifest::store::StoredManifest;
@@ -815,11 +860,19 @@ mod tests {
 
     const ROOT: &str = "/worker-test";
 
+    /// Executor calls in the order the worker made them, by job id.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ExecutorEvent {
+        Start(Ulid),
+        Stop(Ulid),
+    }
+
     /// Captures `start_compaction_job` calls without executing them, so the
     /// worker handler can be exercised without spinning up actual SST writers.
     struct NoopExecutor {
         jobs: Mutex<Vec<StartCompactionJobArgs>>,
         stopped_jobs: Mutex<Vec<Ulid>>,
+        events: Mutex<Vec<ExecutorEvent>>,
     }
 
     impl NoopExecutor {
@@ -827,6 +880,7 @@ mod tests {
             Self {
                 jobs: Mutex::new(Vec::new()),
                 stopped_jobs: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
             }
         }
 
@@ -837,13 +891,19 @@ mod tests {
         fn stopped_jobs(&self) -> Vec<Ulid> {
             self.stopped_jobs.lock().clone()
         }
+
+        fn events(&self) -> Vec<ExecutorEvent> {
+            self.events.lock().clone()
+        }
     }
 
     impl CompactionExecutor for NoopExecutor {
         fn start_compaction_job(&self, args: StartCompactionJobArgs) {
+            self.events.lock().push(ExecutorEvent::Start(args.id));
             self.jobs.lock().push(args);
         }
         fn stop_compaction_job(&self, id: Ulid) -> bool {
+            self.events.lock().push(ExecutorEvent::Stop(id));
             self.stopped_jobs.lock().push(id);
             true
         }
@@ -948,6 +1008,12 @@ mod tests {
             let mut dirty = stored.prepare_dirty().unwrap();
             dirty.value.insert(compaction);
             stored.update(dirty).await.unwrap();
+        }
+
+        fn job_id(&self, compaction_id: Ulid) -> Ulid {
+            let jobs = self.executor.jobs();
+            let job = jobs.iter().rev().find(|j| j.compaction_id == compaction_id);
+            job.expect("job not dispatched").id
         }
 
         async fn read_compaction(&self, id: Ulid) -> Option<Compaction> {
@@ -1057,11 +1123,141 @@ mod tests {
             1,
             "worker must not dispatch a duplicate execution"
         );
-        assert_eq!(fx.executor.stopped_jobs(), vec![id]);
+        assert_eq!(fx.executor.stopped_jobs(), vec![fx.job_id(id)]);
         assert!(!fx.handler.job_progress.contains_key(&id));
         let c = fx.read_compaction(id).await.expect("compaction missing");
         assert_eq!(c.status(), CompactionStatus::Scheduled);
         assert!(c.worker().is_none());
+    }
+
+    /// #2327: a late finish message from an earlier run must not end the current run.
+    #[tokio::test]
+    async fn test_worker_ignores_finish_from_previous_run_of_reclaimed_job() {
+        let mut fx = WorkerFixture::new("worker-A").await;
+        let id = Ulid::from_parts(1, 0);
+        fx.seed_scheduled_compaction(id, vec![SourceId::SstView(fx.l0_view.id)])
+            .await;
+        fx.handler.poll_and_claim().await.unwrap();
+        let first_run = fx.executor.jobs()[0].id;
+
+        // Reclaim the job before the worker handles the first run's finish message.
+        let mut stored = StoredCompactions::try_load(fx.compactions_store.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut dirty = stored.prepare_dirty().unwrap();
+        let rescheduled = dirty
+            .value
+            .get(&id)
+            .cloned()
+            .unwrap()
+            .with_status(CompactionStatus::Scheduled)
+            .with_worker(None);
+        dirty.value.insert(rescheduled);
+        stored.update(dirty).await.unwrap();
+
+        // One poll stops the job, the next claims it again.
+        fx.handler.poll_and_claim().await.unwrap();
+        fx.handler.poll_and_claim().await.unwrap();
+        assert_eq!(fx.executor.jobs().len(), 2);
+
+        fx.handler
+            .handle_finished(first_run, Ok(SortedRun::new(0, [])))
+            .await
+            .unwrap();
+
+        assert!(
+            fx.handler.job_progress.contains_key(&id),
+            "worker must keep tracking the second run"
+        );
+        let c = fx.read_compaction(id).await.expect("compaction missing");
+        assert_eq!(c.status(), CompactionStatus::Running);
+    }
+
+    /// #2401: a poll must stop a local job that this worker no longer owns before it starts a
+    /// new job. `lose` rewrites the claimed entry (`None` removes it). The next job has the
+    /// same destination (the fixture always uses 0), and with one slot it can only start if
+    /// the stop frees capacity in the same poll.
+    async fn assert_poll_stops_lost_job_before_next_start(
+        lose: impl FnOnce(Compaction) -> Option<Compaction>,
+    ) {
+        let mut fx = WorkerFixture::new_with_clock(
+            "worker-A",
+            Arc::new(DefaultSystemClock::new()),
+            CompactionWorkerOptions {
+                max_concurrent_compactions: 1,
+                ..CompactionWorkerOptions::default()
+            },
+        )
+        .await;
+        let lost = Ulid::from_parts(1, 0);
+        fx.seed_scheduled_compaction(lost, vec![SourceId::SstView(fx.l0_view.id)])
+            .await;
+        fx.handler.poll_and_claim().await.unwrap();
+        let lost_run = fx.job_id(lost);
+
+        let mut stored = StoredCompactions::try_load(fx.compactions_store.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut dirty = stored.prepare_dirty().unwrap();
+        let claimed = dirty.value.get(&lost).cloned().unwrap();
+        match lose(claimed) {
+            Some(c) => dirty.value.insert(c),
+            None => dirty.value = Compactions::new(dirty.value.compactor_epoch),
+        }
+        stored.update(dirty).await.unwrap();
+        let next = Ulid::from_parts(2, 0);
+        fx.seed_scheduled_compaction(next, vec![SourceId::SstView(fx.l0_view.id)])
+            .await;
+
+        fx.handler.poll_and_claim().await.unwrap();
+
+        let next_run = fx.job_id(next);
+        assert_eq!(
+            fx.executor.events(),
+            vec![
+                ExecutorEvent::Start(lost_run),
+                ExecutorEvent::Stop(lost_run),
+                ExecutorEvent::Start(next_run),
+            ]
+        );
+        assert_eq!(
+            fx.handler.job_progress.keys().copied().collect::<Vec<_>>(),
+            vec![next]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_worker_poll_stops_job_finished_under_same_worker() {
+        // The coordinator keeps the worker on terminal transitions (#2383), so only the
+        // status shows that the job is lost.
+        assert_poll_stops_lost_job_before_next_start(|c| {
+            Some(c.with_status(CompactionStatus::Completed))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_worker_poll_stops_running_job_owned_by_other_worker() {
+        assert_poll_stops_lost_job_before_next_start(|c| {
+            Some(c.with_worker(Some(WorkerSpec::new("worker-B".to_string(), 0))))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_worker_poll_stops_job_missing_from_compactions() {
+        assert_poll_stops_lost_job_before_next_start(|_| None).await;
+    }
+
+    #[tokio::test]
+    async fn test_worker_poll_does_not_reclaim_rescheduled_lost_job() {
+        // The lost job sorts first, so without the skip it would take the only slot.
+        assert_poll_stops_lost_job_before_next_start(|c| {
+            Some(c.with_status(CompactionStatus::Scheduled).with_worker(None))
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1101,7 +1297,7 @@ mod tests {
 
         fx.handler.heartbeat_owned_jobs().await.unwrap();
 
-        assert_eq!(fx.executor.stopped_jobs(), vec![id]);
+        assert_eq!(fx.executor.stopped_jobs(), vec![fx.job_id(id)]);
         assert!(!fx.handler.job_progress.contains_key(&id));
         let c = fx.read_compaction(id).await.expect("compaction missing");
         assert_eq!(c.status(), CompactionStatus::Running);
@@ -1135,9 +1331,12 @@ mod tests {
             let saved = before.compactions.get(&id).unwrap();
             assert_eq!(saved.worker().unwrap().worker_id, fx.worker_id);
 
-            fx.handler.job_progress.insert(id, None);
+            let job_id = Ulid::from_parts(2, 0);
+            fx.handler
+                .job_progress
+                .insert(id, ActiveJob { job_id, ctx: None });
             fx.handler.heartbeat_owned_jobs().await.unwrap();
-            assert_eq!(fx.executor.stopped_jobs(), vec![id]);
+            assert_eq!(fx.executor.stopped_jobs(), vec![job_id]);
             assert!(fx.handler.job_progress.is_empty());
 
             let output = SortedRun::new(0, [fx.l0_view.clone()]);
@@ -1302,7 +1501,7 @@ mod tests {
         let sorted_run = SortedRun::new(0, [SsTableView::identity(output_handle.clone())]);
 
         fx.handler
-            .handle_finished(id, Ok(sorted_run))
+            .handle_finished(fx.job_id(id), Ok(sorted_run))
             .await
             .unwrap();
 
@@ -1325,7 +1524,7 @@ mod tests {
         fx.handler.poll_and_claim().await.unwrap();
 
         fx.handler
-            .handle_finished(id, Err(SlateDBError::InvalidDBState))
+            .handle_finished(fx.job_id(id), Err(SlateDBError::InvalidDBState))
             .await
             .unwrap();
 
@@ -1447,7 +1646,7 @@ mod tests {
             vec![Subcompaction::new(BytesRange::unbounded()).with_output_ssts(vec![sst])],
             Some(7),
         );
-        fx.handler.record_progress(id1, 123, ctx.clone());
+        fx.handler.record_progress(fx.job_id(id1), 123, ctx.clone());
         let before_id1 = fx
             .read_compaction(id1)
             .await
@@ -1701,7 +1900,7 @@ mod tests {
         mock_clock.advance(Duration::from_secs(5)).await;
         fx.handler.heartbeat_owned_jobs().await.unwrap();
 
-        assert_eq!(fx.executor.stopped_jobs(), vec![lost_id]);
+        assert_eq!(fx.executor.stopped_jobs(), vec![fx.job_id(lost_id)]);
         assert!(!fx.handler.job_progress.contains_key(&lost_id));
         assert!(fx.handler.job_progress.contains_key(&kept_id));
 
@@ -1748,7 +1947,7 @@ mod tests {
         // output SSTs yet.
         let ctx =
             CompactionContext::new(vec![Subcompaction::new(BytesRange::unbounded())], Some(0));
-        fx.handler.record_progress(id, 1000, ctx.clone());
+        fx.handler.record_progress(fx.job_id(id), 1000, ctx.clone());
 
         // then: the progress report alone writes nothing.
         let c = fx.read_compaction(id).await.expect("compaction missing");
@@ -1810,7 +2009,7 @@ mod tests {
         let subcompactions =
             vec![Subcompaction::new(BytesRange::unbounded()).with_output_ssts(vec![sst1.clone()])];
         let ctx = CompactionContext::new(subcompactions.clone(), Some(0));
-        fx.handler.record_progress(id, 123, ctx);
+        fx.handler.record_progress(fx.job_id(id), 123, ctx);
         fx.handler.heartbeat_owned_jobs().await.unwrap();
 
         // then: the progress is published and the worker heartbeat is refreshed.
@@ -1825,7 +2024,7 @@ mod tests {
         let extended =
             vec![Subcompaction::new(BytesRange::unbounded()).with_output_ssts(vec![sst1, sst2])];
         let extended_ctx = CompactionContext::new(extended.clone(), Some(0));
-        fx.handler.record_progress(id, 456, extended_ctx);
+        fx.handler.record_progress(fx.job_id(id), 456, extended_ctx);
         fx.handler.heartbeat_owned_jobs().await.unwrap();
 
         // then: the extended progress is also published (plan unchanged, so the
