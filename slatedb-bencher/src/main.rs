@@ -19,6 +19,7 @@ use object_store::PutResult;
 use slatedb::admin;
 use slatedb::compaction_execute_bench::CompactionExecuteBench;
 use slatedb::config::WriteOptions;
+use slatedb::db_cache::DbCache;
 use slatedb::Db;
 use std::error::Error;
 use std::sync::Arc;
@@ -92,10 +93,9 @@ async fn exec_benchmark_scan(
 ) -> Result<(), Box<dyn Error>> {
     let (mut config, db_cache) = args.db_args.config().await?;
     config.compactor_options = None;
-    let mut builder = Db::builder(path, object_store).with_settings(config);
-    if let Some(cache) = db_cache {
-        builder = builder.with_db_cache(cache, 0);
-    }
+    let builder = Db::builder(path, object_store)
+        .with_settings(config)
+        .with_db_cache(db_cache, 0);
     let db = Arc::new(builder.build().await?);
     let result = scan::run(db.clone(), args).await;
     let close_result = db.close().await;
@@ -111,11 +111,9 @@ async fn exec_benchmark_db(path: Path, object_store: Arc<dyn ObjectStore>, args:
     }
     let write_options = WriteOptions::default();
 
-    let mut builder = Db::builder(path.clone(), object_store.clone()).with_settings(config);
-
-    if let Some(db_cache) = &db_cache {
-        builder = builder.with_db_cache(db_cache.clone(), 0);
-    }
+    let builder = Db::builder(path.clone(), object_store.clone())
+        .with_settings(config)
+        .with_db_cache(db_cache.clone(), 0);
 
     let db = Arc::new(builder.build().await.unwrap());
     let bencher = DbBench::new(
@@ -134,9 +132,7 @@ async fn exec_benchmark_db(path: Path, object_store: Arc<dyn ObjectStore>, args:
 
     db.close().await.expect("failed to close db");
     // `Db::close` does not close a cache passed to the builder.
-    if let Some(db_cache) = db_cache {
-        db_cache.close().await.expect("failed to close db cache");
-    }
+    db_cache.close().await.expect("failed to close db cache");
 }
 
 async fn exec_benchmark_compaction(
@@ -186,11 +182,9 @@ async fn exec_benchmark_transaction(
     let (config, db_cache) = args.db_args.config().await.unwrap();
     let write_options = WriteOptions::default();
 
-    let mut builder = Db::builder(path.clone(), object_store.clone()).with_settings(config);
-
-    if let Some(db_cache) = &db_cache {
-        builder = builder.with_db_cache(db_cache.clone(), 0);
-    }
+    let builder = Db::builder(path.clone(), object_store.clone())
+        .with_settings(config)
+        .with_db_cache(db_cache.clone(), 0);
 
     let db = Arc::new(builder.build().await.unwrap());
 
@@ -211,9 +205,7 @@ async fn exec_benchmark_transaction(
 
     db.close().await.expect("failed to close db");
     // `Db::close` does not close a cache passed to the builder.
-    if let Some(db_cache) = db_cache {
-        db_cache.close().await.expect("failed to close db cache");
-    }
+    db_cache.close().await.expect("failed to close db cache");
 }
 
 /// Creates a lock file that's used as a signal to clean up test data.

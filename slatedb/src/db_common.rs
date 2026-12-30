@@ -1,6 +1,7 @@
 use bytes::Bytes;
 
 use crate::db::DbInner;
+use crate::db_cache::DbCache;
 use crate::error::SlateDBError;
 use crate::oracle::Oracle;
 use crate::prefix_extractor::{PrefixExtractor, PrefixTarget};
@@ -25,7 +26,7 @@ pub(crate) fn extract_segment_prefix(
     }
 }
 
-impl DbInner {
+impl<C: DbCache> DbInner<C> {
     /// Freezes the active memtable when its estimated encoded size reaches
     /// [`Settings::max_unflushed_bytes`](crate::config::Settings::max_unflushed_bytes).
     ///

@@ -31,7 +31,6 @@
 //!
 use crate::db_cache::CacheKind;
 use crate::db_cache::{CachedEntry, CachedKey, DbCache, DEFAULT_MAX_CAPACITY};
-use async_trait::async_trait;
 use std::time::Duration;
 
 /// The options for the Moka cache.
@@ -105,7 +104,6 @@ impl Default for MokaCache {
     }
 }
 
-#[async_trait]
 impl DbCache for MokaCache {
     async fn get(
         &self,

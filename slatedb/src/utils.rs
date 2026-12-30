@@ -1,5 +1,6 @@
 use crate::block_iterator::BlockIterator;
 use crate::block_iterator_v2::BlockIteratorV2;
+use crate::db_cache::DbCache;
 use crate::db_state::SortedRun;
 use crate::db_state::SsTableHandle;
 use crate::error::SlateDBError;
@@ -204,8 +205,8 @@ pub(crate) fn with_optional_subscriber<F: Future>(future: F) -> impl Future<Outp
 ///
 /// ## Errors
 /// - `SlateDBError`: if reading the index or blocks fails.
-pub(crate) async fn last_written_key_and_seq(
-    table_store: Arc<TableStore>,
+pub(crate) async fn last_written_key_and_seq<C: DbCache>(
+    table_store: Arc<TableStore<C>>,
     output_sst: &SsTableHandle,
     segment: &Bytes,
 ) -> Result<Option<(Bytes, u64)>, SlateDBError> {

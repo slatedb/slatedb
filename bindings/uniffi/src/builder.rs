@@ -18,6 +18,7 @@ use crate::runtime;
 use crate::settings::Settings;
 use crate::types::{BlockCachePolicy, CloneSourceSpec, KeyRange};
 use crate::MetricsRecorder;
+use crate::{core_db_builder, core_db_reader_builder, CoreDbBuilder, CoreDbReaderBuilder};
 use parking_lot::Mutex;
 
 /// Builder for opening a writable [`crate::Db`].
@@ -25,13 +26,13 @@ use parking_lot::Mutex;
 /// Builders are single-use: calling [`DbBuilder::build`] consumes the builder.
 #[derive(uniffi::Object)]
 pub struct DbBuilder {
-    builder: Mutex<Option<slatedb::DbBuilder<String>>>,
+    builder: Mutex<Option<CoreDbBuilder>>,
 }
 
 impl DbBuilder {
     fn update_builder(
         &self,
-        update: impl FnOnce(slatedb::DbBuilder<String>) -> slatedb::DbBuilder<String>,
+        update: impl FnOnce(CoreDbBuilder) -> CoreDbBuilder,
     ) -> Result<(), SlateDbError> {
         let mut guard = self.builder.lock();
         let builder = guard.take().ok_or(SlateDbError::BuilderConsumed)?;
@@ -39,7 +40,7 @@ impl DbBuilder {
         Ok(())
     }
 
-    fn take_builder(&self) -> Result<slatedb::DbBuilder<String>, SlateDbError> {
+    fn take_builder(&self) -> Result<CoreDbBuilder, SlateDbError> {
         let mut guard = self.builder.lock();
         guard.take().ok_or(SlateDbError::BuilderConsumed)
     }
@@ -51,7 +52,7 @@ impl DbBuilder {
     #[uniffi::constructor]
     pub fn new(path: String, object_store: Arc<ObjectStore>) -> Arc<Self> {
         Arc::new(Self {
-            builder: Mutex::new(Some(slatedb::Db::builder(path, object_store.inner.clone()))),
+            builder: Mutex::new(Some(core_db_builder(path, object_store.inner.clone()))),
         })
     }
 
@@ -70,7 +71,7 @@ impl DbBuilder {
 
     /// Disables the SST block and metadata cache.
     pub fn with_db_cache_disabled(&self) -> Result<(), Error> {
-        self.update_builder(slatedb::DbBuilder::with_db_cache_disabled)
+        self.update_builder(CoreDbBuilder::with_db_cache_disabled)
             .map_err(Into::into)
     }
 
@@ -186,13 +187,13 @@ impl DbBuilder {
 /// Builders are single-use: calling [`DbReaderBuilder::build`] consumes the builder.
 #[derive(uniffi::Object)]
 pub struct DbReaderBuilder {
-    builder: Mutex<Option<slatedb::DbReaderBuilder<String>>>,
+    builder: Mutex<Option<CoreDbReaderBuilder>>,
 }
 
 impl DbReaderBuilder {
     fn update_builder(
         &self,
-        update: impl FnOnce(slatedb::DbReaderBuilder<String>) -> slatedb::DbReaderBuilder<String>,
+        update: impl FnOnce(CoreDbReaderBuilder) -> CoreDbReaderBuilder,
     ) -> Result<(), SlateDbError> {
         let mut guard = self.builder.lock();
         let builder = guard.take().ok_or(SlateDbError::BuilderConsumed)?;
@@ -200,7 +201,7 @@ impl DbReaderBuilder {
         Ok(())
     }
 
-    fn take_builder(&self) -> Result<slatedb::DbReaderBuilder<String>, SlateDbError> {
+    fn take_builder(&self) -> Result<CoreDbReaderBuilder, SlateDbError> {
         let mut guard = self.builder.lock();
         guard.take().ok_or(SlateDbError::BuilderConsumed)
     }
@@ -212,7 +213,7 @@ impl DbReaderBuilder {
     #[uniffi::constructor]
     pub fn new(path: String, object_store: Arc<ObjectStore>) -> Arc<Self> {
         Arc::new(Self {
-            builder: Mutex::new(Some(slatedb::DbReader::builder(
+            builder: Mutex::new(Some(core_db_reader_builder(
                 path,
                 object_store.inner.clone(),
             ))),
@@ -234,7 +235,7 @@ impl DbReaderBuilder {
 
     /// Disables the SST block and metadata cache.
     pub fn with_db_cache_disabled(&self) -> Result<(), Error> {
-        self.update_builder(slatedb::DbReaderBuilder::with_db_cache_disabled)
+        self.update_builder(CoreDbReaderBuilder::with_db_cache_disabled)
             .map_err(Into::into)
     }
 

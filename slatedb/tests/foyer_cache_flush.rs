@@ -153,7 +153,7 @@ impl ObjectStore for CountingObjectStore {
 async fn open_hybrid_cache(
     dir: &std::path::Path,
 ) -> (
-    Arc<dyn DbCache>,
+    Arc<FoyerHybridCache>,
     foyer::HybridCache<slatedb::db_cache::CachedKey, CachedEntry>,
 ) {
     let raw = HybridCacheBuilder::new()
@@ -174,11 +174,11 @@ async fn open_hybrid_cache(
         .build()
         .await
         .expect("failed to build hybrid cache");
-    let cache: Arc<dyn DbCache> = Arc::new(FoyerHybridCache::new_with_cache(raw.clone()));
+    let cache = Arc::new(FoyerHybridCache::new_with_cache(raw.clone()));
     (cache, raw)
 }
 
-async fn write_keys(db: &Db, count: usize) {
+async fn write_keys<C: DbCache>(db: &Db<C>, count: usize) {
     // Padded values so the SST spans multiple blocks; a single tiny block
     // would make "some blocks warm, others cold" indistinguishable.
     let padding = vec![b'x'; 512];
@@ -197,7 +197,7 @@ async fn write_keys(db: &Db, count: usize) {
     }
 }
 
-async fn read_keys(db: &Db, count: usize) {
+async fn read_keys<C: DbCache>(db: &Db<C>, count: usize) {
     for i in 0..count {
         let key = format!("key{:06}", i);
         let value = db.get(key.as_bytes()).await.expect("get failed");

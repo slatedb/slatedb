@@ -1,4 +1,5 @@
 use crate::bytes_range::BytesRange;
+use crate::db_cache::{DbCache, DefaultDbCache};
 use crate::db_state::{SortedRun, SsTableView};
 use crate::db_stats::DbStats;
 use crate::error::SlateDBError;
@@ -50,13 +51,13 @@ impl<'a> SortedRunView<'a> {
         }
     }
 
-    pub(crate) async fn build_next_iter(
+    pub(crate) async fn build_next_iter<C: DbCache>(
         &mut self,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iterator_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
-    ) -> Result<Option<SstIterator<'a>>, SlateDBError> {
+    ) -> Result<Option<SstIterator<'a, C>>, SlateDBError> {
         let order = sst_iterator_options.order;
         let next_iter = if let Some(view) = self.pop_sst(order) {
             Some(SstIterator::new_with_stats(
@@ -123,23 +124,23 @@ impl DescendingIteratorState {
 /// already yields keys ascending and, within a key, sequence numbers
 /// descending. Descending iteration needs the extra bookkeeping described on
 /// [`DescendingIteratorState`].
-pub(crate) struct SortedRunIterator<'a> {
-    table_store: Arc<TableStore>,
+pub(crate) struct SortedRunIterator<'a, C = DefaultDbCache> {
+    table_store: Arc<TableStore<C>>,
     sst_iter_options: SstIteratorOptions,
     sst_tracing_context: Option<SstTracingContext>,
     db_stats: Option<DbStats>,
     view: SortedRunView<'a>,
-    current_iter: Option<SstIterator<'a>>,
+    current_iter: Option<SstIterator<'a, C>>,
     /// Present only for descending scans; ascending scans chain the SST
     /// iterators directly and carry no state of their own.
     descending_state: Option<DescendingIteratorState>,
     initialized: bool,
 }
 
-impl<'a> SortedRunIterator<'a> {
+impl<'a, C: DbCache> SortedRunIterator<'a, C> {
     async fn new(
         view: SortedRunView<'a>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iter_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -165,7 +166,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_owned<T: RangeBounds<Bytes>>(
         range: T,
         sorted_run: SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iter_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -188,7 +189,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_owned_from_tables(
         tables: VecDeque<SsTableView>,
         range: BytesRange,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iter_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -207,7 +208,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_owned_initialized<T: RangeBounds<Bytes>>(
         range: T,
         sorted_run: SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iter_options: SstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         SortedRunIterator::new_owned_initialized_with_stats(
@@ -224,7 +225,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_owned_initialized_with_stats<T: RangeBounds<Bytes>>(
         range: T,
         sorted_run: SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iter_options: SstIteratorOptions,
         sst_tracing_context: Option<SstTracingContext>,
         db_stats: Option<DbStats>,
@@ -245,7 +246,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_borrowed<T: RangeBounds<&'a [u8]>>(
         range: T,
         sorted_run: &'a SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iter_options: SstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         Self::new_borrowed_with_stats(range, sorted_run, table_store, sst_iter_options, None).await
@@ -254,7 +255,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_borrowed_with_stats<T: RangeBounds<&'a [u8]>>(
         range: T,
         sorted_run: &'a SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iter_options: SstIteratorOptions,
         db_stats: Option<DbStats>,
     ) -> Result<Self, SlateDBError> {
@@ -268,7 +269,7 @@ impl<'a> SortedRunIterator<'a> {
     pub(crate) async fn new_borrowed_initialized<T: RangeBounds<&'a [u8]>>(
         range: T,
         sorted_run: &'a SortedRun,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         sst_iter_options: SstIteratorOptions,
     ) -> Result<Self, SlateDBError> {
         let mut iter =
@@ -403,7 +404,7 @@ impl<'a> SortedRunIterator<'a> {
     }
 }
 
-impl RowEntryIterator for SortedRunIterator<'_> {
+impl<C: DbCache> RowEntryIterator for SortedRunIterator<'_, C> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         if !self.initialized {
             if let Some(iter) = self.current_iter.as_mut() {
@@ -479,7 +480,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -538,7 +539,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),
@@ -820,7 +821,7 @@ mod tests {
             min_filter_keys: 3,
             ..SsTableFormat::default()
         };
-        let table_store = Arc::new(TableStore::new(
+        let table_store = Arc::new(TableStore::<DefaultDbCache>::new(
             object_store,
             format,
             root_path.clone(),

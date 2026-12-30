@@ -18,6 +18,7 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Serialize;
 
 use crate::bytes_range::BytesRange;
+use crate::db_cache::DbCache;
 use crate::db_state::{SortedRun, SsTableHandle, SsTableView};
 use crate::error::SlateDBError;
 use crate::format::sst_index::SsTableIndexOwned;
@@ -122,8 +123,8 @@ const MAX_PLANNING_INDEX_READS: usize = 64;
 ///   the entire key space. A single unbounded range means the compaction should
 ///   run unsplit (subcompactions disabled, inputs too small, or no usable split
 ///   point).
-pub(crate) async fn plan_subcompaction_ranges(
-    table_store: &Arc<TableStore>,
+pub(crate) async fn plan_subcompaction_ranges<C: DbCache>(
+    table_store: &Arc<TableStore<C>>,
     sst_views: &[SsTableView],
     sorted_runs: &[SortedRun],
     segment: &Bytes,

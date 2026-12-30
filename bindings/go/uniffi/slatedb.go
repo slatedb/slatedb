@@ -2115,7 +2115,7 @@ func uniffiCheckChecksums() {
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_constructor_dbcache_new_split_cache()
 		})
-		if checksum != 44755 {
+		if checksum != 36494 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_constructor_dbcache_new_split_cache: UniFFI API checksum mismatch")
 		}
@@ -5624,6 +5624,8 @@ func DbCacheNewMokaCache(options MokaCacheOptions) (*DbCache, error) {
 }
 
 // Creates a new split cache with separate block and metadata capacities.
+//
+// Each half must be a Foyer or Moka cache. A split cache cannot hold another split cache.
 func DbCacheNewSplitCache(blockCache *DbCache, metaCache *DbCache) (*DbCache, error) {
 	_uniffiRV, _uniffiErr := rustCallWithError[*Error](FfiConverterError{}, func(_uniffiStatus *C.RustCallStatus) C.uint64_t {
 		return C.uniffi_slatedb_uniffi_fn_constructor_dbcache_new_split_cache(FfiConverterDbCacheINSTANCE.Lower(blockCache), FfiConverterDbCacheINSTANCE.Lower(metaCache), _uniffiStatus)

@@ -18,6 +18,7 @@ use crate::compaction_filter_iterator::CompactionFilterIterator;
 use crate::compaction_worker::WorkerMessage;
 use crate::compactor_state::CompactionContext;
 use crate::config::CompactionWorkerOptions;
+use crate::db_cache::{DbCache, DefaultDbCache};
 use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableView, SstEpoch};
 use crate::error::SlateDBError;
 use crate::iter::{
@@ -49,22 +50,22 @@ use ulid::Ulid;
 
 row_entry_iterator_enum! {
     /// The two merges a compaction combines: one over its L0 SSTs, one over its sorted runs.
-    enum CompactionSource<'a> {
-        L0(Box<MergeIterator<Box<SstIterator<'a>>>>),
-        SortedRuns(Box<MergeIterator<Box<SortedRunIterator<'a>>>>),
+    enum CompactionSource<'a, C: DbCache> {
+        L0(Box<MergeIterator<Box<SstIterator<'a, C>>>>),
+        SortedRuns(Box<MergeIterator<Box<SortedRunIterator<'a, C>>>>),
     }
 }
 
 row_entry_iterator_enum! {
-    enum CompactionMerge<'a> {
-        MergeOperator(Box<MergeOperatorIterator<MergeIterator<CompactionSource<'a>>>>),
+    enum CompactionMerge<'a, C: DbCache> {
+        MergeOperator(Box<MergeOperatorIterator<MergeIterator<CompactionSource<'a, C>>>>),
         MergeOperatorRequired(
-            Box<MergeOperatorRequiredIterator<MergeIterator<CompactionSource<'a>>>>,
+            Box<MergeOperatorRequiredIterator<MergeIterator<CompactionSource<'a, C>>>>,
         ),
     }
 }
 
-impl TrackedRowEntryIterator for CompactionMerge<'_> {
+impl<C: DbCache> TrackedRowEntryIterator for CompactionMerge<'_, C> {
     fn bytes_processed(&self) -> u64 {
         match self {
             Self::MergeOperator(iter) => iter.bytes_processed(),
@@ -74,14 +75,14 @@ impl TrackedRowEntryIterator for CompactionMerge<'_> {
 }
 
 row_entry_iterator_enum! {
-    enum CompactionOutput<'a> {
-        Retained(RetentionIterator<CompactionMerge<'a>>),
+    enum CompactionOutput<'a, C: DbCache> {
+        Retained(RetentionIterator<CompactionMerge<'a, C>>),
         #[cfg(feature = "compaction_filters")]
-        Filtered(CompactionFilterIterator<RetentionIterator<CompactionMerge<'a>>>),
+        Filtered(CompactionFilterIterator<RetentionIterator<CompactionMerge<'a, C>>>),
     }
 }
 
-impl TrackedRowEntryIterator for CompactionOutput<'_> {
+impl<C: DbCache> TrackedRowEntryIterator for CompactionOutput<'_, C> {
     fn bytes_processed(&self) -> u64 {
         match self {
             Self::Retained(iter) => iter.bytes_processed(),
@@ -266,11 +267,11 @@ pub(crate) trait CompactionExecutor {
 }
 
 /// Options for creating a [`TokioCompactionExecutor`].
-pub(crate) struct TokioCompactionExecutorOptions {
+pub(crate) struct TokioCompactionExecutorOptions<C = DefaultDbCache> {
     pub handle: tokio::runtime::Handle,
     pub options: Arc<CompactionWorkerOptions>,
     pub worker_tx: async_channel::Sender<WorkerMessage>,
-    pub table_store: Arc<TableStore>,
+    pub table_store: Arc<TableStore<C>>,
     pub rand: Arc<DbRand>,
     pub stats: Arc<CompactionStats>,
     pub worker_stats: WorkerStats,
@@ -280,12 +281,12 @@ pub(crate) struct TokioCompactionExecutorOptions {
     pub compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
 }
 
-pub(crate) struct TokioCompactionExecutor {
-    inner: Arc<TokioCompactionExecutorInner>,
+pub(crate) struct TokioCompactionExecutor<C = DefaultDbCache> {
+    inner: Arc<TokioCompactionExecutorInner<C>>,
 }
 
-impl TokioCompactionExecutor {
-    pub(crate) fn new(opts: TokioCompactionExecutorOptions) -> Self {
+impl<C: DbCache> TokioCompactionExecutor<C> {
+    pub(crate) fn new(opts: TokioCompactionExecutorOptions<C>) -> Self {
         let stats = opts.stats;
         let merge_operator = opts.merge_operator.map(|merge_operator| {
             instrument_merge_operator(
@@ -314,7 +315,7 @@ impl TokioCompactionExecutor {
     }
 }
 
-impl CompactionExecutor for TokioCompactionExecutor {
+impl<C: DbCache> CompactionExecutor for TokioCompactionExecutor<C> {
     fn start_compaction_job(&self, compaction: StartCompactionJobArgs) {
         self.inner.start_compaction_job(compaction);
     }
@@ -348,11 +349,11 @@ enum SubcompactionEvent {
     },
 }
 
-pub(crate) struct TokioCompactionExecutorInner {
+pub(crate) struct TokioCompactionExecutorInner<C = DefaultDbCache> {
     options: Arc<CompactionWorkerOptions>,
     handle: tokio::runtime::Handle,
     worker_tx: async_channel::Sender<WorkerMessage>,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<C>>,
     tasks: Arc<Mutex<BTreeMap<Ulid, TokioCompactionTask>>>,
     rand: Arc<DbRand>,
     stats: Arc<CompactionStats>,
@@ -364,7 +365,7 @@ pub(crate) struct TokioCompactionExecutorInner {
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
 }
 
-impl TokioCompactionExecutorInner {
+impl<C: DbCache> TokioCompactionExecutorInner<C> {
     /// Builds input iterators for all sources (L0 and SR) restricted to `range` and
     /// wraps them with optional merge, retention, and compaction filter logic.
     ///
@@ -374,7 +375,7 @@ impl TokioCompactionExecutorInner {
     async fn load_iterators<'a>(
         &self,
         job_args: &'a SubcompactionArgs,
-    ) -> Result<ResumingIterator<CompactionOutput<'a>>, SlateDBError> {
+    ) -> Result<ResumingIterator<CompactionOutput<'a, C>>, SlateDBError> {
         let retention_min_seq = job_args.retention_min_seq;
         let resume_cursor = match job_args.output_ssts.last() {
             Some(output_sst) => {

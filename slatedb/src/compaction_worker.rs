@@ -52,6 +52,7 @@
 //! The coordinator emits complementary metrics (`jobs_claimed`, `jobs_reclaimed`,
 //! `worker_last_heartbeat_ms`) on its own recorder.
 
+use crate::db_cache::DbCache;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -224,10 +225,10 @@ impl CompactionWorkerHandler {
     /// Builds the worker's [`CompactionWorkerHandler`] and the receiver that
     /// the handler reads completion messages from. Shared between the
     /// standalone `run()` path and the embedded-worker path in `Compactor::run`.
-    pub(crate) fn build_worker_handler(
+    pub(crate) fn build_worker_handler<C: DbCache>(
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
-        table_store: Arc<TableStore>,
+        table_store: Arc<TableStore<C>>,
         options: Arc<CompactionWorkerOptions>,
         worker_runtime: Handle,
         rand: Arc<DbRand>,

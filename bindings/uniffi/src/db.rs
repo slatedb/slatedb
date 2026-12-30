@@ -1,3 +1,4 @@
+use crate::CoreDb;
 use std::sync::Arc;
 
 use crate::config::{
@@ -18,11 +19,11 @@ use slatedb::DbCacheManagerOps;
 /// A writable SlateDB handle.
 #[derive(uniffi::Object)]
 pub struct Db {
-    inner: slatedb::Db,
+    inner: CoreDb,
 }
 
 impl Db {
-    pub(crate) fn new(inner: slatedb::Db) -> Self {
+    pub(crate) fn new(inner: CoreDb) -> Self {
         Self { inner }
     }
 }

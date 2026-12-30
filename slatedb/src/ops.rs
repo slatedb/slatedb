@@ -7,13 +7,13 @@ use crate::config::{
     FlushOptions, MergeOptions, PutOptions, ReadOptions, ScanOptions, WriteOptions,
 };
 use crate::db::WriteHandle;
-use crate::db_cache::CacheTarget;
+use crate::db_cache::{CacheTarget, DbCache};
+use crate::db_iter::DbIterator;
 use crate::db_state::{SsTableHandle, SsTableId};
 use crate::db_status::DbStatus;
 use crate::manifest::VersionedManifest;
 use crate::transaction_manager::IsolationLevel;
 use crate::types::KeyValue;
-use crate::DbIterator;
 
 /// Trait for read-only database operations.
 ///
@@ -22,6 +22,9 @@ use crate::DbIterator;
 /// to provide a unified interface for read-only operations.
 #[async_trait::async_trait]
 pub trait DbReadOps {
+    /// The cache type of the iterators that this handle returns.
+    type Cache: DbCache;
+
     /// Get a value from the database with default read options.
     ///
     /// The `Bytes` object returned contains a slice of an entire
@@ -127,7 +130,7 @@ pub trait DbReadOps {
     ///
     /// ## Returns
     /// - `Result<DbIterator, Error>`: An iterator with the results of the scan
-    async fn scan<T>(&self, range: T) -> Result<DbIterator, crate::Error>
+    async fn scan<T>(&self, range: T) -> Result<DbIterator<Self::Cache>, crate::Error>
     where
         T: ByteRangeBounds + Send,
     {
@@ -151,7 +154,7 @@ pub trait DbReadOps {
         &self,
         range: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<Self::Cache>, crate::Error>
     where
         T: ByteRangeBounds + Send;
 
@@ -169,7 +172,11 @@ pub trait DbReadOps {
     ///
     /// ## Returns
     /// - `Result<DbIterator, Error>`: An iterator with the results of the scan
-    async fn scan_prefix<P, T>(&self, prefix: P, subrange: T) -> Result<DbIterator, crate::Error>
+    async fn scan_prefix<P, T>(
+        &self,
+        prefix: P,
+        subrange: T,
+    ) -> Result<DbIterator<Self::Cache>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,
@@ -195,7 +202,7 @@ pub trait DbReadOps {
         prefix: P,
         subrange: T,
         options: &ScanOptions,
-    ) -> Result<DbIterator, crate::Error>
+    ) -> Result<DbIterator<Self::Cache>, crate::Error>
     where
         P: AsRef<[u8]> + Send,
         T: ByteRangeBounds + Send,

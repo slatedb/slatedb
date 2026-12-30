@@ -25,9 +25,12 @@ use slatedb::config::{
     DurabilityLevel, FlushOptions, FlushType, PutOptions, ScanOptions, Settings, WriteOptions,
 };
 use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
-use slatedb::db_cache::SplitCache;
+use slatedb::db_cache::{NoDbCache, SplitCache};
 use slatedb::{BloomFilterPolicy, Db, FilterPolicy, PrefixExtractor, PrefixTarget};
 use tokio::runtime::Runtime;
+
+type BenchCache = SplitCache<NoDbCache, FoyerCache>;
+type CacheDb = Db<BenchCache>;
 
 const NUM_PREFIXES: usize = 100;
 const PREFIXES_PER_FLUSH: usize = 10;
@@ -90,17 +93,12 @@ fn disable_throttle(store: &ThrottledStore<InMemory>) {
 
 // Cache filter and index blocks (so the filter check itself is free) but not
 // data blocks, so each surviving SST still pays the throttled GET cost.
-fn meta_only_cache() -> Arc<SplitCache> {
+fn meta_only_cache() -> Arc<BenchCache> {
     let meta = Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
         max_capacity: 256 * 1024 * 1024,
         ..Default::default()
     }));
-    Arc::new(
-        SplitCache::new()
-            .with_block_cache(None)
-            .with_meta_cache(Some(meta))
-            .build(),
-    )
+    Arc::new(SplitCache::new().with_meta_cache(Some(meta)).build())
 }
 
 fn base_settings() -> Settings {
@@ -135,7 +133,7 @@ fn recency_scan_options() -> ScanOptions {
     }
 }
 
-async fn populate(db: &Db) {
+async fn populate(db: &CacheDb) {
     let write_opts = WriteOptions::default();
     let put_opts = PutOptions::default();
     let mut next_version = [0u64; NUM_PREFIXES];
@@ -171,7 +169,7 @@ async fn populate(db: &Db) {
     }
 }
 
-async fn warmup_meta_cache(db: &Db) {
+async fn warmup_meta_cache(db: &CacheDb) {
     // Scans cache filter and index blocks independently of data-block caching,
     // so this warms metadata without warming data blocks.
     let warmup_opts = ScanOptions {
@@ -192,7 +190,7 @@ async fn warmup_meta_cache(db: &Db) {
 }
 
 struct BenchDb {
-    db: Db,
+    db: CacheDb,
     store: Arc<ThrottledStore<InMemory>>,
 }
 

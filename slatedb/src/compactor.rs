@@ -77,6 +77,7 @@ use crate::compactions_store::{CompactionsStore, StoredCompactions};
 use crate::compactor::stats::CompactionStats;
 use crate::compactor_state_protocols::CompactorStateWriter;
 use crate::config::CompactorOptions;
+use crate::db_cache::DefaultDbCache;
 use crate::db_state::{SortedRun, SsTableId, SsTableView};
 use crate::db_status::ClosedResultWriter;
 use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, MessageTickerDef};
@@ -445,7 +446,7 @@ impl Compactor {
                 compression_codec: worker_options.compression_codec,
                 ..self.sst_format.clone()
             };
-            let table_store = Arc::new(TableStore::new_with_fp_registry(
+            let table_store = Arc::new(TableStore::<DefaultDbCache>::new_with_fp_registry(
                 self.main_object_store.clone(),
                 sst_format,
                 PathResolver::new_with_external_ssts(self.path.clone(), external_ssts),
@@ -1811,7 +1812,7 @@ mod tests {
     };
     use crate::db::Db;
     use crate::db_cache::test_utils::TestCache;
-    use crate::db_cache::CacheTarget;
+    use crate::db_cache::{CacheTarget, DbCache};
     use crate::db_state::{SortedRun, SsTableHandle, SsTableId, SsTableInfo, SsTableView};
     use crate::error::SlateDBError;
     use crate::format::sst::{SsTableFormat, SST_FORMAT_VERSION_LATEST};
@@ -7084,7 +7085,7 @@ mod tests {
         assert!(matches!(err, SlateDBError::InvalidCompaction));
     }
 
-    async fn put_and_flush_memtable(db: &Db, key: &[u8], value: &[u8]) {
+    async fn put_and_flush_memtable<C: DbCache>(db: &Db<C>, key: &[u8], value: &[u8]) {
         db.put_with_options(
             key,
             value,
@@ -7102,7 +7103,7 @@ mod tests {
         .unwrap();
     }
 
-    fn read_db_state_core(db: &Db) -> ManifestCore {
+    fn read_db_state_core<C: DbCache>(db: &Db<C>) -> ManifestCore {
         let db_state = db.inner.state.read();
         db_state.state().core().clone()
     }
@@ -7149,16 +7150,16 @@ mod tests {
     ///
     /// If a clock is provided, it will be advanced the clock by 60 seconds on each iteration to
     /// trigger time-based flushes and compactions.
-    async fn await_compaction(
-        db: &Db,
+    async fn await_compaction<C: DbCache>(
+        db: &Db<C>,
         os: Arc<dyn ObjectStore>,
         clock: Option<Arc<dyn SystemClock>>,
     ) -> Option<ManifestCore> {
         await_compaction_matching(db, os, clock, |_| true).await
     }
 
-    async fn await_compaction_matching(
-        db: &Db,
+    async fn await_compaction_matching<C: DbCache>(
+        db: &Db<C>,
         os: Arc<dyn ObjectStore>,
         clock: Option<Arc<dyn SystemClock>>,
         predicate: impl Fn(&ManifestCore) -> bool,

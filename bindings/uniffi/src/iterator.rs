@@ -1,3 +1,4 @@
+use crate::CoreDbIterator;
 use tokio::sync::Mutex;
 
 use crate::error::Error;
@@ -11,11 +12,11 @@ const MAX_BATCH_PREALLOC: u32 = 1024;
 /// Async iterator returned by scan APIs.
 #[derive(uniffi::Object)]
 pub struct DbIterator {
-    inner: Mutex<slatedb::DbIterator>,
+    inner: Mutex<CoreDbIterator>,
 }
 
 impl DbIterator {
-    pub(crate) fn new(inner: slatedb::DbIterator) -> Self {
+    pub(crate) fn new(inner: CoreDbIterator) -> Self {
         Self {
             inner: Mutex::new(inner),
         }
@@ -69,8 +70,8 @@ mod tests {
 
     const ROWS: u32 = 6;
 
-    async fn seeded_db() -> slatedb::Db {
-        let db = slatedb::Db::builder("test", Arc::new(InMemory::new()))
+    async fn seeded_db() -> crate::CoreDb {
+        let db = crate::core_db_builder("test".to_owned(), Arc::new(InMemory::new()))
             .build()
             .await
             .expect("failed to open db");
@@ -82,7 +83,7 @@ mod tests {
         db
     }
 
-    async fn scan_all(db: &slatedb::Db) -> DbIterator {
+    async fn scan_all(db: &crate::CoreDb) -> DbIterator {
         DbIterator::new(db.scan(..).await.expect("failed to scan"))
     }
 

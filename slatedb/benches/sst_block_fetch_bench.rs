@@ -51,7 +51,7 @@ fn settings(num_ssts: usize) -> Settings {
     }
 }
 
-fn block_cache() -> Arc<SplitCache> {
+fn block_cache() -> Arc<SplitCache<FoyerCache, FoyerCache>> {
     let cache = |capacity| {
         Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
             max_capacity: capacity,

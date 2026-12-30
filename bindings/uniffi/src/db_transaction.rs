@@ -1,3 +1,4 @@
+use crate::CoreDbTransaction;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -15,13 +16,13 @@ use crate::write_handle::WriteHandle;
 /// `rollback`.
 #[derive(uniffi::Object)]
 pub struct DbTransaction {
-    inner: Mutex<Option<slatedb::DbTransaction>>,
+    inner: Mutex<Option<CoreDbTransaction>>,
     id: String,
     seqnum: u64,
 }
 
 impl DbTransaction {
-    pub(crate) fn new(inner: slatedb::DbTransaction) -> Self {
+    pub(crate) fn new(inner: CoreDbTransaction) -> Self {
         Self {
             id: inner.id().to_string(),
             seqnum: inner.seqnum(),

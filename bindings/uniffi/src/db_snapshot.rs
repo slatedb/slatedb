@@ -1,3 +1,4 @@
+use crate::CoreDbSnapshot;
 use std::sync::Arc;
 
 use crate::config::{ReadOptions, ScanOptions};
@@ -9,11 +10,11 @@ use crate::validation::validate_key;
 /// Read-only snapshot representing a consistent view of the database.
 #[derive(uniffi::Object)]
 pub struct DbSnapshot {
-    inner: Arc<slatedb::DbSnapshot>,
+    inner: Arc<CoreDbSnapshot>,
 }
 
 impl DbSnapshot {
-    pub(crate) fn new(inner: Arc<slatedb::DbSnapshot>) -> Self {
+    pub(crate) fn new(inner: Arc<CoreDbSnapshot>) -> Self {
         Self { inner }
     }
 }

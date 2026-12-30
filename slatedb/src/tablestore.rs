@@ -24,7 +24,10 @@ use crate::blob::ReadOnlyBlob;
 use crate::block_cache_policy::{should_cache_data_block, BlockCachePolicy};
 use crate::bytes_range::BytesRange;
 use crate::db_cache::{CacheFetch, CacheLookup, CacheTarget};
-use crate::db_cache::{CacheLoader, CachedEntry, CachedKey, DbCache, EncodedCachedFilter};
+use crate::db_cache::{
+    CacheLoader, CachedEntry, CachedKey, DbCache, DbCacheWrapper, DefaultDbCache,
+    EncodedCachedFilter,
+};
 use crate::db_state::{SsTableHandle, SsTableId, SstEpoch, SstType};
 use crate::error::SlateDBError;
 use crate::filter_policy::NamedFilter;
@@ -46,7 +49,7 @@ use crate::sst_upload::SstUploadGuard;
 use crate::types::RowEntry;
 use tracing::Instrument;
 
-pub(crate) struct TableStore {
+pub(crate) struct TableStore<C = DefaultDbCache> {
     object_store: Arc<dyn ObjectStore>,
     // `sst_format` and `path_resolver` are behind `Arc`s so that building a
     // cache-miss loader on every cached read is a few refcount bumps rather than
@@ -56,7 +59,7 @@ pub(crate) struct TableStore {
     #[allow(dead_code)]
     fp_registry: Arc<FailPointRegistry>,
     /// In-memory cache for data blocks and SST metadata.
-    cache: Option<Arc<dyn DbCache>>,
+    cache: Option<Arc<DbCacheWrapper<C>>>,
     /// Selects which components to insert into the cache.
     block_cache_policy: BlockCachePolicy,
     /// Which component owns this store. Tagged on compacted-SST calls.
@@ -75,12 +78,12 @@ fn record_read_block_cache_counts(span: &tracing::Span, cache_hits: usize, cache
     span.record("cache_misses", cache_misses as u64);
 }
 
-impl TableStore {
+impl<C: DbCache> TableStore<C> {
     pub(crate) fn new<P: Into<Path>>(
         object_store: Arc<dyn ObjectStore>,
         sst_format: SsTableFormat,
         root_path: P,
-        block_cache: Option<Arc<dyn DbCache>>,
+        block_cache: Option<Arc<DbCacheWrapper<C>>>,
         kind: TableStoreKind,
         block_cache_policy: BlockCachePolicy,
     ) -> Self {
@@ -100,7 +103,7 @@ impl TableStore {
         sst_format: SsTableFormat,
         path_resolver: PathResolver,
         fp_registry: Arc<FailPointRegistry>,
-        cache: Option<Arc<dyn DbCache>>,
+        cache: Option<Arc<DbCacheWrapper<C>>>,
         kind: TableStoreKind,
         block_cache_policy: BlockCachePolicy,
     ) -> Self {
@@ -130,7 +133,7 @@ impl TableStore {
         id: SsTableId,
         segment: Option<Bytes>,
         epoch: SstEpoch,
-    ) -> EncodedSsTableWriter {
+    ) -> EncodedSsTableWriter<C> {
         let object_store = self.object_store.clone();
         let (object_store, upload_guard) = SstUploadGuard::new(object_store);
         let path = self.path(&id);
@@ -260,7 +263,7 @@ impl TableStore {
     /// dropped.
     async fn decode_and_refresh_filter(
         &self,
-        cache: &Arc<dyn DbCache>,
+        cache: &Arc<DbCacheWrapper<C>>,
         cache_key: CachedKey,
         encoded: &[EncodedCachedFilter],
     ) -> Arc<[NamedFilter]> {
@@ -1002,7 +1005,7 @@ impl TableStore {
             .any(|policy| policy.supports_prefix_queries())
     }
 
-    pub(crate) fn cache(&self) -> Option<&Arc<dyn DbCache>> {
+    pub(crate) fn cache(&self) -> Option<&Arc<DbCacheWrapper<C>>> {
         self.cache.as_ref()
     }
 
@@ -1012,7 +1015,7 @@ impl TableStore {
     /// compactor reads bypass it so compaction input does not pollute the
     /// cache.
     // TODO: revisit this when the read side of BlockCachePolicy is implemented.
-    fn cache_for_reads(&self) -> Option<&Arc<dyn DbCache>> {
+    fn cache_for_reads(&self) -> Option<&Arc<DbCacheWrapper<C>>> {
         if self.kind == TableStoreKind::Compactor {
             None
         } else {
@@ -1071,7 +1074,7 @@ impl TableStore {
     /// `ranges` from `cache`.
     async fn evict_blocks_from_cache(
         &self,
-        cache: &Arc<dyn DbCache>,
+        cache: &Arc<DbCacheWrapper<C>>,
         handle: &SsTableHandle,
         ranges: &[BytesRange],
         segment: Option<Bytes>,
@@ -1133,18 +1136,18 @@ async fn write_sst_streaming_in_object_store(
     Ok(())
 }
 
-pub(crate) struct EncodedSsTableWriter {
+pub(crate) struct EncodedSsTableWriter<C = DefaultDbCache> {
     id: SsTableId,
     builder: Option<EncodedSsTableBuilder>,
     writer: Option<BufWriter>,
-    table_store: Arc<TableStore>,
+    table_store: Arc<TableStore<C>>,
     bytes_written: usize,
     upload_guard: SstUploadGuard,
     #[cfg(test)]
     blocks_written: usize,
 }
 
-impl EncodedSsTableWriter {
+impl<C: DbCache> EncodedSsTableWriter<C> {
     /// Adds an entry to the SSTable and returns the size of the block that was finished if any.
     /// The block size is calculated after applying any compression if enabled.
     /// The block size is None if the builder has not finished compacting a block yet.
@@ -1325,6 +1328,7 @@ fn slatedb_io_error() -> SlateDBError {
 mod tests {
     use crate::config::TracingOptions;
     use crate::db_cache::CacheKind;
+    use crate::db_cache::NoDbCache;
     use crate::read_trace::{ReadTrace, SstTraceLevel};
     use crate::types::KeyValue;
     use bytes::Bytes;
@@ -1342,7 +1346,7 @@ mod tests {
     use crate::db_cache::test_utils::TestCache;
     use crate::db_cache::CacheTarget;
     use crate::db_cache::SplitCache;
-    use crate::db_cache::{CacheOwner, CachedKey, DbCache, DbCacheWrapper};
+    use crate::db_cache::{CacheOwner, CachedKey, DbCache, DbCacheWrapper, DefaultDbCache};
     use crate::db_state::SstEpoch;
     use crate::db_state::{SsTableHandle, SsTableInfo};
     use crate::error;
@@ -1510,7 +1514,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<DefaultDbCache>::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
@@ -1581,7 +1585,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<DefaultDbCache>::new(
             os.clone(),
             format,
             Path::from(ROOT),
@@ -1624,7 +1628,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<DefaultDbCache>::new(
             os.clone(),
             format,
             Path::from(ROOT),
@@ -1882,7 +1886,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<DefaultDbCache>::new(
             os.clone(),
             format,
             Path::from(ROOT),
@@ -1942,8 +1946,7 @@ mod tests {
         let split_cache = Arc::new(
             SplitCache::new()
                 .with_block_cache(Some(block_cache.clone()))
-                .with_meta_cache(Some(meta_cache))
-                .build(),
+                .with_meta_cache(Some(meta_cache)),
         );
 
         let wrapper = Arc::new(DbCacheWrapper::new(
@@ -2125,7 +2128,7 @@ mod tests {
             min_filter_keys: u32::MAX,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<DefaultDbCache>::new(
             main_store.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -2150,16 +2153,12 @@ mod tests {
             .unwrap();
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(
-            SplitCache::new()
-                .with_meta_cache(Some(meta_cache.clone()))
-                .build(),
-        );
+        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
         let reader = TableStore::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
-            Some(cache),
+            Some(DbCacheWrapper::unscoped(cache)),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         );
@@ -2227,7 +2226,7 @@ mod tests {
                     min_filter_keys: 1,
                     ..SsTableFormat::default()
                 };
-                let writer = TableStore::new(
+                let writer = TableStore::<DefaultDbCache>::new(
                     main_store.clone(),
                     format.clone(),
                     Path::from(ROOT),
@@ -2251,9 +2250,9 @@ mod tests {
                     .unwrap();
 
                 let meta_cache = Arc::new(TestCache::new());
-                let cache: Option<Arc<dyn DbCache>> = if cache_enabled {
+                let cache: Option<Arc<SplitCache<NoDbCache, TestCache>>> = if cache_enabled {
                     Some(Arc::new(
-                        SplitCache::new().with_meta_cache(Some(meta_cache)).build(),
+                        SplitCache::new().with_meta_cache(Some(meta_cache)),
                     ))
                 } else {
                     None
@@ -2262,7 +2261,7 @@ mod tests {
                     main_store,
                     format,
                     Path::from(ROOT),
-                    cache,
+                    cache.map(DbCacheWrapper::unscoped),
                     TableStoreKind::Main,
                     BlockCachePolicy::default(),
                 );
@@ -2350,7 +2349,7 @@ mod tests {
 
     struct ReadBlocksSpanTest {
         writer: TableStore,
-        reader: TableStore,
+        reader: TableStore<SplitCache<TestCache, NoDbCache>>,
         block_cache: Arc<TestCache>,
         handle: SsTableHandle,
         index: Arc<SsTableIndexOwned>,
@@ -2421,16 +2420,12 @@ mod tests {
                 .unwrap();
 
             let block_cache = Arc::new(TestCache::new());
-            let cache = Arc::new(
-                SplitCache::new()
-                    .with_block_cache(Some(block_cache.clone()))
-                    .build(),
-            );
+            let cache = Arc::new(SplitCache::new().with_block_cache(Some(block_cache.clone())));
             let reader = TableStore::new(
                 main_store,
                 format,
                 Path::from(ROOT),
-                Some(cache),
+                Some(DbCacheWrapper::unscoped(cache)),
                 TableStoreKind::Main,
                 BlockCachePolicy::default(),
             );
@@ -2452,8 +2447,8 @@ mod tests {
         })
     }
 
-    fn verify_read_blocks_span(
-        store: &TableStore,
+    fn verify_read_blocks_span<C: DbCache>(
+        store: &TableStore<C>,
         handle: &SsTableHandle,
         index: Arc<SsTableIndexOwned>,
         trace_id: &str,
@@ -2624,7 +2619,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<DefaultDbCache>::new(
             main_store.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -2649,16 +2644,12 @@ mod tests {
             .unwrap();
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(
-            SplitCache::new()
-                .with_meta_cache(Some(meta_cache.clone()))
-                .build(),
-        );
+        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
         let reader = TableStore::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
-            Some(cache),
+            Some(DbCacheWrapper::unscoped(cache)),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         );
@@ -2696,7 +2687,7 @@ mod tests {
     async fn test_read_stats_honors_cache_blocks() {
         let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
-        let writer = TableStore::new(
+        let writer = TableStore::<DefaultDbCache>::new(
             main_store.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -2722,16 +2713,12 @@ mod tests {
         assert!(handle.info.stats_len > 0);
 
         let meta_cache = Arc::new(TestCache::new());
-        let cache = Arc::new(
-            SplitCache::new()
-                .with_meta_cache(Some(meta_cache.clone()))
-                .build(),
-        );
+        let cache = Arc::new(SplitCache::new().with_meta_cache(Some(meta_cache.clone())));
         let reader = TableStore::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
-            Some(cache),
+            Some(DbCacheWrapper::unscoped(cache)),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         );
@@ -2775,8 +2762,7 @@ mod tests {
         let split_cache = Arc::new(
             SplitCache::new()
                 .with_block_cache(Some(block_cache.clone()))
-                .with_meta_cache(Some(meta_cache))
-                .build(),
+                .with_meta_cache(Some(meta_cache)),
         );
 
         let wrapper = Arc::new(DbCacheWrapper::new(
@@ -2878,7 +2864,7 @@ mod tests {
             Arc::new(InMemory::new()),
             SsTableFormat::default(),
             Path::from("/root"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Main,
             BlockCachePolicy::default().with_flush_targets(selected),
         ));
@@ -2932,7 +2918,7 @@ mod tests {
             Arc::new(InMemory::new()),
             SsTableFormat::default(),
             Path::from("/root"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -2979,7 +2965,7 @@ mod tests {
             Arc::new(InMemory::new()),
             SsTableFormat::default(),
             Path::from("/root"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -3031,7 +3017,7 @@ mod tests {
             Arc::new(InMemory::new()),
             SsTableFormat::default(),
             Path::from("/root"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Main,
             BlockCachePolicy::default().with_flush_targets(&all),
         ));
@@ -3094,7 +3080,7 @@ mod tests {
             os.clone(),
             format,
             Path::from("/root"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Compactor,
             BlockCachePolicy::default().with_compaction_output_targets(&[
                 CacheTarget::data::<&[u8], _>(..),
@@ -3164,7 +3150,7 @@ mod tests {
             Arc::new(InMemory::new()),
             format,
             Path::from("/root"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Main,
             BlockCachePolicy::default().with_flush_targets(&[CacheTarget::data(
                 [b'b'; 16].as_slice()..=[b'c'; 16].as_slice(),
@@ -3209,7 +3195,7 @@ mod tests {
             Arc::new(InMemory::new()),
             format,
             Path::from("/root"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Compactor,
             BlockCachePolicy::default().with_compaction_output_targets(&[
                 CacheTarget::data([b'b'; 16].as_slice()..=[b'c'; 16].as_slice()),
@@ -3260,7 +3246,7 @@ mod tests {
             Arc::new(InMemory::new()),
             SsTableFormat::default(),
             Path::from("/root"),
-            Some(cache.clone()),
+            Some(DbCacheWrapper::unscoped(cache.clone())),
             TableStoreKind::Compactor,
             BlockCachePolicy::default(),
         ));
@@ -3317,7 +3303,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<DefaultDbCache>::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
@@ -3386,7 +3372,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<DefaultDbCache>::new(
             retrying,
             format.clone(),
             Path::from(ROOT),
@@ -3420,7 +3406,7 @@ mod tests {
             min_filter_keys: 1,
             ..SsTableFormat::default()
         };
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<DefaultDbCache>::new(
             main_store.clone(),
             format,
             Path::from(ROOT),
@@ -3451,7 +3437,7 @@ mod tests {
     #[tokio::test]
     async fn test_metadata_for_compacted_sst() {
         let main_store = make_store();
-        let ts = Arc::new(TableStore::new(
+        let ts = Arc::new(TableStore::<DefaultDbCache>::new(
             main_store.clone(),
             SsTableFormat::default(),
             Path::from(ROOT),
@@ -3484,7 +3470,7 @@ mod tests {
         #[case] target_bytes: usize,
         #[case] expected: Range<usize>,
     ) {
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             make_store(),
             SsTableFormat::default(),
             Path::from(ROOT),
@@ -3523,7 +3509,7 @@ mod tests {
         #[case] filter_offset: u64,
         #[case] index_offset: u64,
     ) {
-        let table_store = TableStore::new(
+        let table_store = TableStore::<DefaultDbCache>::new(
             make_store(),
             SsTableFormat::default(),
             Path::from(ROOT),
@@ -3609,7 +3595,7 @@ mod tests {
             block_size: 32,
             ..SsTableFormat::default()
         };
-        let writer = TableStore::new(
+        let writer = TableStore::<DefaultDbCache>::new(
             inner.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -3639,14 +3625,12 @@ mod tests {
 
         // given: a reader whose cache holds the `cached` blocks
         let recording = Arc::new(RecordingObjectStore::new(inner.clone()));
-        let cache = cached
-            .is_some()
-            .then(|| Arc::new(FoyerCache::new()) as Arc<dyn DbCache>);
+        let cache = cached.is_some().then(|| Arc::new(FoyerCache::new()));
         let reader = TableStore::new(
             recording.clone(),
             format,
             Path::from(ROOT),
-            cache,
+            cache.map(DbCacheWrapper::unscoped),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         );
@@ -3730,7 +3714,7 @@ mod tests {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
 
-        let writer = TableStore::new(
+        let writer = TableStore::<DefaultDbCache>::new(
             inner.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -3765,12 +3749,12 @@ mod tests {
             release: release.clone(),
         });
         let counting_store: Arc<dyn ObjectStore> = counting.clone();
-        let cache: Arc<dyn DbCache> = Arc::new(FoyerCache::new());
+        let cache = Arc::new(FoyerCache::new());
         let reader = Arc::new(TableStore::new(
             counting_store,
             format,
             Path::from(ROOT),
-            Some(cache),
+            Some(DbCacheWrapper::unscoped(cache)),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));
@@ -3842,7 +3826,7 @@ mod tests {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let format = SsTableFormat::default();
 
-        let writer = TableStore::new(
+        let writer = TableStore::<DefaultDbCache>::new(
             inner.clone(),
             format.clone(),
             Path::from(ROOT),
@@ -3885,12 +3869,12 @@ mod tests {
             release: release.clone(),
         });
         let counting_store: Arc<dyn ObjectStore> = counting.clone();
-        let cache: Arc<dyn DbCache> = Arc::new(FoyerCache::new());
+        let cache = Arc::new(FoyerCache::new());
         let reader = Arc::new(TableStore::new(
             counting_store,
             format,
             Path::from(ROOT),
-            Some(cache),
+            Some(DbCacheWrapper::unscoped(cache)),
             TableStoreKind::Main,
             BlockCachePolicy::default(),
         ));

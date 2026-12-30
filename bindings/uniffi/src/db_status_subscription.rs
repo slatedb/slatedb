@@ -127,10 +127,11 @@ mod tests {
 
     #[tokio::test]
     async fn native_subscription_observes_durable_writes_and_shutdown() {
-        let inner = slatedb::Db::builder("native-subscription", Arc::new(InMemory::new()))
-            .build()
-            .await
-            .unwrap();
+        let inner =
+            crate::core_db_builder("native-subscription".to_owned(), Arc::new(InMemory::new()))
+                .build()
+                .await
+                .unwrap();
         let db = crate::db::Db::new(inner);
         let subscription = db.subscribe();
         let sequence = subscription.status().durable_seq;
