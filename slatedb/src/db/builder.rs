@@ -1985,6 +1985,9 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     ///
     /// The WAL replay during `build` is best-effort. It can miss recent writes if WAL GC deletes a
     /// file during the build. To see every durable write, call [`DbReader::refresh`] after `build`.
+    ///
+    /// With [`DbReaderMode::Checkpoint`], WAL replay is strict. `build` returns a `Data` error if a
+    /// WAL file that the checkpoint needs is missing.
     pub async fn build(self) -> Result<DbReader, crate::Error> {
         let path = self.path.into();
         let recorder = MetricsRecorderHelper::new(

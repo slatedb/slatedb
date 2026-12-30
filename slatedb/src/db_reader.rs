@@ -220,6 +220,13 @@ impl DbReaderInner {
             )
         });
 
+        // A pinned checkpoint never polls, so a later poll cannot recover the missing WAL rows.
+        let truncation_policy = match mode {
+            DbReaderMode::Checkpoint(_) => WalTruncationPolicy::Error,
+            DbReaderMode::ManagedCheckpoint | DbReaderMode::FollowLatest => {
+                WalTruncationPolicy::StopReplay
+            }
+        };
         let initial_state = Arc::new(
             Self::build_reader_state(
                 checkpoint,
@@ -227,7 +234,7 @@ impl DbReaderInner {
                 initial_manifest,
                 VecDeque::new(),
                 WalReplayEnd::for_reader(mode, &options),
-                WalTruncationPolicy::StopReplay,
+                truncation_policy,
                 Arc::clone(&table_store),
                 wal_reader.as_ref(),
                 &options,
@@ -1024,6 +1031,9 @@ impl DbReader {
     ///
     /// The WAL replay during `open` is best-effort. It can miss recent writes if WAL GC deletes a
     /// file during the open. To see every durable write, call [`DbReader::refresh`] after `open`.
+    ///
+    /// With [`DbReaderMode::Checkpoint`], WAL replay is strict. `open` returns a `Data` error if a
+    /// WAL file that the checkpoint needs is missing.
     pub async fn open<P: Into<Path>>(
         path: P,
         object_store: Arc<dyn ObjectStore>,
@@ -4257,6 +4267,56 @@ mod tests {
             .unwrap();
 
         assert_eq!(reader.get(wal_only_key).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn pinned_checkpoint_open_should_fail_when_wal_is_truncated() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_pinned_checkpoint_wal_truncated");
+        let test_provider = TestProvider::new(path.clone(), Arc::clone(&object_store));
+
+        let db = test_provider.new_db(Settings::default()).await.unwrap();
+        db.put(b"deleted_key", b"value").await.unwrap();
+        flush_wal(&db).await;
+        db.delete(b"deleted_key").await.unwrap();
+        db.put(b"last_key", b"value").await.unwrap();
+        flush_wal(&db).await;
+        let checkpoint = db
+            .create_checkpoint(CheckpointScope::Durable, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        db.close_with_options(CloseOptions::default().with_flush_type(Some(FlushType::Wal)))
+            .await
+            .unwrap();
+
+        // Delete only the last WAL file of the checkpoint, so that replay reads the earlier
+        // files before it finds the gap.
+        let core = test_provider
+            .manifest_store()
+            .read_manifest(checkpoint.manifest_id)
+            .await
+            .unwrap()
+            .core;
+        let missing_wal_id = core.next_wal_sst_id - 1;
+        assert!(core.replay_after_wal_id + 1 < missing_wal_id);
+        object_store
+            .delete(&PathResolver::from_root(path).wal_sst_path(&missing_wal_id.into()))
+            .await
+            .unwrap();
+
+        let result = test_provider
+            .new_db_reader(DbReaderOptions::default(), Some(checkpoint.id), None)
+            .await;
+
+        match result {
+            Err(SlateDBError::WalTruncated(id)) => assert_eq!(id, missing_wal_id),
+            Err(err) => panic!("expected WalTruncated, got {err:?}"),
+            Ok(reader) => panic!(
+                "open returned Ok with missing data [deleted_key={:?}, last_key={:?}]",
+                reader.get(b"deleted_key").await.unwrap(),
+                reader.get(b"last_key").await.unwrap(),
+            ),
+        }
     }
 
     struct TestProvider {
