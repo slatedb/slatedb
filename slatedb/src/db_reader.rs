@@ -265,7 +265,14 @@ impl DbReaderInner {
                 &options,
                 segment_extractor.as_ref(),
             )
-            .await?,
+            .await
+            .map_err(|error| {
+                if pinned {
+                    error
+                } else {
+                    Self::retryable_if_epoch_ahead(error)
+                }
+            })?,
         );
 
         let mono_clock = Arc::new(MonotonicClock::new(
@@ -401,6 +408,16 @@ impl DbReaderInner {
             || latest.segments != current_state.segments
     }
 
+    /// A live reader can load a newer manifest, so a WAL epoch ahead of its manifest is transient.
+    fn retryable_if_epoch_ahead(error: SlateDBError) -> SlateDBError {
+        match error {
+            SlateDBError::WalWriterEpochAhead { .. } => {
+                SlateDBError::WalUnavailable(Arc::new(error))
+            }
+            error => error,
+        }
+    }
+
     async fn capture_replay(
         &self,
         truncation_policy: WalTruncationPolicy,
@@ -492,7 +509,7 @@ impl DbReaderInner {
             Arc::clone(&self.table_store),
             self.wal_reader.as_ref(),
             &self.options,
-            current_state.core(),
+            &current_state.manifest,
             &mut imm_memtable,
             replay_end,
             replay.truncation_policy,
@@ -589,7 +606,7 @@ impl DbReaderInner {
                     Arc::clone(&table_store),
                     wal_reader,
                     options,
-                    &manifest.core,
+                    &manifest,
                     &mut imm_memtable,
                     replay_end,
                     replay.truncation_policy,
@@ -749,12 +766,13 @@ impl DbReaderInner {
         table_store: Arc<TableStore>,
         wal_reader: &dyn WalReaderTrait,
         reader_options: &DbReaderOptions,
-        core: &ManifestCore,
+        manifest: &Manifest,
         into_tables: &mut VecDeque<Arc<ImmutableMemtable>>,
         wal_id_end: u64,
         truncation_policy: WalTruncationPolicy,
         segment_extractor: Option<&Arc<dyn PrefixExtractor>>,
     ) -> Result<(u64, u64), SlateDBError> {
+        let core = &manifest.core;
         let (mut replay_after_wal_id, mut last_committed_seq) =
             Self::replayed_watermark(core, into_tables);
         let wal_id_start = replay_after_wal_id
@@ -769,6 +787,7 @@ impl DbReaderInner {
             // Skip entries that we already have in `imm_memtable` (that might be above
             // last_l0_seq).
             min_seq: Some(last_committed_seq),
+            manifest_writer_epoch: Some(manifest.writer_epoch),
         };
 
         let wal_iter = wal_reader
@@ -887,17 +906,20 @@ impl ManifestPoller {
         // The writer only advances `replay_after_wal_id` with an L0 flush, which
         // also advances `last_l0_seq`. `should_reestablish_checkpoint` already
         // covers that case, so we only need to check checkpoint presence here.
-        let checkpoint_id = {
+        let (checkpoint_id, writer_epoch) = {
             let state = self.inner.state.read();
-            state
+            let checkpoint = state
                 .checkpoint
                 .as_ref()
-                .expect("managed reader must have a checkpoint")
-                .id
+                .expect("managed reader must have a checkpoint");
+            (checkpoint.id, state.manifest.writer_epoch)
         };
-        if self
+        // Replay rejects the WAL of a newer writer until the reader installs its manifest.
+        let has_newer_writer = replay.end.is_some() && latest_manifest.writer_epoch > writer_epoch;
+        let result = if self
             .inner
             .should_reestablish_checkpoint(&latest_manifest.core)
+            || has_newer_writer
             || latest_manifest
                 .core
                 .find_checkpoint(checkpoint_id)
@@ -905,18 +927,25 @@ impl ManifestPoller {
         {
             self.inner
                 .replace_and_reestablish_checkpoint(&mut manifest, replay)
-                .await?;
+                .await
         } else {
-            self.inner.maybe_replay_new_wals(replay).await?;
-        }
+            self.inner.maybe_replay_new_wals(replay).await
+        };
 
-        self.inner
-            .maybe_refresh_checkpoint(&mut manifest, replay)
-            .await
+        // A rejected WAL keeps the current state installed, so keep its checkpoint alive too.
+        if matches!(
+            result,
+            Ok(()) | Err(SlateDBError::WalWriterEpochAhead { .. })
+        ) {
+            self.inner
+                .maybe_refresh_checkpoint(&mut manifest, replay)
+                .await?;
+        }
+        result
     }
 
-    /// Polls in the background. A WAL truncation or a `FollowLatest` failure does not close the
-    /// reader, because a later poll can recover.
+    /// Polls in the background. A WAL truncation, a WAL from a newer writer, or a `FollowLatest`
+    /// failure does not close the reader, because a later poll can recover.
     async fn background_poll(&self) -> Result<(), SlateDBError> {
         match self.inner.mode {
             DbReaderMode::ManagedCheckpoint => match self
@@ -925,6 +954,10 @@ impl ManifestPoller {
             {
                 Err(SlateDBError::WalTruncated(id)) => {
                     warn!("WAL truncated during reader poll [wal_id={id}]");
+                    Ok(())
+                }
+                Err(error @ SlateDBError::WalWriterEpochAhead { .. }) => {
+                    warn!("reader manifest is behind the WAL [error={error}]");
                     Ok(())
                 }
                 result => result,
@@ -974,7 +1007,7 @@ impl ManifestPoller {
                     SlateDBError::WalTruncated(id),
                 )))
             }
-            result => result,
+            result => result.map_err(DbReaderInner::retryable_if_epoch_ahead),
         }
     }
 }
@@ -1188,7 +1221,8 @@ impl DbReader {
     /// # Errors
     ///
     /// - [`crate::ErrorKind::Unavailable`]: WAL GC deleted a file during the refresh, and a newer
-    ///   manifest holds its writes. No data is lost. Call `refresh` again.
+    ///   manifest holds its writes. Or the WAL has writes from a newer writer than the manifest
+    ///   that this call loaded. No data is lost. Call `refresh` again.
     /// - [`crate::ErrorKind::Data`]: a WAL file is missing, and no manifest holds its writes.
     /// - [`crate::ErrorKind::Invalid`]: the reader uses a pinned checkpoint.
     /// - [`crate::ErrorKind::Closed`]: the reader is closed.
@@ -1780,6 +1814,18 @@ mod tests {
         }
     }
 
+    struct WalIteratorWithoutEpoch(Box<dyn WalIterator>);
+
+    #[async_trait::async_trait]
+    impl WalIterator for WalIteratorWithoutEpoch {
+        async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
+            Ok(self.0.next().await?.map(|mut batch| {
+                batch.writer_epoch = None;
+                batch
+            }))
+        }
+    }
+
     struct WalReaderWithHandoff {
         inner: NativeWalReader,
         handoff: Mutex<Option<BoxFuture<'static, ()>>>,
@@ -1789,7 +1835,9 @@ mod tests {
     #[async_trait::async_trait]
     impl WalReaderTrait for WalReaderWithHandoff {
         async fn iterator(&self, range: WalFileRange) -> Result<Box<dyn WalIterator>, WalError> {
-            self.inner.iterator(range).await
+            Ok(Box::new(WalIteratorWithoutEpoch(
+                self.inner.iterator(range).await?,
+            )))
         }
 
         async fn last_wal_file_id(&self, cursor: u64) -> Result<u64, WalError> {
@@ -1920,6 +1968,160 @@ mod tests {
             Some(Bytes::from_static(b"102"))
         );
         assert_eq!(status.borrow().durable_seq, 102);
+    }
+
+    #[rstest]
+    #[case(DbReaderMode::ManagedCheckpoint)]
+    #[case(DbReaderMode::FollowLatest)]
+    #[tokio::test]
+    async fn reader_waits_for_manifest_writer_epoch(#[case] mode: DbReaderMode) {
+        let mut provider = TestProvider::new(Path::from("epoch-poll"), Arc::new(InMemory::new()));
+        let clock = Arc::new(MockSystemClock::new());
+        provider.system_clock = clock.clone();
+        let manifest_store = provider.seed_manifest(&ManifestCore::new()).await;
+        let wal = provider.wal_store();
+        let options = DbReaderOptions {
+            max_memtable_bytes: 1,
+            checkpoint_lifetime: Duration::from_secs(2),
+            ..DbReaderOptions::default()
+        };
+        let reader = provider.open_reader_inner(mode, options, None).await;
+        let mut poller = ManifestPoller {
+            inner: reader.clone(),
+        };
+        let status = reader.status_manager.subscribe();
+        let prior = reader.state.read().clone();
+        let mut manifest = StoredManifest::load(manifest_store, provider.system_clock.clone())
+            .await
+            .unwrap();
+        let mut dirty = manifest.prepare_dirty().unwrap();
+        dirty.value.writer_epoch = 1;
+        manifest.update(dirty).await.unwrap();
+
+        // Replay can fill a memtable before it encounters the incompatible WAL batch.
+        write_wal_sst_in_epoch(
+            wal.clone(),
+            1,
+            1,
+            vec![RowEntry::new_value(b"older", b"1", 1)],
+        )
+        .await
+        .unwrap();
+        write_wal_sst_in_epoch(
+            wal.clone(),
+            2,
+            2,
+            vec![RowEntry::new_value(b"newer", b"2", 2)],
+        )
+        .await
+        .unwrap();
+        poller.handle(DbReaderMessage::PollManifest).await.unwrap();
+        assert!(matches!(
+            poller.refresh().await,
+            Err(SlateDBError::WalUnavailable(_))
+        ));
+        assert!(Arc::ptr_eq(&prior, &reader.state.read()));
+        assert_eq!(reader.status_manager.status().durable_seq, 0);
+        assert!(!status.has_changed().unwrap());
+        manifest.refresh().await.unwrap();
+        assert_eq!(
+            manifest.db_state().checkpoints.len(),
+            usize::from(prior.checkpoint.is_some())
+        );
+        if let Some(checkpoint) = &prior.checkpoint {
+            let mut expiry = checkpoint.expire_time.unwrap();
+            for _ in 0..3 {
+                clock.advance(Duration::from_millis(1100)).await;
+                poller.background_poll().await.unwrap();
+                manifest.refresh().await.unwrap();
+                let active = manifest.db_state().find_checkpoint(checkpoint.id).unwrap();
+                assert_eq!(manifest.db_state().checkpoints.len(), 1);
+                assert!(active.expire_time.unwrap() > expiry);
+                expiry = active.expire_time.unwrap();
+                assert_eq!(reader.state.read().last_wal_id, prior.last_wal_id);
+                assert!(!status.has_changed().unwrap());
+            }
+            assert!(clock.now() > checkpoint.expire_time.unwrap());
+        }
+
+        // Advancing only the epoch must also let a managed reader pick up the new manifest.
+        let mut dirty = manifest.prepare_dirty().unwrap();
+        dirty.value.writer_epoch = 2;
+        manifest.update(dirty).await.unwrap();
+        poller.handle(DbReaderMessage::PollManifest).await.unwrap();
+
+        assert_eq!(reader.state.read().manifest.writer_epoch, 2);
+        assert_eq!(reader.state.read().last_wal_id, 2);
+        assert_eq!(reader.status_manager.status().durable_seq, 2);
+        let options = ReadOptions::default();
+        assert_eq!(
+            reader.get_with_options(b"older", &options).await.unwrap(),
+            Some(Bytes::from_static(b"1"))
+        );
+        assert_eq!(
+            reader.get_with_options(b"newer", &options).await.unwrap(),
+            Some(Bytes::from_static(b"2"))
+        );
+
+        // GC can remove the checkpoint of a stalled reader. A rejected WAL must not close it.
+        let checkpoint = reader.state.read().checkpoint.clone();
+        if let Some(checkpoint) = checkpoint {
+            manifest.delete_checkpoint(checkpoint.id).await.unwrap();
+            clock.advance(Duration::from_secs(3)).await;
+            write_wal_sst_in_epoch(wal, 3, 3, vec![RowEntry::new_value(b"newest", b"3", 3)])
+                .await
+                .unwrap();
+            poller.background_poll().await.unwrap();
+            assert_eq!(reader.state.read().last_wal_id, 2);
+        }
+    }
+
+    #[rstest]
+    #[case(DbReaderMode::ManagedCheckpoint, crate::ErrorKind::Unavailable)]
+    #[case(DbReaderMode::FollowLatest, crate::ErrorKind::Unavailable)]
+    #[case(DbReaderMode::Checkpoint(Uuid::nil()), crate::ErrorKind::Data)]
+    #[tokio::test]
+    async fn reader_open_rejects_a_wal_epoch_ahead_of_its_manifest(
+        #[case] mode: DbReaderMode,
+        #[case] kind: crate::ErrorKind,
+    ) {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("epoch-open");
+        let provider = TestProvider::new(path.clone(), store.clone());
+        let mut core = ManifestCore::new();
+        core.next_wal_sst_id = 2;
+        let mut manifest = StoredManifest::create_new_db(
+            provider.manifest_store(),
+            core,
+            provider.system_clock.clone(),
+        )
+        .await
+        .unwrap();
+        if let DbReaderMode::Checkpoint(id) = mode {
+            manifest
+                .write_checkpoint(id, &CheckpointOptions::default())
+                .await
+                .unwrap();
+
+            // The pinned reader must check its own manifest, even if latest permits replay.
+            let mut dirty = manifest.prepare_dirty().unwrap();
+            dirty.value.writer_epoch = 1;
+            manifest.update(dirty).await.unwrap();
+        }
+        write_wal_sst_in_epoch(
+            provider.wal_store(),
+            1,
+            1,
+            vec![RowEntry::new_value(b"newer", b"1", 1)],
+        )
+        .await
+        .unwrap();
+
+        let error = DbReader::open(path, store, mode, DbReaderOptions::default())
+            .await
+            .err()
+            .expect("reader should reject a WAL epoch ahead of its manifest");
+        assert_eq!(error.kind(), kind);
     }
 
     async fn advance(poller: &mut ManifestPoller, explicit_refresh: bool) {
@@ -3786,7 +3988,7 @@ mod tests {
             Arc::clone(&table_store),
             &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
-            &core,
+            &Manifest::initial(core.clone()),
             &mut into_tables,
             core.next_wal_sst_id,
             WalTruncationPolicy::StopReplay,
@@ -3835,7 +4037,7 @@ mod tests {
             Arc::clone(&table_store),
             &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
-            &core,
+            &Manifest::initial(core.clone()),
             &mut into_tables,
             core.next_wal_sst_id,
             WalTruncationPolicy::StopReplay,
@@ -3894,7 +4096,7 @@ mod tests {
             Arc::clone(&table_store),
             &native_wal_reader(&wal_store, &manifest_store),
             &reader_options,
-            &core,
+            &Manifest::initial(core.clone()),
             &mut into_tables,
             core.next_wal_sst_id,
             WalTruncationPolicy::StopReplay,
@@ -3934,7 +4136,7 @@ mod tests {
             Arc::clone(&table_store),
             &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
-            &core,
+            &Manifest::initial(core.clone()),
             &mut into_tables,
             1,
             WalTruncationPolicy::StopReplay,
@@ -3969,7 +4171,7 @@ mod tests {
             Arc::clone(&table_store),
             &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
-            &core,
+            &Manifest::initial(core.clone()),
             &mut into_tables,
             2,
             WalTruncationPolicy::StopReplay,
@@ -4019,7 +4221,7 @@ mod tests {
             Arc::clone(&table_store),
             &native_wal_reader(&wal_store, &manifest_store),
             &DbReaderOptions::default(),
-            &core,
+            &Manifest::initial(core.clone()),
             &mut into_tables,
             7,
             WalTruncationPolicy::StopReplay,
@@ -4653,7 +4855,16 @@ mod tests {
         wal_id: u64,
         entries: Vec<RowEntry>,
     ) -> Result<(), SlateDBError> {
-        let mut builder = wal_store.table_builder(0);
+        write_wal_sst_in_epoch(wal_store, wal_id, 0, entries).await
+    }
+
+    async fn write_wal_sst_in_epoch(
+        wal_store: Arc<WalTableStore>,
+        wal_id: u64,
+        writer_epoch: u64,
+        entries: Vec<RowEntry>,
+    ) -> Result<(), SlateDBError> {
+        let mut builder = wal_store.table_builder(writer_epoch);
         for entry in entries {
             builder.add(entry).await?;
         }

@@ -22,6 +22,9 @@ pub(crate) struct WalReplayOptions {
     /// The minimum seq number to replay. If unset, will replay all
     /// entries after `last_l0_seq` in the manifest.
     pub(crate) min_seq: Option<u64>,
+
+    /// The writer epoch of the manifest used by a reader.
+    pub(crate) manifest_writer_epoch: Option<u64>,
 }
 
 impl Default for WalReplayOptions {
@@ -29,6 +32,7 @@ impl Default for WalReplayOptions {
         Self {
             max_memtable_bytes: 64 * 1024 * 1024,
             min_seq: None,
+            manifest_writer_epoch: None,
         }
     }
 }
@@ -136,6 +140,19 @@ impl WalReplayIterator {
                     break;
                 }
             };
+
+            if let (Some(manifest_epoch), Some(wal_epoch)) =
+                (self.options.manifest_writer_epoch, writes.writer_epoch)
+            {
+                if wal_epoch > manifest_epoch {
+                    let error = SlateDBError::WalWriterEpochAhead {
+                        wal_epoch,
+                        manifest_epoch,
+                    };
+                    self.terminal_result = Some(Err(error.clone()));
+                    return Err(error);
+                }
+            }
 
             applied_any = true;
             assert!(
