@@ -120,40 +120,78 @@ impl RetryingObjectStore {
         retry
     }
 
-    /// Checks if a failed put actually succeeded by verifying the ULID in remote metadata.
-    ///
-    /// When a put operation times out after the file was successfully written,
-    /// a retry would encounter an AlreadyExists or Precondition error. This method
-    /// checks if the object in the store has our ULID, indicating our write succeeded.
-    ///
-    /// Returns `Some(ObjectMeta)` if verification succeeds, `None` otherwise.
-    async fn verify_put_succeeded(&self, location: &Path, expected_id: &str) -> Option<ObjectMeta> {
-        let get_opts = GetOptions {
-            head: true,
+    /// Checks whether a conditional write committed before it reported a conflict.
+    /// For a single put, verify both the receipt and the bytes. Multipart completion
+    /// has only the receipt available.
+    async fn verify_put_succeeded(
+        &self,
+        location: &Path,
+        expected_id: &str,
+        payload: Option<&PutPayload>,
+    ) -> object_store::Result<Option<ObjectMeta>> {
+        let key = Attribute::Metadata(Cow::Borrowed(PUT_ID_ATTRIBUTE));
+        let options = GetOptions {
+            head: payload.is_none(),
             ..Default::default()
         };
-        let result = (|| async { self.inner.get_opts(location, get_opts.clone()).await })
-            .retry(self.retry_builder())
-            .sleep(self.sleeper())
-            .notify(Self::notify)
-            .when(Self::should_retry)
-            .await;
+        (|| async {
+            let result = match self.inner.get_opts(location, options.clone()).await {
+                Ok(result) => result,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            if result.attributes.get(&key).map(|v| v.as_ref()) != Some(expected_id) {
+                return Ok(None);
+            }
+            let meta = result.meta.clone();
+            // Clients with the same seed can write different bytes with the same receipt.
+            let matches = match payload {
+                Some(payload) => Self::matches_payload(result, payload).await?,
+                None => true,
+            };
+            Ok(matches.then_some(meta))
+        })
+        .retry(self.retry_builder())
+        .sleep(self.sleeper())
+        .notify(Self::notify)
+        .when(Self::should_retry)
+        .await
+    }
 
-        match result {
-            Ok(get_result) => {
-                let key = Attribute::Metadata(Cow::Borrowed(PUT_ID_ATTRIBUTE));
-                if get_result
-                    .attributes
-                    .get(&key)
-                    .is_some_and(|v| v.as_ref() == expected_id)
-                {
-                    Some(get_result.meta)
-                } else {
-                    None
+    async fn matches_payload(
+        result: GetResult,
+        payload: &PutPayload,
+    ) -> object_store::Result<bool> {
+        if result.meta.size != payload.content_length() as u64 {
+            return Ok(false);
+        }
+        let mut stream = result.into_stream();
+        let mut chunks = payload
+            .iter()
+            .filter(|bytes| !bytes.is_empty())
+            .map(|bytes| bytes.as_ref());
+        let mut expected = chunks.next().unwrap_or_default();
+        while let Some(bytes) = stream.try_next().await? {
+            let mut actual = bytes.as_ref();
+            while !actual.is_empty() {
+                let len = actual.len().min(expected.len());
+                if len == 0 || actual[..len] != expected[..len] {
+                    return Ok(false);
+                }
+                actual = &actual[len..];
+                expected = &expected[len..];
+                if expected.is_empty() {
+                    expected = chunks.next().unwrap_or_default();
                 }
             }
-            Err(_) => None,
         }
+        if !expected.is_empty() {
+            return Err(object_store::Error::Generic {
+                store: "retrying_object_store",
+                source: std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into(),
+            });
+        }
+        Ok(true)
     }
 
     /// Creates a new Attributes with our ULID attribute merged with existing attributes.
@@ -289,8 +327,10 @@ impl MultipartUpload for RetryingMultipartUpload {
             | Err(object_store::Error::Precondition { .. }) => {
                 if let Some(meta) = self
                     .retrying_store
-                    .verify_put_succeeded(&self.location, &self.put_id)
+                    .verify_put_succeeded(&self.location, &self.put_id, None)
                     .await
+                    .ok()
+                    .flatten()
                 {
                     return Ok(PutResult {
                         e_tag: meta.e_tag,
@@ -438,7 +478,10 @@ impl ObjectStore for RetryingObjectStore {
         match (&result, &put_id) {
             (Err(object_store::Error::AlreadyExists { .. }), Some(id))
             | (Err(object_store::Error::Precondition { .. }), Some(id)) => {
-                if let Some(meta) = self.verify_put_succeeded(location, id).await {
+                if let Some(meta) = self
+                    .verify_put_succeeded(location, id, Some(&payload))
+                    .await?
+                {
                     Ok(PutResult {
                         e_tag: meta.e_tag,
                         version: meta.version,
@@ -1101,6 +1144,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_put_opts_rejects_same_receipt_with_different_payload() {
+        let inner = Arc::new(InMemory::new());
+        let clock = Arc::new(MockSystemClock::with_time(1000));
+        let a =
+            RetryingObjectStore::new(inner.clone(), Arc::new(DbRand::new(7)), clock.clone(), None);
+        let b = RetryingObjectStore::new(inner.clone(), Arc::new(DbRand::new(7)), clock, None);
+        let path = Path::from("manifest/00000000000000000001.manifest");
+        a.put_opts(
+            &path,
+            Bytes::from_static(b"first").into(),
+            PutMode::Create.into(),
+        )
+        .await
+        .unwrap();
+        let err = b
+            .put_opts(
+                &path,
+                Bytes::from_static(b"other").into(),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, object_store::Error::AlreadyExists { .. }));
+        assert_eq!(
+            inner.get(&path).await.unwrap().bytes().await.unwrap(),
+            "first"
+        );
+    }
+
+    #[tokio::test]
     async fn test_get_opts_does_not_retry_on_not_modified() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let retrying = RetryingObjectStore::new(inner.clone(), test_rand(), test_clock(), None);
@@ -1200,27 +1273,47 @@ mod tests {
         assert_eq!(flaky.list_with_offset_attempts(), 2);
     }
 
+    #[rstest::rstest]
+    #[case::body_read_retried(1)]
+    #[case::body_read_error_returned(0)]
     #[tokio::test]
-    async fn test_put_opts_succeeds_on_matching_ulid() {
+    async fn test_put_opts_succeeds_on_matching_ulid(#[case] retries: u32) {
         // Simulate: put succeeds but returns AlreadyExists error (timeout after write)
-        // The ULID in the object's metadata should match, so we return success
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let flaky = Arc::new(
-            FlakyObjectStore::new(inner, 0).with_put_succeeds_but_returns_already_exists(),
+            FlakyObjectStore::new(inner, 0)
+                .with_get_body_failures(1)
+                .with_put_succeeds_but_returns_already_exists(),
         );
-        let retrying = RetryingObjectStore::new(flaky.clone(), test_rand(), test_clock(), None);
+        let retrying =
+            RetryingObjectStore::new(flaky.clone(), test_rand(), test_clock(), Some(retries));
         let path = Path::from("/data/obj");
 
         // Must use PutMode::Create to trigger ULID verification
         let result = retrying
             .put_opts(
                 &path,
-                PutPayload::from_bytes(Bytes::from_static(b"hello")),
+                PutPayload::from_iter([
+                    Bytes::from_static(b"he"),
+                    Bytes::new(),
+                    Bytes::from_static(b"llo"),
+                ]),
                 PutOptions::from(PutMode::Create),
             )
             .await;
 
-        assert!(result.is_ok(), "put should succeed via ULID verification");
+        if retries == 0 {
+            assert!(matches!(
+                result,
+                Err(object_store::Error::Generic {
+                    store: "flaky_get_body",
+                    ..
+                })
+            ));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(flaky.put_attempts(), 1);
 
         let got = retrying.get(&path).await.unwrap();
         assert_eq!(got.bytes().await.unwrap(), Bytes::from_static(b"hello"));
