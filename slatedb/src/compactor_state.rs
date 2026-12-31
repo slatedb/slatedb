@@ -1416,6 +1416,19 @@ impl CompactorState {
 
         tree.l0.retain(|view| !drained_l0_ids.contains(&view.id));
         tree.compacted.retain(|sr| !drained_sr_ids.contains(&sr.id));
+        // Retire claims for removed inputs in the same update as the drain. A
+        // worker cannot execute these jobs or release them for another attempt.
+        for job in self.compactions.value.iter_mut() {
+            if !(job.scheduled() || job.running()) || job.spec().segment() != &segment {
+                continue;
+            }
+            if job.spec().sources().iter().any(|source| match source {
+                SourceId::SstView(id) => drained_l0_ids.contains(id),
+                SourceId::SortedRun(id) => drained_sr_ids.contains(id),
+            }) {
+                job.set_status(CompactionStatus::Failed);
+            }
+        }
 
         self.manifest.value.core = db_state;
         self.manifest.value.prune_external_sst_ids();

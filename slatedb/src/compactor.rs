@@ -6232,15 +6232,23 @@ mod tests {
     }
 
     #[rstest]
-    #[case::admin(CompactionStatus::Running)]
-    #[case::scheduler(CompactionStatus::Scheduled)]
+    #[case::running(CompactionStatus::Running)]
+    #[case::scheduled(CompactionStatus::Scheduled)]
+    #[case::same_batch(CompactionStatus::Submitted)]
     #[tokio::test]
-    async fn test_drain_at_capacity_retires_running_worker_inputs(
+    async fn test_drain_releases_slot_for_job_with_retired_inputs(
         #[case] status: CompactionStatus,
     ) {
         use crate::manifest::{LsmTreeState, Segment};
 
-        let mut fixture = CompactorEventHandlerTestFixture::new().await;
+        let mut fixture = CompactorEventHandlerTestFixture::new_with_clock(
+            Arc::new(DefaultSystemClock::new()),
+            Arc::new(CompactorOptions {
+                enable_trivial_move: false,
+                ..compactor_options()
+            }),
+        )
+        .await;
         let prefix = Bytes::from_static(b"seg/");
         let l0 = SsTableView::identity(fake_output_sst());
         let l0_id = l0.id;
@@ -6256,29 +6264,29 @@ mod tests {
         }];
         *fixture.handler.state_mut().manifest_mut_for_test() = manifest.clone();
         fixture.manifest.update(manifest).await.unwrap();
-        let worker_id = Ulid::from_parts(1, 0);
         let worker = CompactionSpec::for_segment(prefix.clone(), vec![SourceId::SortedRun(1)], 1);
-        fixture.handler.state_mut().insert_compaction_for_test(
-            Compaction::new(worker_id, worker.clone()).with_status(status),
-        );
         let drain = CompactionSpec::drain_segment(
             prefix.clone(),
             vec![SourceId::SstView(l0_id), SourceId::SortedRun(1)],
         );
-        if status == CompactionStatus::Running {
+        let worker_id = if status == CompactionStatus::Submitted {
+            fixture.scheduler.inject_compaction(worker.clone());
+            fixture.scheduler.inject_compaction(drain);
+            fixture.handler.maybe_schedule_compactions().await.unwrap();
+            let ids = ids_with_status(&fixture, CompactionStatus::Submitted);
+            assert_eq!(ids.len(), 2);
+            ids[0]
+        } else {
+            let worker_id = Ulid::from_parts(1, 0);
+            fixture.handler.state_mut().insert_compaction_for_test(
+                Compaction::new(worker_id, worker.clone()).with_status(status),
+            );
             fixture
                 .handler
                 .state_mut()
                 .insert_compaction_for_test(Compaction::new(Ulid::from_parts(2, 0), drain));
-        } else {
-            fixture.scheduler.inject_compaction(drain);
-            fixture.handler.maybe_schedule_compactions().await.unwrap();
-            // A worker claims the job before the coordinator applies the drain.
-            fixture
-                .handler
-                .state_mut()
-                .update_compaction(&worker_id, |job| job.set_status(CompactionStatus::Running));
-        }
+            worker_id
+        };
         fixture
             .handler
             .maybe_validate_submitted_compactions()
@@ -6289,12 +6297,15 @@ mod tests {
             1
         );
 
-        let output = compacted_with_output(worker_id, worker, vec![fake_output_sst()]);
-        assert!(!fixture.handler.apply_final_commits(&[output]));
-        assert_eq!(
-            ids_with_status(&fixture, CompactionStatus::Failed),
-            vec![worker_id]
-        );
+        let persisted = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap();
+        // Pruning can remove the failed worker job if the drain has a newer ID.
+        assert!(persisted.compactions.get(&worker_id).is_none_or(|job| {
+            job.status() == CompactionStatus::Failed && job.worker().is_none()
+        }));
         let manifest = fixture.latest_db_state().await;
         let tree = manifest.tree_for_segment(&prefix).unwrap();
         assert!(tree.compacted.is_empty() && tree.l0.is_empty());
