@@ -1017,10 +1017,11 @@ impl Manifest {
             clone_external_dbs.push(ExternalDb {
                 path: parent_external_db.path.clone(),
                 // don't depend on the original source_checkpoint: it was supplied by the user and
-                // might have been deleted; use slatedb-generated final checkpoint instead
+                // might have been deleted; use slatedb-generated final checkpoint instead.
+                // Without one, the clone fails if the source_checkpoint is gone.
                 source_checkpoint_id: parent_external_db
                     .final_checkpoint_id
-                    .expect("final_checkpoint_id must be present"),
+                    .unwrap_or(parent_external_db.source_checkpoint_id),
                 final_checkpoint_id: Some(rand.rng().gen_uuid()),
                 sst_ids: parent_external_db.sst_ids.clone(),
             });
@@ -1436,7 +1437,7 @@ impl Manifest {
                     // might have been deleted; use slatedb-generated final checkpoint instead
                     source_checkpoint_id: parent_external_db
                         .final_checkpoint_id
-                        .expect("final_checkpoint_id must be present"),
+                        .unwrap_or(parent_external_db.source_checkpoint_id),
                     final_checkpoint_id: None,
                     sst_ids: parent_external_db.sst_ids.clone(),
                 });
@@ -3524,6 +3525,31 @@ mod tests {
             external_ssts.get(&grandparent_sst),
             Some(&Path::from("/tmp/grandparent"))
         );
+    }
+
+    #[test]
+    fn test_union_falls_back_to_source_checkpoint_without_final_checkpoint() {
+        let source_checkpoint_id = Uuid::new_v4();
+        let (mut m1, borrowed_sst, _) =
+            manifest_with_segment(b"hour=11/", Some("hour"), b"a", BytesRange::from_ref("a"..));
+        m1.external_dbs.push(ExternalDb {
+            path: Path::from("/tmp/grandparent"),
+            source_checkpoint_id,
+            final_checkpoint_id: None,
+            sst_ids: vec![borrowed_sst],
+        });
+        let (m2, _, _) =
+            manifest_with_segment(b"hour=12/", Some("hour"), b"a", BytesRange::from_ref("a"..));
+
+        let union = union_of(vec![m1, m2]).unwrap();
+
+        let grandparent = union
+            .external_dbs
+            .iter()
+            .find(|e| e.path == Path::from("/tmp/grandparent"))
+            .unwrap();
+        assert_eq!(grandparent.source_checkpoint_id, source_checkpoint_id);
+        assert!(grandparent.final_checkpoint_id.is_some());
     }
 
     fn new_checkpoint(id: Uuid) -> Checkpoint {

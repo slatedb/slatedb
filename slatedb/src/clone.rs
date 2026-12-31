@@ -1346,6 +1346,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_pin_ancestor_when_parent_has_no_final_checkpoint() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let rand = Arc::new(DbRand::default());
+        let clone = |clone_path: &'static str, parent_path: &'static str, checkpoint| {
+            create_clone(
+                clone_path,
+                parent_path,
+                object_store.clone(),
+                object_store.clone(),
+                checkpoint,
+                Arc::new(FailPointRegistry::new()),
+                system_clock.clone(),
+                rand.clone(),
+            )
+        };
+        let load_manifest = |path: &'static str| {
+            StoredManifest::load(
+                Arc::new(ManifestStore::new(&path.into(), object_store.clone())),
+                system_clock.clone(),
+            )
+        };
+
+        let grandparent = Db::open("grandparent", object_store.clone()).await.unwrap();
+        grandparent.put(b"k", b"v").await.unwrap();
+        let source_checkpoint = grandparent
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        grandparent.close().await.unwrap();
+        clone("parent", "grandparent", Some(source_checkpoint.id))
+            .await
+            .unwrap();
+
+        // Leave the source checkpoint as the only pin on the grandparent.
+        let mut parent_manifest = load_manifest("parent").await.unwrap();
+        let mut dirty = parent_manifest.prepare_dirty().unwrap();
+        let final_checkpoint_id = dirty.value.external_dbs[0].final_checkpoint_id.take();
+        assert!(!dirty.value.external_dbs[0].sst_ids.is_empty());
+        parent_manifest.update(dirty).await.unwrap();
+        let mut grandparent_manifest = load_manifest("grandparent").await.unwrap();
+        grandparent_manifest
+            .delete_checkpoint(final_checkpoint_id.unwrap())
+            .await
+            .unwrap();
+
+        clone("clone", "parent", None).await.unwrap();
+        grandparent_manifest.refresh().await.unwrap();
+        grandparent_manifest
+            .delete_checkpoint(source_checkpoint.id)
+            .await
+            .unwrap();
+
+        // The clone has its own pin on the manifest that lists the borrowed SST.
+        let checkpoints = &grandparent_manifest.db_state().checkpoints;
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0].manifest_id, source_checkpoint.manifest_id);
+        assert_eq!(checkpoints[0].expire_time, None);
+        let clone_db = Db::open("clone", object_store.clone()).await.unwrap();
+        assert_eq!(
+            clone_db.get(b"k").await.unwrap(),
+            Some(Bytes::from_static(b"v"))
+        );
+        clone_db.close().await.unwrap();
+
+        // The parent cannot prove that the grandparent still keeps the SST.
+        let err = clone("late_clone", "parent", None).await.unwrap_err();
+        assert!(matches!(err, SlateDBError::CheckpointMissing(id) if id == source_checkpoint.id));
+    }
+
+    #[tokio::test]
     async fn should_clone_from_checkpoint_wal_enabled() {
         should_clone_from_checkpoint(Settings::default()).await
     }
