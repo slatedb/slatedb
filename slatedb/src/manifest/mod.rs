@@ -1672,18 +1672,18 @@ impl Manifest {
     }
 
     pub(crate) fn owned_ssts(&self) -> Vec<SsTableId> {
-        // SST IDs already tracked by the source's own external_dbs
-        let source_external_sst_ids: HashSet<SsTableId> = self
+        // Starts with the SST IDs already tracked by the source's own external_dbs
+        let mut seen: HashSet<SsTableId> = self
             .external_dbs
             .iter()
             .flat_map(|db| db.sst_ids.iter().copied())
             .collect();
         // Owned SSTs = SSTs in any tree (unsegmented + each segment) not
-        // already delegated to an external_db.
+        // already delegated to an external_db. Several views can share one SST.
         self.core
             .all_sst_views()
             .map(|v| v.sst.id)
-            .filter(|id| !source_external_sst_ids.contains(id))
+            .filter(|id| seen.insert(*id))
             .collect()
     }
 
@@ -5377,6 +5377,28 @@ mod tests {
             .collect();
         assert!(parent_external.contains(&l0_sst));
         assert!(parent_external.contains(&sr_sst));
+    }
+
+    #[test]
+    fn test_cloned_lists_split_view_sst_once() {
+        let sst_id = SsTableId::from(Ulid::new());
+        let sst = create_sst_view(sst_id, b"a").sst;
+        let views = [BytesRange::from_ref("a".."m"), BytesRange::from_ref("m"..)]
+            .map(|range| SsTableView::new_projected(Ulid::new(), sst.clone(), Some(range)));
+        let mut core = ManifestCore::new();
+        core.tree = Arc::new(LsmTreeState {
+            compacted: vec![SortedRun::new(0, views)],
+            ..LsmTreeState::default()
+        });
+
+        let clone = Manifest::cloned(
+            &Manifest::initial(core),
+            "tmp/parent".into(),
+            Uuid::new_v4(),
+            Arc::new(DbRand::default()),
+        );
+
+        assert_eq!(clone.external_dbs[0].sst_ids, vec![sst_id]);
     }
 
     #[test]
