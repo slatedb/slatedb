@@ -13,7 +13,7 @@ use crate::merge_operator::{
 };
 use crate::read_trace::{ReadTrace, SstTraceLevel};
 use crate::segment_iterator::{
-    build_l0_point_iters, build_sr_point_iters, SegmentIter, SegmentScanContext,
+    build_l0_point_iters, build_point_iters, build_sr_point_iters, SegmentIter, SegmentScanContext,
 };
 use crate::sorted_run_iterator::SortedRunIterator;
 use crate::sst_iter::{SstIterator, SstIteratorOptions, SstTracingContext};
@@ -21,7 +21,7 @@ use crate::tablestore::TableStore;
 use crate::types::{KeyValue, RowEntry, ValueDeletable};
 
 use bytes::Bytes;
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::ops::RangeBounds;
@@ -62,15 +62,15 @@ impl DbIteratorRangeTracker {
 ///
 /// `Mutex` makes this stream `Sync`, as [`RowEntryIterator`] requires.
 /// The code accesses `Mutex` only through `get_mut`, so it never locks.
-type InitializedSources<S> = Mutex<BoxStream<'static, Result<S, SlateDBError>>>;
+type InitializedSources<'a, S> = Mutex<BoxStream<'a, Result<S, SlateDBError>>>;
 
-pub(crate) struct GetIterator<S> {
+pub(crate) struct GetIterator<'a, S> {
     key: Bytes,
-    sources: InitializedSources<S>,
+    sources: InitializedSources<'a, S>,
     current: Option<S>,
 }
 
-impl<S: RowEntryIterator + 'static> GetIterator<S> {
+impl<'a, S: RowEntryIterator + 'a> GetIterator<'a, S> {
     /// Builds an ordered stream of initialized sources.
     ///
     /// The stream initializes the first source alone. It initializes at most
@@ -78,21 +78,37 @@ impl<S: RowEntryIterator + 'static> GetIterator<S> {
     ///
     /// `init` calls can finish out of order. The stream yields sources in
     /// their original order.
-    fn with_lookahead(key: Bytes, iters: Vec<S>, lookahead: usize) -> Self {
+    fn with_lookahead(
+        key: Bytes,
+        mut iters: impl Iterator<Item = Result<S, SlateDBError>> + Send + 'a,
+        lookahead: usize,
+    ) -> Self {
         async fn init_source<S: RowEntryIterator>(mut iter: S) -> Result<S, SlateDBError> {
             iter.init().await.map(|()| iter)
         }
 
-        let sources = if lookahead <= 1 || iters.len() <= 1 {
+        let sources = if lookahead <= 1 || iters.size_hint().1.is_some_and(|len| len <= 1) {
             // Avoid queue allocation and polling overhead when initialization cannot overlap.
-            stream::iter(iters).then(init_source).boxed()
-        } else {
-            let mut iters = iters.into_iter();
-            let newest = iters.next();
-            stream::iter(newest)
-                .then(init_source)
-                .chain(stream::iter(iters).map(init_source).buffered(lookahead))
+            stream::iter(iters).and_then(init_source).boxed()
+        } else if let Some(newest) = iters.next() {
+            stream::iter([newest])
+                .and_then(init_source)
+                .chain(
+                    // Allocate the queue only if the walk reaches older sources.
+                    stream::once(async move {
+                        let Some(next) = iters.next() else {
+                            return stream::empty().boxed();
+                        };
+                        stream::iter(std::iter::once(next).chain(iters))
+                            .map(|iter| async move { init_source(iter?).await })
+                            .buffered(lookahead)
+                            .boxed()
+                    })
+                    .flatten(),
+                )
                 .boxed()
+        } else {
+            stream::empty().boxed()
         };
 
         Self {
@@ -102,25 +118,21 @@ impl<S: RowEntryIterator + 'static> GetIterator<S> {
         }
     }
 
-    pub(crate) fn new(
+    fn new(
         key: Bytes,
         write_batch_iter: S,
-        mem_iters: impl IntoIterator<Item = S>,
-        segment_iter: S,
+        mem_iters: impl Iterator<Item = S> + Send + 'a,
+        segment_iter: impl FnOnce() -> S + Send + 'a,
     ) -> Self {
-        let iters = vec![write_batch_iter]
-            .into_iter()
+        // Construct the disk chain only when the in-memory sources cannot finish the read.
+        let iters = std::iter::once(write_batch_iter)
             .chain(mem_iters)
-            .chain(std::iter::once(segment_iter))
-            .collect();
-
-        // Each source is in memory or is the segment chain.
-        // No metadata fetches between these sources can overlap.
-        Self::with_lookahead(key, iters, 1)
+            .chain(std::iter::once_with(segment_iter));
+        Self::with_lookahead(key, iters.map(Ok), 1)
     }
 }
 
-impl GetIterator<FilterIterator<SstIterator<'static>>> {
+impl GetIterator<'static, FilterIterator<SstIterator<'static>>> {
     /// Build a per-tree `GetIterator` over the L0 + sorted-run iterators
     /// produced by `tree`. The chain stays flat (no `MergeIterator`) so a
     /// bloom-positive hit short-circuits the walk rather than opening every
@@ -151,11 +163,28 @@ impl GetIterator<FilterIterator<SstIterator<'static>>> {
         let l0 = build_l0_point_iters(&tree.l0, ctx)?;
         let sr = build_sr_point_iters(&key, &tree.compacted, ctx)?;
         let iters = apply_filters(l0.into_iter().chain(sr), max_seq);
-        Ok(Self::with_lookahead(key, iters, ctx.max_parallel))
+        Ok(Self::with_lookahead(
+            key,
+            iters.into_iter().map(Ok),
+            ctx.max_parallel,
+        ))
     }
 }
 
-impl<S: RowEntryIterator + 'static> RowEntryIterator for GetIterator<S> {
+impl<'a> GetIterator<'a, FilterIterator<SstIterator<'a>>> {
+    pub(crate) fn from_borrowed_lsm_tree(
+        key: Bytes,
+        tree: &'a LsmTreeState,
+        ctx: &'a SegmentScanContext,
+        max_seq: Option<u64>,
+    ) -> Self {
+        let iters = build_point_iters(tree, ctx)
+            .map(move |iter| iter.map(|iter| FilterIterator::new_with_max_seq(iter, max_seq)));
+        Self::with_lookahead(key, iters, ctx.max_parallel)
+    }
+}
+
+impl<'a, S: RowEntryIterator + 'a> RowEntryIterator for GetIterator<'a, S> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         // GetIterator departs from the normal convention for RowEntryIterator
         // in that it lazily initializes the sources only when necessary - this
@@ -220,24 +249,24 @@ row_entry_iterator_enum! {
 row_entry_iterator_enum! {
     /// A source of a query, from [`DbIterator::new`]: a point lookup walks
     /// them, a range scan merges them.
-    enum QuerySource {
+    enum QuerySource<'a> {
         WriteBatch(Box<WriteBatchIterator>),
         Empty(EmptyIterator),
         Memtable(FilterIterator<MemSource>),
         Memtables(Box<MergeIterator<FilterIterator<MemSource>>>),
-        Segments(FilterIterator<SegmentIter>),
+        Segments(FilterIterator<SegmentIter<'a>>),
     }
 }
 
-struct ScanIterator {
-    delegate: MergeIterator<QuerySource>,
+struct ScanIterator<'a> {
+    delegate: MergeIterator<QuerySource<'a>>,
 }
 
-impl ScanIterator {
+impl<'a> ScanIterator<'a> {
     pub(crate) fn new(
-        write_batch_iter: QuerySource,
+        write_batch_iter: QuerySource<'a>,
         mem_iters: impl IntoIterator<Item = FilterIterator<MemSource>>,
-        segment_iter: FilterIterator<SegmentIter>,
+        segment_iter: FilterIterator<SegmentIter<'a>>,
         order: IterationOrder,
     ) -> Result<Self, SlateDBError> {
         // Three-arm top-level merge: write batch (transaction-only),
@@ -255,7 +284,7 @@ impl ScanIterator {
     }
 }
 
-impl RowEntryIterator for ScanIterator {
+impl RowEntryIterator for ScanIterator<'_> {
     async fn init(&mut self) -> Result<(), SlateDBError> {
         self.delegate.init().await
     }
@@ -270,22 +299,22 @@ impl RowEntryIterator for ScanIterator {
 }
 
 row_entry_iterator_enum! {
-    enum QueryIter {
-        Get(Box<GetIterator<QuerySource>>),
-        Scan(Box<ScanIterator>),
+    enum QueryIter<'a> {
+        Get(Box<GetIterator<'a, QuerySource<'a>>>),
+        Scan(Box<ScanIterator<'a>>),
     }
 }
 
 row_entry_iterator_enum! {
-    enum DbIter {
-        MergeOperatorRequired(MergeOperatorRequiredIterator<QueryIter>),
-        MergeOperator(Box<MergeOperatorIterator<QueryIter>>),
+    enum DbIter<'a> {
+        MergeOperatorRequired(MergeOperatorRequiredIterator<QueryIter<'a>>),
+        MergeOperator(Box<MergeOperatorIterator<QueryIter<'a>>>),
     }
 }
 
 pub struct DbIterator {
     range: BytesRange,
-    iter: DbIter,
+    iter: DbIter<'static>,
     invalidated_error: Option<SlateDBError>,
     last_key: Option<Bytes>,
     order: IterationOrder,
@@ -297,7 +326,7 @@ impl DbIterator {
         range: BytesRange,
         write_batch_iter: Option<WriteBatchIterator>,
         mem_iters: impl IntoIterator<Item = MemSource>,
-        segment_iter: SegmentIter,
+        segment_iter: SegmentIter<'static>,
         max_seq: Option<u64>,
         merge_operator: Option<MergeOperatorType>,
         order: IterationOrder,
@@ -305,6 +334,66 @@ impl DbIterator {
     ) -> Result<Self, SlateDBError> {
         let read_span = read_trace.read_span();
 
+        let mut iter = Self::build_iter(
+            &range,
+            write_batch_iter,
+            mem_iters,
+            || segment_iter,
+            max_seq,
+            merge_operator,
+            order,
+            read_trace,
+        )?;
+        // See `next_entry_inner` for why this future is boxed.
+        Box::pin(iter.init()).instrument(read_span.clone()).await?;
+
+        Ok(DbIterator {
+            range,
+            iter,
+            invalidated_error: None,
+            last_key: None,
+            order,
+            read_span,
+        })
+    }
+
+    pub(crate) async fn get<'a>(
+        range: &BytesRange,
+        write_batch_iter: Option<WriteBatchIterator>,
+        mem_iters: impl IntoIterator<Item = MemSource>,
+        segment_iter: impl FnOnce() -> SegmentIter<'a> + Send + 'a,
+        max_seq: Option<u64>,
+        merge_operator: Option<MergeOperatorType>,
+        order: IterationOrder,
+        read_trace: ReadTrace,
+    ) -> Result<Option<RowEntry>, SlateDBError> {
+        let read_span = read_trace.read_span();
+        let mut iter = Self::build_iter(
+            range,
+            write_batch_iter,
+            mem_iters,
+            segment_iter,
+            max_seq,
+            merge_operator,
+            order,
+            read_trace,
+        )?;
+        Box::pin(iter.init()).instrument(read_span.clone()).await?;
+        Box::pin(Self::next_entry_from_iter(&mut iter))
+            .instrument(read_span)
+            .await
+    }
+
+    fn build_iter<'a>(
+        range: &BytesRange,
+        write_batch_iter: Option<WriteBatchIterator>,
+        mem_iters: impl IntoIterator<Item = MemSource>,
+        segment_iter: impl FnOnce() -> SegmentIter<'a> + Send + 'a,
+        max_seq: Option<u64>,
+        merge_operator: Option<MergeOperatorType>,
+        order: IterationOrder,
+        read_trace: ReadTrace,
+    ) -> Result<DbIter<'a>, SlateDBError> {
         // The write_batch iterator is provided only when operating within a Transaction. It represents the uncommitted
         // writes made during the transaction. We do not need to apply the max_seq filter to them, because they do
         // not have an real committed sequence number yet.
@@ -323,24 +412,24 @@ impl DbIterator {
         // filtering after a deduping merge would let seq=110 win and
         // then drop it, losing the correct seq=96 answer. Filter first.
         let mem_iters = apply_filters(mem_iters, max_seq);
-        let segment_iter = FilterIterator::new_with_max_seq(segment_iter, max_seq);
+        let segment_iter = move || FilterIterator::new_with_max_seq(segment_iter(), max_seq);
 
         let iter = match range.as_point() {
             Some(key) => QueryIter::Get(Box::new(GetIterator::new(
                 key.clone(),
                 write_batch_iter,
                 mem_iters.into_iter().map(QuerySource::Memtable),
-                QuerySource::Segments(segment_iter),
+                move || QuerySource::Segments(segment_iter()),
             ))),
             None => QueryIter::Scan(Box::new(ScanIterator::new(
                 write_batch_iter,
                 mem_iters,
-                segment_iter,
+                segment_iter(),
                 order,
             )?)),
         };
 
-        let mut iter = if let Some(merge_operator) = merge_operator {
+        let iter = if let Some(merge_operator) = merge_operator {
             DbIter::MergeOperator(Box::new(MergeOperatorIterator::new(
                 merge_operator,
                 iter,
@@ -356,17 +445,7 @@ impl DbIterator {
             DbIter::MergeOperatorRequired(MergeOperatorRequiredIterator::new(iter))
         };
 
-        // See `next_entry_inner` for why this future is boxed.
-        Box::pin(iter.init()).instrument(read_span.clone()).await?;
-
-        Ok(DbIterator {
-            range,
-            iter,
-            invalidated_error: None,
-            last_key: None,
-            order,
-            read_span,
-        })
+        Ok(iter)
     }
 
     /// Get the next key-value pair.
@@ -407,24 +486,28 @@ impl DbIterator {
         if let Some(error) = self.invalidated_error.clone() {
             Err(error)
         } else {
-            let result = loop {
-                let next = self.iter.next().await;
-                // Keep cached iteration cooperative.
-                tokio::task::coop::consume_budget().await;
-                match next {
-                    Ok(Some(entry)) => match entry.value {
-                        ValueDeletable::Tombstone => continue,
-                        _ => break Ok(Some(entry)),
-                    },
-                    Ok(None) => break Ok(None),
-                    Err(e) => break Err(e),
-                }
-            };
+            let result = Self::next_entry_from_iter(&mut self.iter).await;
             let result = self.maybe_invalidate(result);
             if let Ok(Some(ref entry)) = result {
                 self.last_key = Some(entry.key.clone());
             }
             result
+        }
+    }
+
+    async fn next_entry_from_iter(iter: &mut DbIter<'_>) -> Result<Option<RowEntry>, SlateDBError> {
+        loop {
+            let next = iter.next().await;
+            // Keep cached iteration cooperative.
+            tokio::task::coop::consume_budget().await;
+            match next {
+                Ok(Some(entry)) => match entry.value {
+                    ValueDeletable::Tombstone => continue,
+                    _ => break Ok(Some(entry)),
+                },
+                Ok(None) => break Ok(None),
+                Err(e) => break Err(e),
+            }
         }
     }
 
@@ -785,7 +868,8 @@ mod tests {
     #[tokio::test]
     async fn test_get_probes_absent_sources_concurrently() {
         let (record, iters) = probe_sources(8, &[]);
-        let mut iter = GetIterator::with_lookahead(Bytes::from_static(b"key"), iters, 4);
+        let mut iter =
+            GetIterator::with_lookahead(Bytes::from_static(b"key"), iters.into_iter().map(Ok), 4);
 
         assert_eq!(iter.next().await.unwrap(), None);
 
@@ -798,7 +882,8 @@ mod tests {
     #[tokio::test]
     async fn test_get_returns_newest_matching_source() {
         let (_, iters) = probe_sources(8, &[2, 3, 5]);
-        let mut iter = GetIterator::with_lookahead(Bytes::from_static(b"key"), iters, 4);
+        let mut iter =
+            GetIterator::with_lookahead(Bytes::from_static(b"key"), iters.into_iter().map(Ok), 4);
 
         // The first window initializes sources 2, 3, and 5.
         // The iterator must use source order, not `init` completion order.
@@ -813,7 +898,8 @@ mod tests {
     #[tokio::test]
     async fn test_get_hit_in_newest_source_probes_nothing_else() {
         let (record, iters) = probe_sources(8, &[0]);
-        let mut iter = GetIterator::with_lookahead(Bytes::from_static(b"key"), iters, 4);
+        let mut iter =
+            GetIterator::with_lookahead(Bytes::from_static(b"key"), iters.into_iter().map(Ok), 4);
 
         let entry = iter.next().await.unwrap().expect("newest source holds key");
         assert_eq!(entry.value.as_bytes(), Some(Bytes::from_static(b"0")));
@@ -828,7 +914,8 @@ mod tests {
     #[tokio::test]
     async fn test_get_hit_past_the_newest_source_bounds_overshoot() {
         let (record, iters) = probe_sources(8, &[1]);
-        let mut iter = GetIterator::with_lookahead(Bytes::from_static(b"key"), iters, 4);
+        let mut iter =
+            GetIterator::with_lookahead(Bytes::from_static(b"key"), iters.into_iter().map(Ok), 4);
 
         iter.next().await.unwrap().expect("source 1 holds key");
         assert_eq!(iter.next().await.unwrap(), None);
@@ -851,7 +938,11 @@ mod tests {
     #[tokio::test]
     async fn test_get_serial_sources(#[case] sources: usize, #[case] lookahead: usize) {
         let (record, iters) = probe_sources(sources, &[]);
-        let mut iter = GetIterator::with_lookahead(Bytes::from_static(b"key"), iters, lookahead);
+        let mut iter = GetIterator::with_lookahead(
+            Bytes::from_static(b"key"),
+            iters.into_iter().map(Ok),
+            lookahead,
+        );
 
         assert_eq!(iter.next().await.unwrap(), None);
         assert_eq!(record.initialized.lock().len(), sources);
@@ -886,7 +977,8 @@ mod tests {
         ));
         let (record, older_sources) = probe_sources(3, &[0, 1, 2]);
         sources.extend(older_sources.into_iter().map(TestSource::Probe));
-        let mut iter = GetIterator::with_lookahead(Bytes::from_static(b"key"), sources, 1);
+        let mut iter =
+            GetIterator::with_lookahead(Bytes::from_static(b"key"), sources.into_iter().map(Ok), 1);
 
         if merge {
             assert_eq!(iter.next().await.unwrap(), Some(newer_operand));

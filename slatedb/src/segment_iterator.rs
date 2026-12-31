@@ -14,7 +14,7 @@ use crate::manifest::{LsmTreeState, Segment};
 use crate::merge_iterator::MergeIterator;
 use crate::read_trace::{ReadTrace, SstTraceLevel};
 use crate::sorted_run_iterator::SortedRunIterator;
-use crate::sst_iter::{SstIterator, SstIteratorOptions, SstTracingContext};
+use crate::sst_iter::{SstIterator, SstIteratorOptions, SstTracingContext, SstView};
 use crate::tablestore::TableStore;
 use crate::types::RowEntry;
 use crate::utils::build_concurrent;
@@ -85,9 +85,9 @@ row_entry_iterator_enum! {
 }
 
 row_entry_iterator_enum! {
-    pub(crate) enum SegmentIter {
+    pub(crate) enum SegmentIter<'a> {
         Scan(Box<SegmentMergeIterator>),
-        Get(Box<GetIterator<FilterIterator<SstIterator<'static>>>>),
+        Get(Box<GetIterator<'a, FilterIterator<SstIterator<'a>>>>),
         Empty(EmptyIterator),
         #[cfg(test)]
         Test(Box<crate::test_utils::TestIterator>),
@@ -343,7 +343,7 @@ pub(crate) fn build_segment_iter(
     segments: &[Segment],
     context: SegmentScanContext,
     max_seq: Option<u64>,
-) -> Result<SegmentIter, SlateDBError> {
+) -> Result<SegmentIter<'static>, SlateDBError> {
     if let Some(point_key) = context.range.as_point() {
         match segments.last() {
             Some(segment) => {
@@ -415,6 +415,29 @@ pub(crate) fn build_sr_point_iters(
         }
     }
     Ok(iters)
+}
+
+pub(crate) fn build_point_iters<'a>(
+    tree: &'a LsmTreeState,
+    ctx: &'a SegmentScanContext,
+) -> impl Iterator<Item = Result<SstIterator<'a>, SlateDBError>> + Send + 'a {
+    let key = ctx.range.as_point().expect("point range");
+    let l0 = tree.l0.iter().map(|sst| (sst, SstTraceLevel::L0));
+    let runs = tree.compacted.iter().flat_map(move |run| {
+        run.tables_covering_point_key(key)
+            .iter()
+            .map(move |sst| (sst, SstTraceLevel::SortedRun(run.id)))
+    });
+    l0.chain(runs).filter_map(move |(sst, level)| {
+        let range = sst.calculate_view_range(ctx.range.clone())?;
+        Some(SstIterator::new_with_stats(
+            SstView::Borrowed(sst, range),
+            ctx.table_store.clone(),
+            ctx.sst_iter_options.clone(),
+            Some(SstTracingContext::new(level, ctx.read_trace.clone())),
+            ctx.point_lookup_stats.clone(),
+        ))
+    })
 }
 
 async fn build_l0_range_iters(
