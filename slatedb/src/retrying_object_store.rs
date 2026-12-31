@@ -1280,8 +1280,11 @@ mod tests {
     async fn test_put_opts_succeeds_on_matching_ulid(#[case] retries: u32) {
         // Simulate: put succeeds but returns AlreadyExists error (timeout after write)
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let flaky = Arc::new(FlakyObjectStore::new(inner, 0).with_get_body_failures(1));
-        flaky.arm_put_succeeds_but_returns_already_exists_once();
+        let flaky = Arc::new(
+            FlakyObjectStore::new(inner, 0)
+                .with_get_body_failures(1)
+                .with_put_succeeds_but_returns_already_exists(),
+        );
         let retrying =
             RetryingObjectStore::new(flaky.clone(), test_rand(), test_clock(), Some(retries));
         let path = Path::from("/data/obj");

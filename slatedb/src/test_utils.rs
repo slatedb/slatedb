@@ -776,6 +776,11 @@ impl FlakyObjectStore {
         self
     }
 
+    pub(crate) fn with_put_succeeds_but_returns_already_exists(self) -> Self {
+        self.arm_put_succeeds_but_returns_already_exists_once();
+        self
+    }
+
     /// Makes the next write succeed but return an AlreadyExists error. Later writes succeed.
     pub(crate) fn arm_put_succeeds_but_returns_already_exists_once(&self) {
         self.put_succeeds_but_returns_already_exists_once
