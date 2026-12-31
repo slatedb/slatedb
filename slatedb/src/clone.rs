@@ -1,5 +1,6 @@
 use crate::bytes_range::BytesRange;
 use crate::checkpoint::Checkpoint;
+use crate::comparable_range::ComparableRange;
 use crate::config::CheckpointOptions;
 
 use crate::db::builder::CloneSourceSpec;
@@ -58,6 +59,7 @@ pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
     let clone_path = clone_path.into();
 
     validate_clone_source_specs(&clone_sources, &clone_path)?;
+    validate_projection_ranges(&clone_sources, &projection_range)?;
 
     let CreateCloneManifestResult {
         mut clone_manifest,
@@ -450,6 +452,23 @@ fn validate_clone_source_specs<R: RangeBounds<Bytes> + Clone>(
         }
         if !seen_paths.insert(&source.path) {
             return Err(SlateDBError::DuplicatedCloneSourcePath(source.path.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_projection_ranges<R: RangeBounds<Bytes> + Clone>(
+    specs: &[CloneSourceSpec<R>],
+    projection_range: &Option<R>,
+) -> Result<(), SlateDBError> {
+    let source_ranges = specs.iter().filter_map(|s| s.projection_range.as_ref());
+    for range in source_ranges.chain(projection_range) {
+        let bounds = ComparableRange::new(range.start_bound().cloned(), range.end_bound().cloned());
+        if !bounds.is_ordered() {
+            return Err(SlateDBError::InvalidProjection {
+                prefix: Bytes::new(),
+                reason: "range bounds are out of order".into(),
+            });
         }
     }
     Ok(())
@@ -2386,6 +2405,45 @@ mod tests {
         let mut iter = clone_db.scan(..).await.unwrap();
         assert_eq!(iter.next().await.unwrap(), None);
         clone_db.close().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::reversed_source_range(
+        Some((Bound::Included(Bytes::from("z")), Bound::Included(Bytes::from("a")))),
+        None,
+    )]
+    #[case::equal_keys_in_clone_range(
+        None,
+        Some((Bound::Included(Bytes::from("k")), Bound::Excluded(Bytes::from("k")))),
+    )]
+    #[tokio::test]
+    async fn should_reject_out_of_order_projection_range(
+        #[case] source_range: Option<(Bound<Bytes>, Bound<Bytes>)>,
+        #[case] clone_range: Option<(Bound<Bytes>, Bound<Bytes>)>,
+    ) {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let parent = Db::open("parent", object_store.clone()).await.unwrap();
+        parent.close().await.unwrap();
+        let build_clone = |source_range, clone_range| {
+            let mut source = CloneSourceSpec::new("parent");
+            source.projection_range = source_range;
+            crate::db::builder::CloneBuilder::new("clone".into(), source, object_store.clone())
+                .with_projection_range(clone_range)
+                .build()
+        };
+
+        let result = build_clone(source_range.clone(), clone_range.clone()).await;
+        assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Invalid);
+        let parent_manifest = ManifestStore::new(&"parent".into(), object_store.clone())
+            .read_latest_manifest()
+            .await
+            .unwrap();
+        assert!(parent_manifest.core().checkpoints.is_empty());
+
+        // A retry on an initialized clone does not build the sources again.
+        build_clone(None, None).await.unwrap();
+        let result = build_clone(source_range, clone_range).await;
+        assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Invalid);
     }
 
     #[tokio::test]
