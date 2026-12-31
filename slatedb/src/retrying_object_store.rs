@@ -129,39 +129,27 @@ impl RetryingObjectStore {
         expected_id: &str,
         payload: Option<&PutPayload>,
     ) -> object_store::Result<Option<ObjectMeta>> {
-        let read_receipt = async |opts| {
-            let key = Attribute::Metadata(Cow::Borrowed(PUT_ID_ATTRIBUTE));
-            match self.inner.get_opts(location, opts).await {
-                Ok(result)
-                    if result.attributes.get(&key).map(|v| v.as_ref()) == Some(expected_id) =>
-                {
-                    Ok(Some(result))
-                }
-                Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(None),
-                Err(err) => Err(err),
-            }
+        let key = Attribute::Metadata(Cow::Borrowed(PUT_ID_ATTRIBUTE));
+        let options = GetOptions {
+            head: payload.is_none(),
+            ..Default::default()
         };
         (|| async {
-            let Some(head) = read_receipt(GetOptions {
-                head: true,
-                ..Default::default()
-            })
-            .await?
-            else {
-                return Ok(None);
+            let result = match self.inner.get_opts(location, options.clone()).await {
+                Ok(result) => result,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(err) => return Err(err),
             };
-            let Some(payload) = payload else {
-                return Ok(Some(head.meta));
-            };
-            if head.meta.size != payload.content_length() as u64 {
+            if result.attributes.get(&key).map(|v| v.as_ref()) != Some(expected_id) {
                 return Ok(None);
             }
+            let meta = result.meta.clone();
             // Clients with the same seed can write different bytes with the same receipt.
-            let Some(body) = read_receipt(GetOptions::default()).await? else {
-                return Ok(None);
+            let matches = match payload {
+                Some(payload) => Self::matches_payload(result, payload).await?,
+                None => true,
             };
-            let meta = body.meta.clone();
-            Ok(Self::matches_payload(body, payload).await?.then_some(meta))
+            Ok(matches.then_some(meta))
         })
         .retry(self.retry_builder())
         .sleep(self.sleeper())
@@ -340,7 +328,9 @@ impl MultipartUpload for RetryingMultipartUpload {
                 if let Some(meta) = self
                     .retrying_store
                     .verify_put_succeeded(&self.location, &self.put_id, None)
-                    .await?
+                    .await
+                    .ok()
+                    .flatten()
                 {
                     return Ok(PutResult {
                         e_tag: meta.e_tag,
@@ -1094,7 +1084,7 @@ mod tests {
         #[async_trait::async_trait]
         impl MirrorPolicy for FailingObserver {
             fn read_route(&self, _: &Path, _: &GetOptions) -> object_store::Result<ReadRoute> {
-                Ok(ReadRoute::Observe)
+                Ok(ReadRoute::Remote)
             }
 
             fn put_route(&self, _: &Path, _: &PutOptions) -> object_store::Result<WriteRoute> {
@@ -1151,8 +1141,24 @@ mod tests {
             remote.get(&path).await.unwrap().bytes().await.unwrap(),
             Bytes::from_static(b"manifest")
         );
+    }
 
-        let err = retrying
+    #[tokio::test]
+    async fn test_put_opts_rejects_same_receipt_with_different_payload() {
+        let inner = Arc::new(InMemory::new());
+        let clock = Arc::new(MockSystemClock::with_time(1000));
+        let a =
+            RetryingObjectStore::new(inner.clone(), Arc::new(DbRand::new(7)), clock.clone(), None);
+        let b = RetryingObjectStore::new(inner.clone(), Arc::new(DbRand::new(7)), clock, None);
+        let path = Path::from("manifest/00000000000000000001.manifest");
+        a.put_opts(
+            &path,
+            Bytes::from_static(b"first").into(),
+            PutMode::Create.into(),
+        )
+        .await
+        .unwrap();
+        let err = b
             .put_opts(
                 &path,
                 Bytes::from_static(b"other").into(),
@@ -1161,6 +1167,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, object_store::Error::AlreadyExists { .. }));
+        assert_eq!(
+            inner.get(&path).await.unwrap().bytes().await.unwrap(),
+            "first"
+        );
     }
 
     #[tokio::test]
