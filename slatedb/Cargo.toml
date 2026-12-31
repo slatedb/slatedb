@@ -131,6 +131,13 @@ all = [
 # Users who need consistent snapshots should carefully consider their filter logic.
 compaction_filters = []
 
+[package.metadata.docs.rs]
+# Enable all features for docs.rs builds. The --cfg attribute makes us enable an unstable
+# flag to include "Available on feature xyz only" warnings. To preview this locally, run
+# RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc -p slatedb --no-deps --features all,compaction_filters --open
+features = ["all", "compaction_filters"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lib]
 # Disable `libtest` harness because it fights with Criterion's `--output-format bencher`
 # See https://bheisler.github.io/criterion.rs/book/faq.html

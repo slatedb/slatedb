@@ -968,6 +968,7 @@ impl<P: Into<Path>> AdminBuilder<P> {
     /// When running a standalone compactor via [`Admin::run_compactor`], ensure it is
     /// configured with the same filter supplier as the `DbBuilder`.
     #[cfg(feature = "compaction_filters")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "compaction_filters")))]
     pub fn with_compaction_filter_supplier(
         mut self,
         supplier: Arc<dyn CompactionFilterSupplier>,
@@ -1406,6 +1407,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
     ///
     /// The builder instance for chaining.
     #[cfg(feature = "compaction_filters")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "compaction_filters")))]
     pub fn with_compaction_filter_supplier(
         mut self,
         supplier: Arc<dyn CompactionFilterSupplier>,
@@ -1669,6 +1671,7 @@ impl<P: Into<Path>> CompactionWorkerBuilder<P> {
     }
 
     #[cfg(feature = "compaction_filters")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "compaction_filters")))]
     pub fn with_compaction_filter_supplier(
         mut self,
         supplier: Arc<dyn CompactionFilterSupplier>,
