@@ -116,6 +116,21 @@ impl StdVfs {
         self.file_handle_cache = FileHandleCache::new(max_open_file_handles);
         self
     }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64"
+        ),
+        feature = "io_uring"
+    ))]
+    pub(crate) fn invalidate_handle_cache(&self, path: &Path) {
+        self.file_handle_cache.invalidate(path);
+    }
 }
 
 #[async_trait]

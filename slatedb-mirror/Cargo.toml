@@ -7,6 +7,9 @@ repository.workspace = true
 license.workspace = true
 homepage.workspace = true
 
+[features]
+io_uring = ["slatedb-common/io_uring"]
+
 [dependencies]
 async-trait = { workspace = true }
 backon = { workspace = true }
@@ -24,6 +27,9 @@ slatedb-common = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync"] }
 tokio-util = { workspace = true, default-features = false }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
