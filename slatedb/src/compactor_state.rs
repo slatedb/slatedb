@@ -518,10 +518,8 @@ pub(crate) fn log_submitted_compaction(id: Ulid, spec: &CompactionSpec, clock: &
     let ahead_ms = job_ms.saturating_sub(local_ms);
     if ahead_ms > CLOCK_SKEW_WARNING_MS {
         warn!(
-            "Compaction job timestamp is far ahead of the local clock. Check Admin and compactor \
-             clocks. Future timestamps delay output SST garbage collection. \
-             [job_id={id}, job_timestamp_ms={job_ms}, local_timestamp_ms={local_ms}, \
-             ahead_ms={ahead_ms}]"
+            "Clock skew delays output SST garbage collection. Check Admin and compactor clocks. \
+             [job_id={id}, job_ms={job_ms}, local_ms={local_ms}, ahead_ms={ahead_ms}]"
         );
     }
 }
@@ -973,10 +971,7 @@ impl Compactions {
     }
 
     pub(crate) fn max_id(&self) -> Option<Ulid> {
-        self.core
-            .recent_compactions
-            .last_key_value()
-            .map(|(id, _)| *id)
+        self.core.recent_compactions.keys().next_back().copied()
     }
 
     /// Allocates a job ID above `stored_max` and every ID in this update. Pruning always keeps
@@ -1076,11 +1071,7 @@ impl CompactorState {
     /// to set up specific scheduling scenarios.
     #[cfg(test)]
     pub(crate) fn insert_compaction_for_test(&mut self, compaction: Compaction) {
-        self.compactions
-            .value
-            .core
-            .recent_compactions
-            .insert(compaction.id(), compaction);
+        self.compactions.value.insert(compaction);
     }
 
     /// Returns an iterator over all in-flight compactions.
@@ -1238,7 +1229,7 @@ impl CompactorState {
         {
             return Err(SlateDBError::InvalidCompaction);
         }
-        self.compactions.value.insert(compaction);
+        self.insert_compaction_for_test(compaction);
         Ok(())
     }
 

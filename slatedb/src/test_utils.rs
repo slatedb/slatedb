@@ -684,7 +684,7 @@ pub(crate) struct FlakyObjectStore {
     put_precondition_always: std::sync::atomic::AtomicBool,
     // Put options: the next write succeeds but returns AlreadyExists
     // This simulates a timeout that occurs after the write completes but before the response
-    put_succeeds_but_returns_already_exists_once: std::sync::atomic::AtomicBool,
+    put_succeeds_but_returns_already_exists: std::sync::atomic::AtomicBool,
     pub(crate) committed_put_gate: Gate,
     // Head: transient failures on first N attempts
     fail_first_head: AtomicUsize,
@@ -727,7 +727,7 @@ impl FlakyObjectStore {
             max_single_put_bytes: AtomicUsize::new(0),
             put_multipart_attempts: AtomicUsize::new(0),
             put_precondition_always: std::sync::atomic::AtomicBool::new(false),
-            put_succeeds_but_returns_already_exists_once: std::sync::atomic::AtomicBool::new(false),
+            put_succeeds_but_returns_already_exists: std::sync::atomic::AtomicBool::new(false),
             committed_put_gate: Gate::default(),
             fail_first_head: AtomicUsize::new(0),
             head_attempts: AtomicUsize::new(0),
@@ -783,7 +783,7 @@ impl FlakyObjectStore {
 
     /// Makes the next write succeed but return an AlreadyExists error. Later writes succeed.
     pub(crate) fn arm_put_succeeds_but_returns_already_exists_once(&self) {
-        self.put_succeeds_but_returns_already_exists_once
+        self.put_succeeds_but_returns_already_exists
             .store(true, Ordering::SeqCst);
     }
 
@@ -1070,7 +1070,7 @@ impl ObjectStore for FlakyObjectStore {
         }
         // Simulate: write succeeds but returns AlreadyExists error (timeout after write)
         if self
-            .put_succeeds_but_returns_already_exists_once
+            .put_succeeds_but_returns_already_exists
             .swap(false, Ordering::SeqCst)
         {
             // Actually write the data

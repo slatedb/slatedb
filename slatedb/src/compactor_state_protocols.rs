@@ -990,18 +990,21 @@ mod tests {
         .unwrap();
 
         // Admin claims a source and one slot before the coordinator saves its proposals.
-        use crate::compactor_state::SourceId;
-        let view = SourceId::SstView(Ulid::from_parts(7, 0));
-        let mut specs: Vec<_> = (0..5).map(|dst| CompactionSpec::new(vec![], dst)).collect();
-        specs[0] = CompactionSpec::new(vec![SourceId::SortedRun(4), SourceId::SortedRun(0)], 0);
-        specs[1] = CompactionSpec::new(vec![SourceId::SortedRun(1), view], 1);
-        specs[2] = CompactionSpec::new(vec![view, SourceId::SortedRun(2)], 2);
+        use crate::compactor_state::SourceId::{SortedRun, SstView};
+        let view = SstView(Ulid::from_parts(7, 0));
+        let specs = [
+            CompactionSpec::new(vec![SortedRun(4), SortedRun(0)], 0),
+            CompactionSpec::new(vec![SortedRun(1), view], 1),
+            CompactionSpec::new(vec![view, SortedRun(2)], 2),
+            CompactionSpec::new(vec![SortedRun(3)], 3),
+            CompactionSpec::new(vec![SortedRun(5)], 5),
+        ];
         let external_id = Ulid::from_parts(1_000, 0);
         let mut external = StoredCompactions::load(compactions_store.clone())
             .await
             .unwrap();
         let mut dirty = external.prepare_dirty().unwrap();
-        let admin_spec = CompactionSpec::new(vec![SourceId::SortedRun(4)], 4);
+        let admin_spec = CompactionSpec::new(vec![SortedRun(4)], 4);
         dirty
             .value
             .insert(Compaction::new(external_id, admin_spec.clone()));
