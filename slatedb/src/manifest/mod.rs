@@ -1060,7 +1060,13 @@ impl Manifest {
 
         // The unsegmented tree is treated as a logical segment with empty
         // prefix. Filter+project it through the same path as named segments.
-        match Self::resolve_segment_action(b"", config)? {
+        // It holds no SSTs in a segmented DB, so the closures must not see it.
+        let unsegmented_action = if projected.core.tree.is_empty() {
+            SegmentAction::PassThrough
+        } else {
+            Self::resolve_segment_action(b"", config)?
+        };
+        match unsegmented_action {
             SegmentAction::Drop => projected.core.tree = Arc::new(LsmTreeState::default()),
             SegmentAction::Project(range) => {
                 Self::project_tree_in_place(Arc::make_mut(&mut projected.core.tree), &range, rand)
@@ -1079,6 +1085,9 @@ impl Manifest {
         let segments = std::mem::take(&mut projected.core.segments);
         let mut kept: Vec<Segment> = Vec::with_capacity(segments.len());
         for mut segment in segments {
+            if segment.tree.is_empty() {
+                continue;
+            }
             match Self::resolve_segment_action(&segment.prefix, config)? {
                 SegmentAction::Drop => { /* filtered out */ }
                 SegmentAction::Project(range) => {
@@ -5725,8 +5734,9 @@ mod tests {
     fn test_projected_segment_filter_drops_unsegmented_tree() {
         // Unsegmented DB with data in core.tree. Filter rejects the empty
         // prefix, so core.tree is cleared.
-        let (manifest, _, _) =
+        let (mut manifest, _, _) =
             manifest_with_segment(b"", None, b"a", BytesRange::from_ref("a".."z"));
+        manifest.core.tree = manifest.core.segments.remove(0).tree;
         let filter: SegmentFilterFn = Arc::new(|p: &[u8]| !p.is_empty());
         let config = ProjectionConfig {
             global_range: None,
@@ -5736,6 +5746,34 @@ mod tests {
         let projected = Manifest::projected(&manifest, &config, &DbRand::new(42)).unwrap();
         assert!(projected.core.tree.l0.is_empty());
         assert!(projected.core.tree.compacted.is_empty());
+    }
+
+    /// `hour=11/` holds data. `hour=99/` is a drain marker.
+    fn manifest_with_drain_marker() -> Manifest {
+        let mut manifest = manifest_with_full_segments("hour", &[b"hour=11/"]);
+        manifest.core.segments.push(Segment {
+            prefix: Bytes::from_static(b"hour=99/"),
+            tree: Arc::new(LsmTreeState {
+                last_compacted_l0_sst_view_id: Some(Ulid::new()),
+                ..LsmTreeState::default()
+            }),
+        });
+        manifest
+    }
+
+    #[test]
+    fn test_projected_skips_trees_without_ssts() {
+        let manifest = manifest_with_drain_marker();
+        let filter: SegmentFilterFn = Arc::new(|prefix: &[u8]| {
+            assert_eq!(prefix, b"hour=11/");
+            true
+        });
+        let config = ProjectionConfig {
+            segment_filter: Some(filter),
+            ..ProjectionConfig::default()
+        };
+        let projected = Manifest::projected(&manifest, &config, &DbRand::new(42)).unwrap();
+        assert_eq!(projected.core.segments, manifest.core.segments[..1]);
     }
 
     #[test]
