@@ -51,14 +51,8 @@ impl ConflictChecker {
     }
 
     fn add_compaction(&mut self, compaction: &CompactionSpec) {
-        for source in compaction.sources().iter() {
-            self.sources_used.insert(*source);
-        }
-        // Drain specs produce no destination SR; only tiered specs reserve
-        // a destination id in the conflict set.
-        if let Some(dst) = compaction.destination() {
-            self.sources_used.insert(SourceId::SortedRun(dst));
-        }
+        self.sources_used
+            .extend(compaction.sources_and_destination());
     }
 }
 
@@ -214,10 +208,6 @@ impl CompactionScheduler for SizeTieredCompactionScheduler {
             .iter()
             .filter(|c| c.reserves_worker_slot())
             .count();
-        // This scheduler proposes only worker jobs. Skip tree planning when all slots are in use.
-        if compaction_slots_in_use >= self.max_concurrent_compactions {
-            return compactions;
-        }
         let mut next_fresh_sr_id = next_global_sr_id(db_state, &active_compactions);
 
         // Precompute per-tree (sources, conflict checker, backpressure) once

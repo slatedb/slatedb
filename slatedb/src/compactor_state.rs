@@ -173,25 +173,32 @@ impl CompactionSpec {
         }
     }
 
-    /// Match the codec's two source lists. Keep the order within each list.
-    pub(crate) fn order_sources_for_storage(&mut self) {
-        let sources = match self {
-            Self::Tiered(s) => &mut s.sources,
-            Self::DrainSegment(s) => &mut s.sources,
-        };
-        sources.sort_by_key(|source| match source {
-            SourceId::SstView(_) => false,
-            SourceId::SortedRun(_) => true,
-        });
+    pub(crate) fn sources_and_destination(&self) -> impl Iterator<Item = SourceId> + '_ {
+        self.sources()
+            .iter()
+            .copied()
+            .chain(self.destination().map(SourceId::SortedRun))
     }
 
-    pub(crate) fn shares_sources_with<'a>(
+    /// Finds a job that conflicts with this proposal. A drain may retire inputs
+    /// of a tiered job, but cannot run alongside another drain of its segment.
+    pub(crate) fn conflicting_job<'a>(
         &self,
-        jobs: impl Iterator<Item = &'a Compaction>,
-    ) -> bool {
-        let sources: HashSet<_> = self.sources().iter().collect();
-        jobs.filter(|job| job.spec().segment() == self.segment())
-            .any(|job| job.spec().sources().iter().any(|s| sources.contains(s)))
+        mut jobs: impl Iterator<Item = &'a Compaction>,
+    ) -> Option<&'a Compaction> {
+        if self.is_drain() {
+            return jobs
+                .find(|job| job.spec().is_drain() && job.spec().segment() == self.segment());
+        }
+        let sources: HashSet<_> = self.sources_and_destination().collect();
+        jobs.find(|job| {
+            let other = job.spec();
+            self.destination() == other.destination()
+                || (self.segment() == other.segment()
+                    && other
+                        .sources_and_destination()
+                        .any(|id| sources.contains(&id)))
+        })
     }
 
     /// The destination sorted run id this compaction will produce, or `None`
@@ -887,28 +894,40 @@ impl Compactions {
             .insert(compaction.id, compaction);
     }
 
-    /// Registers a newly proposed compaction in the pending update.
-    ///
-    /// Checks the proposal for conflicts with active jobs. Before promotion, the coordinator
-    /// checks every submitted job against the manifest in
-    /// [`crate::compactor::CompactorEventHandler::validate_compaction`].
-    ///
-    /// ## Returns
-    /// - `Ok(())` if accepted, or [`SlateDBError::InvalidCompaction`] if the compaction
-    ///   conflicts with another active compaction.
-    pub(crate) fn add_compaction(&mut self, compaction: Compaction) -> Result<(), SlateDBError> {
-        let spec = compaction.spec();
-        // Tiered destinations are global. Each segment can have one active drain.
-        let destination_in_use = self.iter_active().any(|job| match spec.destination() {
-            Some(dst) => job.spec().destination() == Some(dst),
-            None => job.spec().is_drain() && job.spec().segment() == spec.segment(),
-        });
-        if destination_in_use || (!spec.is_drain() && spec.shares_sources_with(self.iter_active()))
-        {
-            return Err(SlateDBError::InvalidCompaction);
+    /// Admits scheduler proposals against the state of this write attempt.
+    pub(crate) fn admit_proposals<'a>(
+        &mut self,
+        specs: &'a [CompactionSpec],
+        max_concurrent: usize,
+        rand: &DbRand,
+        clock: &dyn SystemClock,
+        stored_max: Option<Ulid>,
+    ) -> Result<Vec<(Ulid, &'a CompactionSpec)>, SlateDBError> {
+        let slots_in_use = self
+            .iter_active()
+            .filter(|job| job.reserves_worker_slot())
+            .count();
+        let mut slots = max_concurrent.saturating_sub(slots_in_use);
+        let mut admitted = Vec::new();
+        for spec in specs {
+            if slots == 0 && !spec.is_drain() {
+                continue;
+            }
+            if !spec.has_valid_source_order() {
+                warn!("scheduler proposal lists L0 sources after sorted runs [spec={spec}]");
+                continue;
+            }
+            if spec.conflicting_job(self.iter_active()).is_some() {
+                continue;
+            }
+            let id = self.new_job_id(rand, clock, stored_max)?;
+            self.insert(Compaction::new(id, spec.clone()));
+            admitted.push((id, spec));
+            if !spec.is_drain() {
+                slots -= 1;
+            }
         }
-        self.insert(compaction);
-        Ok(())
+        Ok(admitted)
     }
 
     /// Returns the tracked compaction for the specified id, if any.
@@ -1052,7 +1071,7 @@ impl CompactorState {
     }
 
     /// Test-only injection of a Submitted compaction into the in-memory
-    /// state. Production callers route through [`Compactions::add_compaction`]
+    /// state. Scheduler proposals pass through [`Compactions::admit_proposals`]
     /// (validation + dedup); this helper bypasses both for tests that want
     /// to set up specific scheduling scenarios.
     #[cfg(test)]
@@ -1074,19 +1093,6 @@ impl CompactorState {
         statuses: &[CompactionStatus],
     ) -> impl Iterator<Item = &Compaction> {
         self.compactions.value.iter_with_status(statuses)
-    }
-
-    /// Returns true if an active compaction whose status satisfies `claims` already
-    /// targets destination SR `dst`.
-    pub(crate) fn has_destination_claim(
-        &self,
-        dst: u32,
-        claims: impl Fn(CompactionStatus) -> bool,
-    ) -> bool {
-        self.compactions
-            .value
-            .iter_active()
-            .any(|c| claims(c.status()) && c.spec().destination() == Some(dst))
     }
 
     /// Returns the dirty compactions tracked by this state.
@@ -1225,7 +1231,15 @@ impl CompactorState {
 
     #[cfg(test)]
     pub(crate) fn add_compaction(&mut self, compaction: Compaction) -> Result<(), SlateDBError> {
-        self.compactions.value.add_compaction(compaction)
+        if compaction
+            .spec()
+            .conflicting_job(self.active_compactions())
+            .is_some()
+        {
+            return Err(SlateDBError::InvalidCompaction);
+        }
+        self.compactions.value.insert(compaction);
+        Ok(())
     }
 
     /// Mutates a compaction in place if it exists.

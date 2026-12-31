@@ -137,6 +137,7 @@ pub trait CompactionScheduler: Send + Sync {
     /// The coordinator skips this call when the number of running jobs is at least
     /// [`CompactorOptions::max_concurrent_compactions`]. A proposal can lose capacity or conflict
     /// with a concurrent submission. Propose it again if it still applies.
+    /// List all L0 sources before sorted runs.
     ///
     /// ## Arguments
     /// - `state`: Process-local view of the DB's manifest and compactions.
@@ -547,12 +548,7 @@ impl Compactor {
             .ok_or(SlateDBError::InvalidDBState)?;
         let submitted = loop {
             let mut dirty = stored.prepare_dirty()?;
-            if spec.is_drain()
-                && dirty
-                    .value
-                    .iter_active()
-                    .any(|job| job.spec().is_drain() && job.spec().segment() == spec.segment())
-            {
+            if spec.is_drain() && spec.conflicting_job(dirty.value.iter_active()).is_some() {
                 return Err(SlateDBError::InvalidCompaction.into());
             }
             let version = dirty.id.next();
@@ -1204,10 +1200,7 @@ impl CompactorEventHandler {
 
     /// Validates a submitted job before promotion and a compacted job before its manifest commit.
     ///
-    /// Scheduler proposals also pass the admission checks in
-    /// [`crate::compactor_state::Compactions::add_compaction`]. `Admin::submit_compaction` skips
-    /// those checks, so this method also checks the inputs and destination of a submitted tiered
-    /// job against active jobs. Only `add_compaction` checks for concurrent drains on a segment.
+    /// Scheduler proposals also pass admission checks before persistence.
     ///
     /// Invariants checked:
     /// - Compaction has sources
@@ -1217,7 +1210,7 @@ impl CompactorEventHandler {
     /// - All sources exist in the target segment's tree
     /// - L0-only tiered compactions have a destination > highest SR id in their segment
     /// - A tiered destination does not overwrite a committed SR in any tree unless the SR is among sources
-    /// - Submitted tiered compactions do not reuse a destination claimed by an active job
+    /// - Submitted jobs do not conflict with jobs that already have a claim
     /// - Drain L0 sources cover every L0 at or below the newest drained L0 in the target tree
     /// - At most one L0 compaction is Running per segment
     /// - Scheduler-specific policy via [`CompactionScheduler::validate`]
@@ -1240,24 +1233,6 @@ impl CompactorEventHandler {
         // root-tree compatibility encoding is not retired by drain.
         if spec.is_drain() && spec.segment().is_empty() {
             warn!("rejected drain compaction targeting the empty-prefix segment");
-            return Err(SlateDBError::InvalidCompaction);
-        }
-
-        // A worker can replace a sorted run under the same ID. Keep its sources claimed
-        // until the manifest commit, including while its output awaits commit.
-        if !spec.is_drain()
-            && compaction.status() == CompactionStatus::Submitted
-            && spec.shares_sources_with(self.state().compactions_with_status(&[
-                CompactionStatus::Scheduled,
-                CompactionStatus::Running,
-                CompactionStatus::Compacted,
-            ]))
-        {
-            warn!(
-                "compaction shares inputs with an active job [id={}, spec={}]",
-                compaction.id(),
-                spec
-            );
             return Err(SlateDBError::InvalidCompaction);
         }
 
@@ -1323,18 +1298,21 @@ impl CompactorEventHandler {
         }
 
         Self::validate_destination_overwrite(spec, db_state)?;
-        // Admin specs skip `add_compaction`, so re-check destination claims here.
-        // Ignore Submitted entries (including this one), or two Submitted duplicates
-        // would reject each other; the first one to become Scheduled wins.
+        // Keep worker claims through the manifest commit. Ignore unvalidated jobs
+        // so two Submitted entries do not reject each other.
         if compaction.status() == CompactionStatus::Submitted {
-            if let Some(dst) = spec.destination() {
-                let claimed = self
-                    .state()
-                    .has_destination_claim(dst, |s| s != CompactionStatus::Submitted);
-                if claimed {
-                    warn!("compaction destination already claimed: {:?}", dst);
-                    return Err(SlateDBError::InvalidCompaction);
-                }
+            if let Some(other) = spec.conflicting_job(self.state().compactions_with_status(&[
+                CompactionStatus::Scheduled,
+                CompactionStatus::Running,
+                CompactionStatus::Compacted,
+            ])) {
+                warn!(
+                    "compaction conflicts with an active job [id={}, active_id={}, spec={}]",
+                    compaction.id(),
+                    other.id(),
+                    spec
+                );
+                return Err(SlateDBError::InvalidCompaction);
             }
         }
         Self::validate_drain_watermark_advance(spec, tree)?;
@@ -1454,13 +1432,17 @@ impl CompactorEventHandler {
         }
         let specs = self.scheduler.propose(&self.state().into());
         if !specs.is_empty() {
-            self.state_writer
+            let submitted = self
+                .state_writer
                 .write_new_compactions(
-                    specs,
+                    &specs,
                     self.options.max_concurrent_compactions,
                     self.system_clock.as_ref(),
                 )
                 .await?;
+            for (id, spec) in submitted {
+                log_submitted_compaction(id, spec, self.system_clock.as_ref());
+            }
         }
         Ok(())
     }

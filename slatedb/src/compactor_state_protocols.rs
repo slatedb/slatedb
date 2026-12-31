@@ -17,8 +17,7 @@ use ulid::Ulid;
 
 use crate::compactions_store::{CompactionsStore, FenceableCompactions, StoredCompactions};
 use crate::compactor_state::{
-    log_submitted_compaction, Compaction, CompactionSpec, CompactionStatus, Compactions,
-    CompactorState, VersionedCompactions,
+    CompactionSpec, CompactionStatus, Compactions, CompactorState, VersionedCompactions,
 };
 use crate::config::{CheckpointOptions, CompactorOptions};
 use crate::error::SlateDBError;
@@ -314,19 +313,16 @@ impl CompactorStateWriter {
         self.write_compactions_with(|_, _| Ok(true)).await
     }
 
-    pub(crate) async fn write_new_compactions(
+    pub(crate) async fn write_new_compactions<'a>(
         &mut self,
-        mut specs: Vec<CompactionSpec>,
+        specs: &'a [CompactionSpec],
         max_concurrent: usize,
         clock: &dyn SystemClock,
-    ) -> Result<(), SlateDBError> {
-        for spec in &mut specs {
-            spec.order_sources_for_storage();
-        }
+    ) -> Result<Vec<(Ulid, &'a CompactionSpec)>, SlateDBError> {
         let rand = self.rand.clone();
         let mut attempted = Vec::<(Ulid, &CompactionSpec)>::new();
         self.write_compactions_with(|stored, desired| {
-            // The coordinator cannot promote its submitted jobs while this write is pending.
+            // Only this coordinator can promote its submitted jobs.
             if !attempted.is_empty()
                 && attempted
                     .iter()
@@ -334,34 +330,12 @@ impl CompactorStateWriter {
             {
                 return Ok(false);
             }
-            attempted.clear();
-            let slots_in_use = desired
-                .iter_active()
-                .filter(|job| job.reserves_worker_slot())
-                .count();
-            let mut slots = max_concurrent.saturating_sub(slots_in_use);
-            for spec in &specs {
-                if slots == 0 && !spec.is_drain() {
-                    continue;
-                }
-                let id = desired.new_job_id(&rand, clock, stored.max_id())?;
-                if desired
-                    .add_compaction(Compaction::new(id, spec.clone()))
-                    .is_ok()
-                {
-                    attempted.push((id, spec));
-                    if !spec.is_drain() {
-                        slots -= 1;
-                    }
-                }
-            }
+            attempted =
+                desired.admit_proposals(specs, max_concurrent, &rand, clock, stored.max_id())?;
             Ok(!attempted.is_empty())
         })
         .await?;
-        for (id, spec) in attempted {
-            log_submitted_compaction(id, spec, clock);
-        }
-        Ok(())
+        Ok(attempted)
     }
 
     async fn write_compactions_with(
@@ -1018,9 +992,10 @@ mod tests {
         // Admin claims a source and one slot before the coordinator saves its proposals.
         use crate::compactor_state::SourceId;
         let view = SourceId::SstView(Ulid::from_parts(7, 0));
-        let mut specs: Vec<_> = (0..4).map(|dst| CompactionSpec::new(vec![], dst)).collect();
+        let mut specs: Vec<_> = (0..5).map(|dst| CompactionSpec::new(vec![], dst)).collect();
         specs[0] = CompactionSpec::new(vec![SourceId::SortedRun(4), SourceId::SortedRun(0)], 0);
         specs[1] = CompactionSpec::new(vec![SourceId::SortedRun(1), view], 1);
+        specs[2] = CompactionSpec::new(vec![view, SourceId::SortedRun(2)], 2);
         let external_id = Ulid::from_parts(1_000, 0);
         let mut external = StoredCompactions::load(compactions_store.clone())
             .await
@@ -1042,7 +1017,7 @@ mod tests {
         }
 
         let (write, ()) = tokio::join!(
-            writer.write_new_compactions(specs.clone(), capacity, system_clock.as_ref()),
+            writer.write_new_compactions(&specs, capacity, system_clock.as_ref()),
             async {
                 if write_commits {
                     // Free a slot after the batch commits and before the writer sees the conflict.
@@ -1059,7 +1034,7 @@ mod tests {
                 }
             }
         );
-        write.unwrap();
+        let submitted = write.unwrap();
 
         let persisted = compactions_store.read_latest_compactions().await.unwrap();
         let accepted = capacity - 1;
@@ -1074,14 +1049,11 @@ mod tests {
             &admin_spec
         );
         assert_eq!(persisted.compactions.iter().count(), 1 + accepted);
-        specs[1] = CompactionSpec::new(vec![view, SourceId::SortedRun(1)], 1);
-        for spec in &specs[1..1 + accepted] {
-            let job = persisted
-                .compactions
-                .iter()
-                .find(|job| job.spec() == spec)
-                .unwrap();
-            assert_eq!(job.id().timestamp_ms(), external_id.timestamp_ms());
+        assert_eq!(submitted.len(), accepted);
+        for ((id, spec), expected) in submitted.into_iter().zip(&specs[2..2 + accepted]) {
+            assert_eq!(spec, expected);
+            assert_eq!(id.timestamp_ms(), external_id.timestamp_ms());
+            assert_eq!(persisted.compactions.get(&id).unwrap().spec(), expected);
         }
     }
 
