@@ -596,8 +596,8 @@ impl ManifestCore {
     ///   removed; existing data is no longer addressable).
     /// - persisted `None`, configured `Some` → reject (extractor was
     ///   added to an existing database; pre-existing keys would route
-    ///   wrong). Caller is responsible for skipping this call when
-    ///   creating a fresh manifest.
+    ///   wrong). To create a database with an extractor, the caller must
+    ///   first set `segment_extractor_name` on the new manifest.
     /// - both `Some` but `name()` differs → reject.
     pub(crate) fn validate_extractor_configuration(
         &self,
