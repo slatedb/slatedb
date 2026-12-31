@@ -20,11 +20,18 @@ use slatedb::wal::{
 };
 use slatedb::{Db, DbReader, DbReaderMode, GarbageCollectorBuilder, RowEntry, VersionedManifest};
 
+/// A WAL file that holds one write batch and the epoch of the writer that appended it.
+#[derive(Clone, Debug, PartialEq)]
+struct BTreeMapWalFile {
+    writer_epoch: u64,
+    rows: Vec<RowEntry>,
+}
+
 /// A deliberately small WAL implementation used to exercise the public pluggable-WAL API.
 /// Every call to `WalWriter::append` inserts one write batch under a new WAL file ID.
 #[derive(Clone, Default)]
 struct BTreeMapWal {
-    files: Arc<Mutex<BTreeMap<u64, Vec<RowEntry>>>>,
+    files: Arc<Mutex<BTreeMap<u64, BTreeMapWalFile>>>,
 }
 
 impl BTreeMapWal {
@@ -32,7 +39,7 @@ impl BTreeMapWal {
         self.files.lock().keys().copied().collect()
     }
 
-    fn snapshot(&self) -> BTreeMap<u64, Vec<RowEntry>> {
+    fn snapshot(&self) -> BTreeMap<u64, BTreeMapWalFile> {
         self.files.lock().clone()
     }
 
@@ -41,7 +48,7 @@ impl BTreeMapWal {
         let last_flushed_wal_id = files.last_key_value().map(|(id, _)| *id).unwrap_or(0);
         let last_flushed_seq = files
             .last_key_value()
-            .and_then(|(_, batch)| batch.iter().map(|row| row.seq).max());
+            .and_then(|(_, file)| file.rows.iter().map(|row| row.seq).max());
         WalStatus {
             closed_reason: None,
             estimated_bytes: 0,
@@ -53,15 +60,16 @@ impl BTreeMapWal {
 }
 
 struct BTreeMapWalIterator {
-    batches: VecDeque<(u64, Vec<RowEntry>)>,
+    files: VecDeque<(u64, BTreeMapWalFile)>,
 }
 
 #[async_trait]
 impl WalIterator for BTreeMapWalIterator {
     async fn next(&mut self) -> Result<Option<WalRows>, WalError> {
-        Ok(self.batches.pop_front().map(|(wal_file_id, rows)| WalRows {
-            rows,
+        Ok(self.files.pop_front().map(|(wal_file_id, file)| WalRows {
+            rows: file.rows,
             last_consumed_wal_file_id: wal_file_id,
+            writer_epoch: Some(file.writer_epoch),
         }))
     }
 }
@@ -73,13 +81,13 @@ impl WalReader for BTreeMapWal {
         wal_file_id_range: WalFileRange,
     ) -> Result<Box<dyn WalIterator>, WalError> {
         let WalFileRange(start, end) = wal_file_id_range;
-        let batches = self
+        let files = self
             .files
             .lock()
             .range((start, end))
-            .map(|(id, batch)| (*id, batch.clone()))
+            .map(|(id, file)| (*id, file.clone()))
             .collect();
-        Ok(Box::new(BTreeMapWalIterator { batches }))
+        Ok(Box::new(BTreeMapWalIterator { files }))
     }
 
     async fn last_wal_file_id(&self, replay_after_wal_id: u64) -> Result<u64, WalError> {
@@ -127,18 +135,23 @@ impl WalObserver for BTreeMapWalObserver {
 
 struct BTreeMapWalWriter {
     wal: BTreeMapWal,
+    writer_epoch: u64,
     observer: BTreeMapWalObserver,
 }
 
 impl BTreeMapWalWriter {
-    fn new(wal: BTreeMapWal) -> Self {
+    fn new(wal: BTreeMapWal, writer_epoch: u64) -> Self {
         let observer = BTreeMapWalObserver {
             state: Arc::new(Mutex::new(ObserverState {
                 status: wal.open_status(),
                 listeners: Vec::new(),
             })),
         };
-        Self { wal, observer }
+        Self {
+            wal,
+            writer_epoch,
+            observer,
+        }
     }
 
     fn publish(&self, event: WalEvent) {
@@ -164,7 +177,13 @@ impl WalWriter for BTreeMapWalWriter {
                 })?,
                 None => 1,
             };
-            files.insert(wal_file_id, write_batch.to_vec());
+            files.insert(
+                wal_file_id,
+                BTreeMapWalFile {
+                    writer_epoch: self.writer_epoch,
+                    rows: write_batch.to_vec(),
+                },
+            );
             wal_file_id
         };
 
@@ -230,7 +249,7 @@ impl WriterInit for BTreeMapWal {
 
         Ok(WriterInitResult {
             replay_iterator,
-            wal_writer: Box::new(BTreeMapWalWriter::new(self.clone())),
+            wal_writer: Box::new(BTreeMapWalWriter::new(self.clone(), manifest.epoch())),
         })
     }
 }
@@ -309,7 +328,12 @@ impl WalAdmin for BTreeMapWalAdmin {
         _replay_after_wal_id: u64,
         _wal_id_last_seen: u64,
     ) -> Result<bool, WalError> {
-        Ok(self.wal(path).files.lock().values().all(Vec::is_empty))
+        Ok(self
+            .wal(path)
+            .files
+            .lock()
+            .values()
+            .all(|file| file.rows.is_empty()))
     }
 
     async fn clone_wal(
@@ -324,7 +348,7 @@ impl WalAdmin for BTreeMapWalAdmin {
             .files
             .lock()
             .range((Bound::Excluded(replay_after_wal_id), Bound::Unbounded))
-            .map(|(id, batch)| (*id, batch.clone()))
+            .map(|(id, file)| (*id, file.clone()))
             .collect::<BTreeMap<_, _>>();
         let last_wal_file_id = copied
             .last_key_value()
@@ -370,10 +394,10 @@ async fn custom_wal_basic_write_and_recovery() {
     db.put(b"key-2", b"value-2").await.expect("put failed");
 
     assert_eq!(wal.file_ids(), vec![1, 2]);
-    assert!(wal.snapshot().values().all(|batch| batch.len() == 1));
+    assert!(wal.snapshot().values().all(|file| file.rows.len() == 1));
     close_without_memtable_flush(&db).await;
 
-    let recovered = open_db(path, object_store, wal).await;
+    let recovered = open_db(path, object_store, wal.clone()).await;
     assert_eq!(
         recovered
             .get(b"key-1")
@@ -390,6 +414,20 @@ async fn custom_wal_basic_write_and_recovery() {
             .as_deref(),
         Some(b"value-2".as_slice())
     );
+
+    recovered
+        .put(b"key-3", b"value-3")
+        .await
+        .expect("put failed");
+    let mut iterator = wal
+        .iterator((1..4).into())
+        .await
+        .expect("failed to create WAL iterator");
+    let mut writer_epochs = Vec::new();
+    while let Some(batch) = iterator.next().await.expect("WAL read failed") {
+        writer_epochs.push(batch.writer_epoch);
+    }
+    assert_eq!(writer_epochs, vec![Some(1), Some(1), Some(2)]);
     close_without_memtable_flush(&recovered).await;
 }
 

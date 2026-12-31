@@ -245,7 +245,7 @@ mod tests {
     use crate::config::{FlushOptions, FlushType, PutOptions, WriteOptions};
     use crate::test_utils::StringConcatMergeOperator;
     use crate::types::ValueDeletable;
-    use crate::Db;
+    use crate::{Db, WriteBatch};
     use object_store::memory::InMemory;
     use object_store::ObjectStoreExt;
 
@@ -520,6 +520,56 @@ mod tests {
         };
         assert_eq!(err.kind(), crate::ErrorKind::Data);
         assert!(has_not_found_object_store_source(&err));
+    }
+
+    #[tokio::test]
+    async fn test_iterator_repeats_error_after_failed_block_read() {
+        let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "/test_wal_reader_failed_block_read";
+        let db = Db::open(path, main_store.clone()).await.unwrap();
+        // Exceed the 128 KiB cached footer, so that `next` must read from the object store.
+        let mut batch = WriteBatch::new();
+        for i in 0..64u32 {
+            batch.put(i.to_be_bytes(), vec![b'v'; 4096]);
+        }
+        db.write(batch).await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::Wal,
+        })
+        .await
+        .unwrap();
+
+        let wal_reader = WalReader::new(path, main_store.clone());
+        let wal_file = wal_reader.list(..).await.unwrap().pop().unwrap();
+        let location = wal_file.metadata().await.unwrap().metadata.location;
+        let mut iter = wal_file.iterator().await.unwrap();
+
+        // Delete the file as the garbage collector does.
+        let data = main_store
+            .get(&location)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        main_store.delete(&location).await.unwrap();
+        let first = iter.next().await.unwrap_err();
+        assert_eq!(first.kind(), crate::ErrorKind::Data);
+        assert!(has_not_found_object_store_source(&first));
+
+        // Restore the file, as if the read error was transient.
+        main_store.put(&location, data.into()).await.unwrap();
+        let second = iter.next().await.unwrap_err();
+        assert_eq!(second.kind(), first.kind());
+        assert_eq!(second.to_string(), first.to_string());
+
+        // A new iterator recovers.
+        let mut iter = wal_file.iterator().await.unwrap();
+        let mut rows = 0;
+        while iter.next().await.unwrap().is_some() {
+            rows += 1;
+        }
+        assert_eq!(rows, 64);
     }
 
     #[tokio::test]

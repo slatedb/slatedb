@@ -51,30 +51,29 @@ impl PathResolver {
     /// paths under `root_path`, so callers must only use this where external
     /// SSTs cannot appear (for example WAL paths).
     pub(crate) fn from_root<P: Into<Path>>(root_path: P) -> Self {
-        Self::new_with_external_ssts(root_path, HashMap::new())
+        Self::new_with_external_ssts(root_path.into(), HashMap::new())
     }
 
-    pub(crate) fn new_with_external_ssts<P: Into<Path>>(
-        root_path: P,
-        external_ssts: HashMap<SsTableId, P>,
+    pub(crate) fn new_with_external_ssts(
+        root_path: Path,
+        external_ssts: HashMap<SsTableId, Path>,
     ) -> Self {
-        let root_path = root_path.into();
         Self {
             compacted_dir: Self::compacted_dir_of(&root_path),
             external_compacted_dirs: external_ssts
                 .into_iter()
-                .map(|(k, v)| (k, Self::compacted_dir_of(&v.into())))
+                .map(|(id, path)| (id, Self::compacted_dir_of(&path)))
                 .collect(),
             root_path,
         }
     }
 
     fn compacted_dir_of(root_path: &Path) -> Path {
-        Path::from(format!("{}/{}", root_path, COMPACTED_PATH))
+        root_path.clone().join(COMPACTED_PATH)
     }
 
     pub(crate) fn wal_path(&self) -> Path {
-        Path::from(format!("{}/{}/", &self.root_path, WAL_PATH))
+        self.root_path.clone().join(WAL_PATH)
     }
 
     pub(crate) fn parse_table_id(&self, path: &Path) -> Result<Option<SsTableId>, SlateDBError> {
@@ -140,12 +139,8 @@ impl PathResolver {
 
     /// Returns the path of the WAL SST with the given id.
     pub(crate) fn wal_sst_path(&self, wal_file_id: &WalFileId) -> Path {
-        Path::from(format!(
-            "{}/{}/{:020}.sst",
-            self.root_path,
-            WAL_PATH,
-            wal_file_id.value()
-        ))
+        let file_name = format!("{:020}.sst", wal_file_id.value());
+        self.wal_path().join(file_name.as_str())
     }
 }
 
@@ -164,7 +159,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn should_build_sst_path_identical_to_legacy_format(
+        fn should_join_sst_paths_to_the_owning_database_root(
             compacted_id in any::<u128>(),
             // Long enough to cover the fallback past `SST_PATH_STACK_LEN`,
             // especially once characters like `%` are percent-encoded.
@@ -172,34 +167,37 @@ mod tests {
             external_root in "\\PC{0,300}",
         ) {
             let table_id = SsTableId::from(Ulid::from(compacted_id));
-            let legacy = |root: &Path| {
-                Path::from(format!("{}/compacted/{}.sst", root, table_id.value()))
-            };
+            let file_name = format!("{}.sst", table_id.value());
             let root = Path::from(root);
             let external_root = Path::from(external_root);
 
             let local = PathResolver::from_root(root.clone());
-            assert_eq!(legacy(&root), local.sst_path(&table_id));
-            // `<root>/compacted/` with the trailing delimiter is the same Path.
-            assert_eq!(
-                &Path::from(format!("{}/compacted/", root)),
-                &local.compacted_dir
-            );
+            let compacted = root.clone().join("compacted");
+            assert_eq!(local.compacted_dir, compacted);
+            assert_eq!(local.sst_path(&table_id), compacted.join(file_name.as_str()));
 
             let external = PathResolver::new_with_external_ssts(
                 root,
                 HashMap::from([(table_id, external_root.clone())]),
             );
-            assert_eq!(legacy(&external_root), external.sst_path(&table_id));
+            assert_eq!(
+                external.sst_path(&table_id),
+                external_root.join("compacted").join(file_name)
+            );
         }
 
         #[test]
         fn should_serialize_and_deserialize_wal_paths(
             wal_id in any::<u64>(),
+            root in "\\PC{0,300}",
         ) {
-            let path_resolver = PathResolver::from_root(Path::from(ROOT));
+            let root = Path::from(root);
+            let path_resolver = PathResolver::from_root(root.clone());
             let wal_file_id = WalFileId::from(wal_id);
             let path = path_resolver.wal_sst_path(&wal_file_id);
+            let wal_dir = root.join("wal");
+            assert_eq!(path_resolver.wal_path(), wal_dir);
+            assert_eq!(path, wal_dir.join(format!("{wal_id:020}.sst")));
             let parsed_wal_file_id = path_resolver.parse_wal_file_id(&path).unwrap();
             assert_eq!(Some(wal_file_id), parsed_wal_file_id);
         }
@@ -207,8 +205,9 @@ mod tests {
         #[test]
         fn should_serialize_and_deserialize_compacted_paths(
             compacted_id in any::<u128>(),
+            root in "\\PC{0,300}",
         ) {
-            let path_resolver = PathResolver::from_root(Path::from(ROOT));
+            let path_resolver = PathResolver::from_root(root);
             let table_id = SsTableId::from(Ulid::from(compacted_id));
             let path = path_resolver.sst_path(&table_id);
             let parsed_table_id = path_resolver.parse_table_id(&path).unwrap();

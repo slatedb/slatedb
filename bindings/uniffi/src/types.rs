@@ -419,7 +419,7 @@ pub struct ExternalDb {
 impl From<&CoreExternalDb> for ExternalDb {
     fn from(value: &CoreExternalDb) -> Self {
         Self {
-            path: value.path.clone(),
+            path: value.path.to_string(),
             source_checkpoint_id: value.source_checkpoint_id.to_string(),
             final_checkpoint_id: value.final_checkpoint_id.map(|id| id.to_string()),
             sst_ids: value.sst_ids.iter().map(SsTableId::from).collect(),

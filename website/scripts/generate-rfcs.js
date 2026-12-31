@@ -2,16 +2,23 @@
 // - Reads Markdown files via the `src/content/docs/rfcs` symlink.
 // - Writes wrappers to `src/content/docs/rfcs/` with frontmatter and rendered content.
 
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const websiteRoot = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(websiteRoot, '..');
 const wrappersDir = path.join(websiteRoot, 'src/content/docs/rfcs');
-const repoRfcsDir = path.resolve(websiteRoot, '..', 'rfcs');
+const repoRfcsDir = path.join(repoRoot, 'rfcs');
 const repoImagesDir = path.join(repoRfcsDir, 'images');
 const wrappersImagesDir = path.join(wrappersDir, 'images');
+const repoBlobBaseUrl = 'https://github.com/slatedb/slatedb/blob/main';
+const repoTreeBaseUrl = 'https://github.com/slatedb/slatedb/tree/main';
+
+// Serialize concurrent Vite buildStart calls to prevent races on generated files.
+let pendingGeneration = Promise.resolve();
 
 // Files in `rfcs/` that are useful in-repo but should not render on the website.
 const excludedRfcFiles = new Set(['0000-template.md']);
@@ -42,46 +49,159 @@ function stripToc(content) {
   return withoutToc.replace(/\n{3,}/g, '\n\n');
 }
 
-function rewriteRfcLinks(content, rfcFileNames) {
+function mapOutsideFencedCodeBlocks(content, transform) {
+  if (!content) return content;
+
+  const lines = content.match(/[^\n]*\n|[^\n]+/g);
+  if (!lines) return content;
+
+  const out = [];
+  let plain = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const trimmed = line.replace(/\r?\n$/, '');
+    if (fenceChar) {
+      out.push(line);
+      const closeMatch = trimmed.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = trimmed.match(/^[ \t]{0,3}(`{3,}|~{3,})(.*)$/);
+    if (openMatch && (openMatch[1][0] === '~' || !openMatch[2].includes('`'))) {
+      if (plain.length > 0) {
+        out.push(transform(plain.join('')));
+        plain = [];
+      }
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      out.push(line);
+      continue;
+    }
+
+    plain.push(line);
+  }
+
+  if (plain.length > 0) {
+    out.push(transform(plain.join('')));
+  }
+
+  return out.join('');
+}
+
+export function rewriteRfcLinks(
+  content,
+  rfcFileNames,
+  {
+    rootDir = repoRoot,
+    rfcsDir = repoRfcsDir,
+    imagesDir = repoImagesDir,
+  } = {}
+) {
+  const normalizedRootDir = path.resolve(rootDir);
+  const normalizedRfcsDir = path.resolve(rfcsDir);
+  const normalizedImagesDir = path.resolve(imagesDir);
   const rfcSet = rfcFileNames ? new Set(rfcFileNames) : null;
 
-  function rewriteUrl(url) {
+  function rewriteUrl(url, { preserveImagesDir = false } = {}) {
     const hasAngle = url.startsWith('<') && url.endsWith('>');
     const raw = hasAngle ? url.slice(1, -1) : url;
 
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) return null;
     if (raw.startsWith('#') || raw.startsWith('/')) return null;
 
-    const [pathAndQuery, hash] = raw.split('#', 2);
-    const [pathname, query] = pathAndQuery.split('?', 2);
-    if (!pathname.endsWith('.md')) return null;
+    const hashIndex = raw.indexOf('#');
+    const pathAndQuery = hashIndex === -1 ? raw : raw.slice(0, hashIndex);
+    const hash = hashIndex === -1 ? '' : raw.slice(hashIndex);
+    const queryIndex = pathAndQuery.indexOf('?');
+    const pathname = queryIndex === -1 ? pathAndQuery : pathAndQuery.slice(0, queryIndex);
+    const query = queryIndex === -1 ? '' : pathAndQuery.slice(queryIndex);
+    if (!pathname) return null;
 
-    const filename = path.basename(pathname);
-    if (rfcSet && !rfcSet.has(filename)) return null;
+    let decodedPathname;
+    try {
+      decodedPathname = decodeURIComponent(pathname);
+    } catch {
+      decodedPathname = pathname;
+    }
 
-    const slug = filename.replace(/\.md$/, '');
-    const next = `/rfcs/${slug}${query ? `?${query}` : ''}${hash ? `#${hash}` : ''}`;
+    const resolved = path.resolve(normalizedRfcsDir, decodedPathname);
+
+    // Rewrite links to published RFC pages into Starlight routes.
+    if (path.dirname(resolved) === normalizedRfcsDir && resolved.endsWith('.md')) {
+      const filename = path.basename(resolved);
+      if (!rfcSet || rfcSet.has(filename)) {
+        const slug = filename.replace(/\.md$/, '');
+        const next = `/rfcs/${slug}${query}${hash}`;
+        return hasAngle ? `<${next}>` : next;
+      }
+    }
+
+    // Keep reference definitions into `rfcs/images/` relative for copied local assets.
+    if (
+      preserveImagesDir &&
+      (resolved === normalizedImagesDir || resolved.startsWith(`${normalizedImagesDir}${path.sep}`))
+    ) {
+      return null;
+    }
+
+    // Rewrite relative links to existing repository paths into GitHub URLs.
+    // Leave missing or out-of-repo targets unchanged so link validation fails.
+    const relFromRepo = path.relative(normalizedRootDir, resolved);
+    if (relFromRepo.startsWith('..') || path.isAbsolute(relFromRepo)) return null;
+
+    let stat;
+    try {
+      stat = fsSync.statSync(resolved);
+    } catch {
+      return null;
+    }
+
+    let baseUrl = null;
+    if (stat.isFile()) {
+      baseUrl = repoBlobBaseUrl;
+    } else if (stat.isDirectory()) {
+      baseUrl = repoTreeBaseUrl;
+    } else {
+      return null;
+    }
+
+    const posixPath = relFromRepo
+      .split(path.sep)
+      .filter(Boolean)
+      .map(encodeURIComponent)
+      .join('/');
+    const next = posixPath
+      ? `${baseUrl}/${posixPath}${query}${hash}`
+      : `${repoTreeBaseUrl}${query}${hash}`;
     return hasAngle ? `<${next}>` : next;
   }
 
-  const inlineLinks = content.replace(
-    /(?<!!)\[([^\]]+)\]\(([^)\s]+)([^)]*)\)/g,
-    (match, text, url, rest) => {
-      const next = rewriteUrl(url);
-      return next ? `[${text}](${next}${rest})` : match;
-    }
-  );
+  return mapOutsideFencedCodeBlocks(content, (chunk) => {
+    const inlineLinks = chunk.replace(
+      /(?<!!)\[([^\[\]]+)\]\((<[^>\n]+>|[^)\s]+)([^)\n]*)\)/g,
+      (match, text, url, rest) => {
+        const next = rewriteUrl(url);
+        return next ? `[${text}](${next}${rest})` : match;
+      }
+    );
 
-  return inlineLinks.replace(
-    /^\s*\[([^\]]+)\]:\s*(\S+)(\s+.*)?$/gm,
-    (match, label, url, rest = '') => {
-      const next = rewriteUrl(url);
-      return next ? `[${label}]: ${next}${rest}` : match;
-    }
-  );
+    return inlineLinks.replace(
+      /^([ \t]*)\[([^\]]+)\]:([ \t]*)(<[^>\n]+>|\S+)([ \t]+.*)?$/gm,
+      (match, indent, label, spacing, url, rest = '') => {
+        const next = rewriteUrl(url, { preserveImagesDir: true });
+        return next ? `${indent}[${label}]:${spacing}${next}${rest}` : match;
+      }
+    );
+  });
 }
 
-export async function generateRfcWrappers() {
+async function runGenerateRfcWrappers() {
   try {
     await fs.mkdir(wrappersDir, { recursive: true });
 
@@ -150,6 +270,12 @@ export async function generateRfcWrappers() {
   } catch (err) {
     console.warn('[rfcs-generator] Error:', err?.message || err);
   }
+}
+
+export function generateRfcWrappers() {
+  const next = pendingGeneration.then(runGenerateRfcWrappers, runGenerateRfcWrappers);
+  pendingGeneration = next;
+  return next;
 }
 
 // Allow running directly: `node ./scripts/generate-rfcs.js`

@@ -44,6 +44,8 @@ pub(crate) enum FlushTarget {
     /// for explicit `flush()` calls and checkpoint creation, where full durability
     /// is required before proceeding.
     All,
+    /// Wait until all writes up to and including this sequence number are durable in L0.
+    ThroughSeq(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -23,10 +23,11 @@ use crate::compactor_executor::{
 };
 use crate::compactor_state::{Compaction, CompactionSpec, SourceId};
 use crate::config::{CompactionWorkerOptions, CompressionCodec};
-use crate::db_state::{SsTableHandle, SsTableId, SsTableView};
+use crate::db_state::{SsTableHandle, SsTableId, SsTableView, SstEpoch};
 use crate::error::SlateDBError;
 use crate::format::sst::SsTableFormat;
 use crate::manifest::store::{ManifestStore, StoredManifest};
+use crate::paths::PathResolver;
 use crate::tablestore::{TableStore, TableStoreKind};
 use crate::types::RowEntry;
 use crate::types::ValueDeletable;
@@ -168,8 +169,11 @@ impl CompactionExecuteBench {
         suffix.put_u32(i);
         let mut key_gen =
             OrderedBytesGenerator::new_with_suffix(suffix.as_ref(), key_start.as_slice());
-        let mut sst_writer =
-            table_store.table_writer(CompactionExecuteBench::sst_id(i), Some(Bytes::new()));
+        let mut sst_writer = table_store.table_writer(
+            CompactionExecuteBench::sst_id(i),
+            Some(Bytes::new()),
+            SstEpoch::Writer(0),
+        );
         for _ in 0..num_keys {
             let mut val = vec![0u8; val_bytes];
             rand.rng().fill_bytes(val.as_mut_slice());
@@ -188,15 +192,12 @@ impl CompactionExecuteBench {
 
     #[allow(clippy::panic)]
     pub async fn run_clear(&self, num_ssts: usize) -> Result<(), crate::Error> {
+        let resolver = PathResolver::from_root(self.path.clone());
         let mut del_tasks = Vec::new();
         for i in 0u32..num_ssts as u32 {
             let os = self.object_store.clone();
-            let path = self.path.clone();
-            del_tasks.push(tokio::spawn(async move {
-                let sst_id = CompactionExecuteBench::sst_id(i);
-                os.delete(&CompactionExecuteBench::sst_path(&sst_id, &path))
-                    .await
-            }))
+            let path = resolver.sst_path(&Self::sst_id(i));
+            del_tasks.push(tokio::spawn(async move { os.delete(&path).await }));
         }
         let results = futures::future::join_all(del_tasks).await;
         for result in results {
@@ -273,6 +274,7 @@ impl CompactionExecuteBench {
             is_dest_last_run,
             retention_min_seq: Some(manifest.db_state().recent_snapshot_min_seq),
             ctx: None,
+            compactor_epoch: manifest.manifest().compactor_epoch,
         })
     }
 
@@ -314,6 +316,7 @@ impl CompactionExecuteBench {
             is_dest_last_run,
             retention_min_seq: Some(state.recent_snapshot_min_seq),
             ctx: None,
+            compactor_epoch: manifest.manifest().compactor_epoch,
         }
     }
 
@@ -417,9 +420,5 @@ impl CompactionExecuteBench {
             }
         }
         Ok(())
-    }
-
-    fn sst_path(id: &SsTableId, root_path: &Path) -> Path {
-        Path::from(format!("{}/compacted/{}.sst", root_path, id.value()))
     }
 }

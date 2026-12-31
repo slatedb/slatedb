@@ -554,6 +554,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn should_return_the_epoch_of_the_writer_of_each_wal() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/reader_returns_writer_epochs");
+        for key in [b"first", b"other"] {
+            let db = Db::open(path.clone(), Arc::clone(&object_store))
+                .await
+                .unwrap();
+            db.put(key, b"value").await.unwrap();
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::Wal,
+            })
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+        }
+
+        let wal_reader = SlateDbWalReaderBuilder::new()
+            .with_object_store(object_store)
+            .with_path(path)
+            .build()
+            .unwrap();
+        let tail = wal_reader.last_wal_file_id(0).await.unwrap();
+        let batches = collect_batches(&wal_reader, 1, end_after(tail))
+            .await
+            .unwrap();
+
+        let epochs: Vec<_> = batches
+            .iter()
+            .map(|batch| (batch.rows.len(), batch.writer_epoch))
+            .collect();
+        // Each writer writes a zero-byte fence file before its first WAL SST.
+        assert_eq!(
+            epochs,
+            vec![(0, None), (1, Some(1)), (0, None), (1, Some(2))]
+        );
+    }
+
+    #[tokio::test]
     async fn should_accept_an_unbounded_end_range() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("/reader_accepts_an_unbounded_end_range");
@@ -705,7 +743,7 @@ mod tests {
             if self.write_fence {
                 self.wal_store.write_wal_fence(self.wal_id.into()).await?;
             } else {
-                let encoded_sst = self.wal_store.table_builder().build().await?;
+                let encoded_sst = self.wal_store.table_builder(0).build().await?;
                 self.wal_store
                     .write_sst(self.wal_id.into(), &encoded_sst)
                     .await?;
@@ -755,7 +793,7 @@ mod tests {
             Path::from("/last_wal_file_id_gc_slot_reused_as_fence"),
             TableStoreKind::Reader,
         ));
-        let encoded_sst = wal_store.table_builder().build().await.unwrap();
+        let encoded_sst = wal_store.table_builder(0).build().await.unwrap();
         wal_store.write_sst(1.into(), &encoded_sst).await.unwrap();
         wal_store.write_sst(3.into(), &encoded_sst).await.unwrap();
         assert!(wal_store.head_wal_sst(2.into()).await.unwrap().is_none());
@@ -794,7 +832,7 @@ mod tests {
             Path::from("/last_wal_file_id_non_empty_wal_below_replay_point"),
             TableStoreKind::Reader,
         ));
-        let encoded_sst = wal_store.table_builder().build().await.unwrap();
+        let encoded_sst = wal_store.table_builder(0).build().await.unwrap();
         wal_store.write_sst(1.into(), &encoded_sst).await.unwrap();
         let wal_reader = SlateDbWalReaderBuilder::new()
             .with_wal_store(Arc::clone(&wal_store))
@@ -829,7 +867,7 @@ mod tests {
             path.clone(),
             TableStoreKind::Reader,
         ));
-        let encoded_sst = wal_store.table_builder().build().await.unwrap();
+        let encoded_sst = wal_store.table_builder(0).build().await.unwrap();
         wal_store.write_sst(1.into(), &encoded_sst).await.unwrap();
 
         let mut core = ManifestCore::new();

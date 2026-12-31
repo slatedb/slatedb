@@ -41,6 +41,14 @@ test("wal reader streams new WALs through one iterator", async (t) => {
   const firstBatches = await readWalBatchesThrough(iterator, firstTail);
   assert.ok(firstBatches.length > 0);
   assert.ok(firstBatches.some((batch) => batch.rows.length === 0));
+  assert.ok(firstBatches.some((batch) => batch.rows.length > 0));
+  for (const batch of firstBatches) {
+    if (batch.rows.length === 0) {
+      assert.equal(batch.writer_epoch, undefined);
+    } else {
+      assert.equal(BigInt(batch.writer_epoch), 1n);
+    }
+  }
   const firstCursors = firstBatches.map(cursorOf);
   assert.equal(firstCursors.at(-1), firstTail);
   assert.ok(firstCursors.every((cursor, index) => index === 0 || cursor > firstCursors[index - 1]));
@@ -51,6 +59,15 @@ test("wal reader streams new WALs through one iterator", async (t) => {
   assert.ok(secondTail > firstTail);
   const secondBatches = await readWalBatchesThrough(iterator, secondTail);
   assert.ok(secondBatches.length > 0);
+  assert.ok(secondBatches.some((batch) => batch.rows.length === 0));
+  assert.ok(secondBatches.some((batch) => batch.rows.length > 0));
+  for (const batch of secondBatches) {
+    if (batch.rows.length === 0) {
+      assert.equal(batch.writer_epoch, undefined);
+    } else {
+      assert.equal(BigInt(batch.writer_epoch), 2n);
+    }
+  }
   assert.equal(cursorOf(secondBatches.at(-1)), secondTail);
   assert.deepEqual(
     rowsOf(secondBatches).map((row) => Buffer.from(row.key).toString("utf8")),

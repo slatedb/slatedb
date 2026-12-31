@@ -296,7 +296,10 @@ jobs:
         id: changed-website-files
         uses: tj-actions/changed-files@6cb76d07bee4c9772c6882c06c37837bf82a04d3 # v46
         with:
-          files: website/**
+          files: |
+            website/**
+            rfcs/**
+            examples/**
 
       - name: Build website
         shell: bash
@@ -304,4 +307,5 @@ jobs:
         working-directory: ./website
         run: |
           npm install
+          npm test
           npm run build

@@ -34,6 +34,9 @@ async def test_wal_reader_streams_new_wals_through_one_iterator() -> None:
     first_batches = await read_wal_batches_through(iterator, first_tail)
     assert first_batches
     assert any(not batch.rows for batch in first_batches)
+    assert any(batch.rows for batch in first_batches)
+    for batch in first_batches:
+        assert batch.writer_epoch == (1 if batch.rows else None)
     first_cursors = [batch.last_consumed_wal_file_id for batch in first_batches]
     assert first_cursors[-1] == first_tail
     assert first_cursors == sorted(set(first_cursors))
@@ -44,6 +47,10 @@ async def test_wal_reader_streams_new_wals_through_one_iterator() -> None:
     assert second_tail > first_tail
     second_batches = await read_wal_batches_through(iterator, second_tail)
     assert second_batches
+    assert any(not batch.rows for batch in second_batches)
+    assert any(batch.rows for batch in second_batches)
+    for batch in second_batches:
+        assert batch.writer_epoch == (2 if batch.rows else None)
     assert second_batches[-1].last_consumed_wal_file_id == second_tail
     assert [row.key for batch in second_batches for row in batch.rows] == [b"next"]
     assert await reader.last_wal_file_id(second_tail) == second_tail

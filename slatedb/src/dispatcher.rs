@@ -361,7 +361,10 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
             .result_reader()
             .read()
             .expect("error state was unexpectedly empty");
-        let cleanup_unwind_result = AssertUnwindSafe(self.cleanup(final_result))
+        // Keep this task's error or panic when `closed_result` already holds `Ok(())`,
+        // such as when `Db::close` runs a final flush that fails.
+        let cleanup_input = final_result.and(run_result.clone());
+        let cleanup_unwind_result = AssertUnwindSafe(self.cleanup(cleanup_input))
             .catch_unwind()
             .await;
         let (cleanup_result, cleanup_maybe_panic) =
@@ -383,8 +386,8 @@ impl<T: Send + std::fmt::Debug> MessageDispatcher<T> {
     ///
     /// ## Arguments
     ///
-    /// * `result`: The value of [crate::db_state::DbState::closed_result] when
-    ///   [MessageDispatcher::run] returns.
+    /// * `result`: The value of [crate::db_state::DbState::closed_result], or this task's
+    ///   error or panic when `closed_result` is `Ok(())`.
     ///
     /// ## Returns
     ///
@@ -507,8 +510,8 @@ pub(crate) trait MessageHandler<T: Send>: Send {
     /// * `messages`: An iterator of messages still in the channel after
     ///   [MessageDispatcher::run] returns. If a handler fails, this iterator will not
     ///   include the message that triggered the failure.
-    /// * `result`: The value of [crate::db_state::DbState::closed_result] when
-    ///   [MessageDispatcher::run] returns.
+    /// * `result`: The value of [crate::db_state::DbState::closed_result], or this task's
+    ///   error or panic when `closed_result` is `Ok(())`.
     ///
     /// ## Returns
     ///
@@ -1639,6 +1642,192 @@ mod test {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_executor_cleanup_preserves_task_failure_over_clean_close() {
+        enum Mode {
+            ReturnError,
+            Panic,
+        }
+
+        struct FailingHandler {
+            mode: Mode,
+            cleanup_called: WatchableOnceCell<Result<(), SlateDBError>>,
+        }
+
+        #[async_trait::async_trait]
+        impl MessageHandler<u8> for FailingHandler {
+            async fn handle(&mut self, _message: u8) -> Result<(), SlateDBError> {
+                match self.mode {
+                    Mode::ReturnError => Err(SlateDBError::Fenced),
+                    Mode::Panic => panic!("intentional panic during clean close"),
+                }
+            }
+
+            async fn cleanup(
+                &mut self,
+                mut messages: BoxStream<'async_trait, u8>,
+                result: Result<(), SlateDBError>,
+            ) -> Result<(), SlateDBError> {
+                self.cleanup_called.write(result);
+                while messages.next().await.is_some() {}
+                Ok(())
+            }
+        }
+
+        for mode in [Mode::ReturnError, Mode::Panic] {
+            let cleanup_called = WatchableOnceCell::new();
+            let mut cleanup_reader = cleanup_called.reader();
+            let (tx, rx) = async_channel::unbounded::<u8>();
+            let clock = Arc::new(DefaultSystemClock::new());
+            let closed_result = Arc::new(WatchableOnceCell::new());
+            // Simulate `Db::close_with_options` marking the DB closed before its final flush.
+            closed_result.write_result(Ok(()));
+            let task_executor = MessageHandlerExecutor::new(closed_result.clone(), clock);
+            let expect_panic = matches!(mode, Mode::Panic);
+
+            task_executor
+                .add_handler(
+                    "test".to_string(),
+                    Box::new(FailingHandler {
+                        mode,
+                        cleanup_called,
+                    }),
+                    rx,
+                    &Handle::current(),
+                )
+                .unwrap();
+            task_executor.monitor_on(&Handle::current()).unwrap();
+
+            tx.try_send(1).unwrap();
+            let _ = timeout(Duration::from_secs(30), cleanup_reader.await_value())
+                .await
+                .expect("timeout waiting for cleanup");
+            let join_result = timeout(Duration::from_secs(30), task_executor.join_task("test"))
+                .await
+                .expect("dispatcher did not stop in time");
+
+            assert!(matches!(closed_result.result_reader().read(), Some(Ok(()))));
+            if expect_panic {
+                assert!(matches!(
+                    join_result,
+                    Err(SlateDBError::BackgroundTaskPanic(_))
+                ));
+                assert!(matches!(
+                    cleanup_reader.read(),
+                    Some(Err(SlateDBError::BackgroundTaskPanic(_)))
+                ));
+            } else {
+                assert!(matches!(join_result, Err(SlateDBError::Fenced)));
+                assert!(matches!(
+                    cleanup_reader.read(),
+                    Some(Err(SlateDBError::Fenced))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_executor_cleanup_preserves_prior_closed_error() {
+        enum Mode {
+            CleanExit,
+            ReturnError,
+            Panic,
+        }
+
+        struct SecondaryHandler {
+            mode: Mode,
+            cleanup_called: WatchableOnceCell<Result<(), SlateDBError>>,
+        }
+
+        #[async_trait::async_trait]
+        impl MessageHandler<u8> for SecondaryHandler {
+            async fn handle(&mut self, _message: u8) -> Result<(), SlateDBError> {
+                match self.mode {
+                    Mode::CleanExit => Ok(()),
+                    Mode::ReturnError => Err(SlateDBError::BackgroundTaskCancelled(
+                        "secondary".to_string(),
+                    )),
+                    Mode::Panic => panic!("secondary panic after prior error"),
+                }
+            }
+
+            async fn cleanup(
+                &mut self,
+                mut messages: BoxStream<'async_trait, u8>,
+                result: Result<(), SlateDBError>,
+            ) -> Result<(), SlateDBError> {
+                self.cleanup_called.write(result);
+                while messages.next().await.is_some() {}
+                Ok(())
+            }
+        }
+
+        for mode in [Mode::CleanExit, Mode::ReturnError, Mode::Panic] {
+            let cleanup_called = WatchableOnceCell::new();
+            let mut cleanup_reader = cleanup_called.reader();
+            let (tx, rx) = async_channel::unbounded::<u8>();
+            let clock = Arc::new(DefaultSystemClock::new());
+            let closed_result = Arc::new(WatchableOnceCell::new());
+            // Simulate an earlier task recording a fatal DB error.
+            closed_result.write_result(Err(SlateDBError::Fenced));
+            let task_executor = MessageHandlerExecutor::new(closed_result.clone(), clock);
+            let expected = match mode {
+                Mode::CleanExit => 0u8,
+                Mode::ReturnError => 1u8,
+                Mode::Panic => 2u8,
+            };
+
+            task_executor
+                .add_handler(
+                    "test".to_string(),
+                    Box::new(SecondaryHandler {
+                        mode,
+                        cleanup_called,
+                    }),
+                    rx,
+                    &Handle::current(),
+                )
+                .unwrap();
+            task_executor.monitor_on(&Handle::current()).unwrap();
+
+            if expected == 0 {
+                let join_result =
+                    timeout(Duration::from_secs(30), task_executor.shutdown_task("test"))
+                        .await
+                        .expect("dispatcher did not stop in time");
+                assert!(join_result.is_ok());
+            } else {
+                tx.try_send(1).unwrap();
+                let _ = timeout(Duration::from_secs(30), cleanup_reader.await_value())
+                    .await
+                    .expect("timeout waiting for cleanup");
+                let join_result = timeout(Duration::from_secs(30), task_executor.join_task("test"))
+                    .await
+                    .expect("dispatcher did not stop in time");
+                if expected == 1 {
+                    assert!(matches!(
+                        join_result,
+                        Err(SlateDBError::BackgroundTaskCancelled(_))
+                    ));
+                } else {
+                    assert!(matches!(
+                        join_result,
+                        Err(SlateDBError::BackgroundTaskPanic(_))
+                    ));
+                }
+            }
+
+            assert!(matches!(
+                closed_result.result_reader().read(),
+                Some(Err(SlateDBError::Fenced))
+            ));
+            assert!(matches!(
+                cleanup_reader.read(),
+                Some(Err(SlateDBError::Fenced))
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_executor_panic_in_wrapper() {
         let log = Arc::new(Mutex::new(Vec::<(Phase, TestMessage)>::new()));
         let cleanup_called = WatchableOnceCell::new();
@@ -2263,5 +2452,59 @@ mod test {
             .expect("dispatcher did not stop in time")
             .expect("join failed");
         assert!(matches!(result, Ok(())));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_cleanup_receives_task_error_when_closed_result_is_ok() {
+        struct ErrorHandler {
+            cleanup_called: WatchableOnceCell<Result<(), SlateDBError>>,
+        }
+
+        #[async_trait::async_trait]
+        impl MessageHandler<u8> for ErrorHandler {
+            async fn handle(&mut self, _message: u8) -> Result<(), SlateDBError> {
+                Err(SlateDBError::InvalidDBState)
+            }
+
+            async fn cleanup(
+                &mut self,
+                mut messages: BoxStream<'async_trait, u8>,
+                result: Result<(), SlateDBError>,
+            ) -> Result<(), SlateDBError> {
+                self.cleanup_called.write(result);
+                while messages.next().await.is_some() {}
+                Ok(())
+            }
+        }
+
+        let cleanup_called = WatchableOnceCell::new();
+        let mut cleanup_reader = cleanup_called.reader();
+        let (tx, rx) = async_channel::unbounded::<u8>();
+        let closed_result = Arc::new(WatchableOnceCell::new());
+        closed_result.write_result(Ok(()));
+
+        let clock = Arc::new(DefaultSystemClock::new());
+        let executor = MessageHandlerExecutor::new(closed_result, clock);
+        executor
+            .add_handler(
+                "test".to_string(),
+                Box::new(ErrorHandler { cleanup_called }),
+                rx,
+                &Handle::current(),
+            )
+            .unwrap();
+        executor.monitor_on(&Handle::current()).unwrap();
+
+        tx.try_send(1).unwrap();
+
+        let cleanup_result = timeout(Duration::from_secs(5), cleanup_reader.await_value())
+            .await
+            .expect("timed out waiting for cleanup");
+        assert!(matches!(cleanup_result, Err(SlateDBError::InvalidDBState)));
+
+        let task_result = timeout(Duration::from_secs(5), executor.join_task("test"))
+            .await
+            .expect("timed out waiting for task");
+        assert!(matches!(task_result, Err(SlateDBError::InvalidDBState)));
     }
 }

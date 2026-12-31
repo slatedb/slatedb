@@ -13711,11 +13711,14 @@ type WalRows struct {
 	Rows []RowEntry
 	// Last WAL file ID fully consumed by this batch.
 	LastConsumedWalFileId uint64
+	// Epoch of the writer that wrote the WAL file. `None` for fence files and older WAL files.
+	WriterEpoch *uint64
 }
 
 func (r *WalRows) Destroy() {
 	FfiDestroyerSequenceRowEntry{}.Destroy(r.Rows)
 	FfiDestroyerUint64{}.Destroy(r.LastConsumedWalFileId)
+	FfiDestroyerOptionalUint64{}.Destroy(r.WriterEpoch)
 }
 
 type FfiConverterWalRows struct{}
@@ -13730,6 +13733,7 @@ func (c FfiConverterWalRows) Read(reader io.Reader) WalRows {
 	return WalRows{
 		FfiConverterSequenceRowEntryINSTANCE.Read(reader),
 		FfiConverterUint64INSTANCE.Read(reader),
+		FfiConverterOptionalUint64INSTANCE.Read(reader),
 	}
 }
 
@@ -13744,6 +13748,7 @@ func (c FfiConverterWalRows) LowerExternal(value WalRows) ExternalCRustBuffer {
 func (c FfiConverterWalRows) Write(writer io.Writer, value WalRows) {
 	FfiConverterSequenceRowEntryINSTANCE.Write(writer, value.Rows)
 	FfiConverterUint64INSTANCE.Write(writer, value.LastConsumedWalFileId)
+	FfiConverterOptionalUint64INSTANCE.Write(writer, value.WriterEpoch)
 }
 
 type FfiDestroyerWalRows struct{}

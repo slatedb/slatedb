@@ -1497,7 +1497,7 @@ impl CompactorEventHandler {
             if let Err(e) = self.validate_compaction(compaction) {
                 error!(
                     "compaction validation failed [error={:?}, compaction={:?}]",
-                    compaction, e
+                    e, compaction
                 );
                 self.state_mut().update_compaction(&compaction.id(), |c| {
                     c.set_status(CompactionStatus::Failed)
@@ -5752,6 +5752,7 @@ mod tests {
                     is_dest_last_run,
                     retention_min_seq: None,
                     ctx: compaction.ctx().cloned(),
+                    compactor_epoch: manifest.compactor_epoch(),
                 };
 
                 self.real_executor.start_compaction_job(args);

@@ -1315,6 +1315,7 @@ impl<'a> SsTableInfo<'a> {
   pub const VT_STATS_LEN: flatbuffers::VOffsetT = 22;
   pub const VT_FILTER_FORMAT: flatbuffers::VOffsetT = 24;
   pub const VT_WRITER_EPOCH: flatbuffers::VOffsetT = 26;
+  pub const VT_COMPACTOR_EPOCH: flatbuffers::VOffsetT = 28;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -1326,6 +1327,7 @@ impl<'a> SsTableInfo<'a> {
     args: &'args SsTableInfoArgs<'args>
   ) -> flatbuffers::WIPOffset<SsTableInfo<'bldr>> {
     let mut builder = SsTableInfoBuilder::new(_fbb);
+    if let Some(x) = args.compactor_epoch { builder.add_compactor_epoch(x); }
     if let Some(x) = args.writer_epoch { builder.add_writer_epoch(x); }
     builder.add_stats_len(args.stats_len);
     builder.add_stats_offset(args.stats_offset);
@@ -1426,6 +1428,13 @@ impl<'a> SsTableInfo<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<u64>(SsTableInfo::VT_WRITER_EPOCH, None)}
   }
+  #[inline]
+  pub fn compactor_epoch(&self) -> Option<u64> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(SsTableInfo::VT_COMPACTOR_EPOCH, None)}
+  }
 }
 
 impl flatbuffers::Verifiable for SsTableInfo<'_> {
@@ -1447,6 +1456,7 @@ impl flatbuffers::Verifiable for SsTableInfo<'_> {
      .visit_field::<u64>("stats_len", Self::VT_STATS_LEN, false)?
      .visit_field::<FilterFormat>("filter_format", Self::VT_FILTER_FORMAT, false)?
      .visit_field::<u64>("writer_epoch", Self::VT_WRITER_EPOCH, false)?
+     .visit_field::<u64>("compactor_epoch", Self::VT_COMPACTOR_EPOCH, false)?
      .finish();
     Ok(())
   }
@@ -1464,6 +1474,7 @@ pub struct SsTableInfoArgs<'a> {
     pub stats_len: u64,
     pub filter_format: FilterFormat,
     pub writer_epoch: Option<u64>,
+    pub compactor_epoch: Option<u64>,
 }
 impl<'a> Default for SsTableInfoArgs<'a> {
   #[inline]
@@ -1481,6 +1492,7 @@ impl<'a> Default for SsTableInfoArgs<'a> {
       stats_len: 0,
       filter_format: FilterFormat::Legacy,
       writer_epoch: None,
+      compactor_epoch: None,
     }
   }
 }
@@ -1539,6 +1551,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> SsTableInfoBuilder<'a, 'b, A> {
     self.fbb_.push_slot_always::<u64>(SsTableInfo::VT_WRITER_EPOCH, writer_epoch);
   }
   #[inline]
+  pub fn add_compactor_epoch(&mut self, compactor_epoch: u64) {
+    self.fbb_.push_slot_always::<u64>(SsTableInfo::VT_COMPACTOR_EPOCH, compactor_epoch);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> SsTableInfoBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     SsTableInfoBuilder {
@@ -1568,6 +1584,7 @@ impl core::fmt::Debug for SsTableInfo<'_> {
       ds.field("stats_len", &self.stats_len());
       ds.field("filter_format", &self.filter_format());
       ds.field("writer_epoch", &self.writer_epoch());
+      ds.field("compactor_epoch", &self.compactor_epoch());
       ds.finish()
   }
 }

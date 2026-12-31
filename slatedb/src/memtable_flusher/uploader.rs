@@ -278,7 +278,7 @@ mod tests {
     use crate::db::DbInner;
     use crate::db_cache::test_utils::TestCache;
     use crate::db_cache::CacheTarget;
-    use crate::db_cache::{CachedKey, DbCache};
+    use crate::db_cache::{CacheKind, CachedKey, DbCache};
     use crate::db_state::{SsTableId, SsTableView};
     use crate::db_status::{ClosedResultWriter, DbStatusManager};
     use crate::error::SlateDBError;
@@ -1155,7 +1155,11 @@ mod tests {
         let handle = &event.segments[0].sst_handle;
         let filter_key: CachedKey = (handle.id, handle.info.filter_offset).into();
 
-        assert!(cache.get_filter(&filter_key).await.unwrap().is_some());
+        assert!(cache
+            .get(CacheKind::Filter, &filter_key)
+            .await
+            .unwrap()
+            .is_some());
         assert_eq!(cache.entry_count(), 1);
         test.shutdown().await;
     }

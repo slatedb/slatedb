@@ -555,6 +555,15 @@ pub enum FilterFormat {
     Composite,
 }
 
+/// Epoch of the fenced actor associated with an SST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum SstEpoch {
+    /// Epoch of the writer that created a WAL or L0 SST.
+    Writer(u64),
+    /// Compactor epoch when the worker claimed the compaction job.
+    Compactor(u64),
+}
+
 /// Metadata information about an SSTable. See [`crate::sst_builder::EncodedSsTableBuilder`] for
 /// more information on the format of the SSTable and its metadata.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -585,8 +594,8 @@ pub struct SsTableInfo {
     pub stats_len: u64,
     /// Filter block format.
     pub filter_format: FilterFormat,
-    /// Writer epoch that created this SST, if set.
-    pub writer_epoch: Option<u64>,
+    /// Epoch of the writer or compactor associated with this SST, if set.
+    pub epoch: Option<SstEpoch>,
 }
 
 impl SsTableInfo {
@@ -801,7 +810,7 @@ impl SortedRun {
             bound_as_slice(range.start_bound()),
             bound_as_slice(range.end_bound()),
         );
-        assert!(slice_range.non_empty(), "Range must be non-empty");
+        assert!(slice_range.is_ordered(), "Range must be non-empty");
         let matching_range = self.table_idx_covering_range(&slice_range);
         self.sst_views[matching_range].iter().collect()
     }
@@ -943,14 +952,25 @@ impl DbState {
         self.modify(|modifier| modifier.merge_remote_manifest(remote_manifest));
     }
 
-    pub(crate) fn modify<F, R>(&mut self, fun: F) -> R
+    pub(crate) fn modify<F>(&mut self, fun: F)
     where
-        F: FnOnce(&mut StateModifier<'_>) -> R,
+        F: FnOnce(&mut StateModifier<'_>),
+    {
+        let Ok(()) = self.try_modify(|modifier| {
+            fun(modifier);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    /// Like [`Self::modify`], but discards every change when `fun` fails.
+    pub(crate) fn try_modify<F, R, E>(&mut self, fun: F) -> Result<R, E>
+    where
+        F: FnOnce(&mut StateModifier<'_>) -> Result<R, E>,
     {
         let mut modifier = StateModifier::new(self);
-        let result = fun(&mut modifier);
+        let result = fun(&mut modifier)?;
         modifier.finish();
-        result
+        Ok(result)
     }
 }
 
@@ -1020,6 +1040,49 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn test_try_modify_discards_changes_on_err_and_commits_on_ok() {
+        let mut db_state = DbState::new(new_dirty_manifest());
+        db_state.freeze_memtable(1);
+        let initial_state = db_state.state();
+        let failed_l0 = create_compacted_sst_view_with_bounds(b"a", Some(b"m"));
+        let committed_l0 = create_compacted_sst_view_with_bounds(b"n", Some(b"z"));
+
+        let err: Result<u64, &'static str> = db_state.try_modify(|modifier| {
+            modifier.state.imm_memtable.pop_back();
+            let core = &mut modifier.state.manifest.value.core;
+            Arc::make_mut(&mut core.tree).l0.push_front(failed_l0);
+            core.replay_after_wal_id = 1;
+            core.last_l0_seq = 10;
+            Err("rejected")
+        });
+
+        assert_eq!(err, Err("rejected"));
+        assert!(Arc::ptr_eq(&initial_state, &db_state.state()));
+        assert_eq!(db_state.state().imm_memtable.len(), 1);
+        assert!(db_state.state().core().tree.l0.is_empty());
+        assert_eq!(db_state.state().core().replay_after_wal_id, 0);
+        assert_eq!(db_state.state().core().last_l0_seq, 0);
+
+        let committed_l0_id = committed_l0.id;
+        let ok: Result<u64, &'static str> = db_state.try_modify(|modifier| {
+            modifier.state.imm_memtable.pop_back();
+            let core = &mut modifier.state.manifest.value.core;
+            Arc::make_mut(&mut core.tree).l0.push_front(committed_l0);
+            core.replay_after_wal_id = 1;
+            core.last_l0_seq = 20;
+            Ok(42)
+        });
+
+        assert_eq!(ok, Ok(42));
+        assert!(!Arc::ptr_eq(&initial_state, &db_state.state()));
+        assert!(db_state.state().imm_memtable.is_empty());
+        assert_eq!(db_state.state().core().tree.l0.len(), 1);
+        assert_eq!(db_state.state().core().tree.l0[0].id, committed_l0_id);
+        assert_eq!(db_state.state().core().replay_after_wal_id, 1);
+        assert_eq!(db_state.state().core().last_l0_seq, 20);
+    }
+
+    #[test]
     fn test_should_merge_db_state_with_new_checkpoints() {
         // given:
         let mut db_state = DbState::new(new_dirty_manifest());
@@ -1052,7 +1115,7 @@ mod tests {
         let stale_id = SsTableId::from(ulid::Ulid::new());
         let mut remote = new_dirty_manifest();
         remote.value.external_dbs = vec![crate::manifest::ExternalDb {
-            path: "/parent/db".to_string(),
+            path: "/parent/db".into(),
             source_checkpoint_id: uuid::Uuid::new_v4(),
             final_checkpoint_id: Some(uuid::Uuid::new_v4()),
             sst_ids: vec![stale_id],
@@ -1345,6 +1408,27 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn test_sorted_run_collect_tables_between_adjacent_keys() {
+        // No key lies between "k" and "k\0".
+        let range = BytesRange::new(
+            Excluded(Bytes::from_static(b"k")),
+            Excluded(Bytes::from_static(b"k\0")),
+        );
+        let view = create_compacted_sst_view_with_bounds;
+        for views in [
+            vec![view(b"a", None)],
+            // "k" ends one SST and starts the next SST.
+            vec![view(b"a", Some(b"k")), view(b"k", Some(b"k\0"))],
+            // The SST boundary lies between "k" and "k\0".
+            vec![view(b"a", Some(b"k")), view(b"k\0", Some(b"z"))],
+        ] {
+            let sorted_run = SortedRun::new(0, views);
+            assert!(sorted_run.tables_covering_range(range.clone()).is_empty());
+            assert!(sorted_run.into_tables_covering_range(&range).is_empty());
+        }
     }
 
     #[test]

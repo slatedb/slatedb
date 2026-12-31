@@ -3035,8 +3035,19 @@ func TestWalReaderStreamsNewWalsThroughOneIterator(t *testing.T) {
 
 	var previous uint64
 	foundEmptyFence := false
+	foundDataBatch := false
 	for i, batch := range firstBatches {
-		foundEmptyFence = foundEmptyFence || len(batch.Rows) == 0
+		if len(batch.Rows) == 0 {
+			foundEmptyFence = true
+			if batch.WriterEpoch != nil {
+				t.Fatalf("empty fence batch had writer epoch %d, want nil", *batch.WriterEpoch)
+			}
+		} else {
+			foundDataBatch = true
+			if batch.WriterEpoch == nil || *batch.WriterEpoch != 1 {
+				t.Fatalf("first writer batch had writer epoch %v, want 1", batch.WriterEpoch)
+			}
+		}
 		if i > 0 && batch.LastConsumedWalFileId <= previous {
 			t.Fatalf("WAL cursors did not increase: previous=%d current=%d", previous, batch.LastConsumedWalFileId)
 		}
@@ -3044,6 +3055,9 @@ func TestWalReaderStreamsNewWalsThroughOneIterator(t *testing.T) {
 	}
 	if !foundEmptyFence {
 		t.Fatal("initial WAL stream did not return the empty fence WAL batch")
+	}
+	if !foundDataBatch {
+		t.Fatal("initial WAL stream did not return any data WAL batch")
 	}
 	if previous != firstTail {
 		t.Fatalf("initial WAL stream ended at %d, want %d", previous, firstTail)
@@ -3063,6 +3077,24 @@ func TestWalReaderStreamsNewWalsThroughOneIterator(t *testing.T) {
 	secondBatches := readWalBatchesThrough(t, iter, secondTail)
 	if len(secondBatches) == 0 {
 		t.Fatal("continued WAL stream returned no batches")
+	}
+	foundSecondFence := false
+	foundSecondData := false
+	for _, batch := range secondBatches {
+		if len(batch.Rows) == 0 {
+			foundSecondFence = true
+			if batch.WriterEpoch != nil {
+				t.Fatalf("second writer fence batch had writer epoch %d, want nil", *batch.WriterEpoch)
+			}
+		} else {
+			foundSecondData = true
+			if batch.WriterEpoch == nil || *batch.WriterEpoch != 2 {
+				t.Fatalf("second writer batch had writer epoch %v, want 2", batch.WriterEpoch)
+			}
+		}
+	}
+	if !foundSecondFence || !foundSecondData {
+		t.Fatalf("continued WAL stream missing fence or data batch: fence=%v data=%v", foundSecondFence, foundSecondData)
 	}
 	if got := secondBatches[len(secondBatches)-1].LastConsumedWalFileId; got != secondTail {
 		t.Fatalf("continued WAL stream ended at %d, want %d", got, secondTail)

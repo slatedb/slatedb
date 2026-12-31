@@ -40,6 +40,8 @@ One **WalRows** batch represents one fully consumed WAL file and contains:
 
 - **rows**: the file's row entries, in sequence order
 - **last_consumed_wal_file_id**: the durable cursor after that file
+- **writer_epoch**: the epoch of the writer that wrote the file, or **None** if the file does not
+  record one
 
 Empty fence WAL files produce a batch with no rows. The cursor still advances, so consumers must process the batch rather than flattening batches into rows and losing progress information.
 

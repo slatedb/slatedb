@@ -138,7 +138,7 @@ use crate::config::{EpochClaim, Settings, SstBlockSize};
 use crate::db::Db;
 use crate::db::DbInner;
 use crate::db_cache::SplitCache;
-use crate::db_cache::{DbCache, DbCacheAndScope, DbCacheWrapper, UnownedDbCache};
+use crate::db_cache::{CacheOwner, DbCache, DbCacheAndScope, DbCacheWrapper};
 use crate::db_reader::{DbReader, DbReaderMode};
 use crate::db_status::{ClosedResultWriter, DbStatusManager};
 use crate::dispatcher::MessageHandlerExecutor;
@@ -303,11 +303,10 @@ impl<P: Into<Path>> DbBuilder<P> {
     /// the same cache. Each database should have its own unique `db_cache_id`. The ID can be
     /// reused by the database when it's re-opened to recover any persisted cache data.
     pub fn with_db_cache(mut self, db_cache: Arc<dyn DbCache>, db_cache_id: u64) -> Self {
-        // Wrap so Db::close()/DbReader::close() can't close a cache the
-        // caller owns and may be sharing with other instances.
         self.db_cache = Some(DbCacheAndScope::new(
-            Arc::new(UnownedDbCache::new(db_cache)),
+            db_cache,
             db_cache_id,
+            CacheOwner::Caller,
         ));
         self
     }
@@ -620,6 +619,7 @@ impl<P: Into<Path>> DbBuilder<P> {
                 &recorder,
                 system_clock.clone(),
                 db_cache.db_cache_id,
+                db_cache.owner,
             )) as Arc<dyn DbCache>
         });
         let table_store = Arc::new(TableStore::new_with_fp_registry(
@@ -1913,11 +1913,10 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     /// the same cache. Pass the same id as the `Db` it's reading, or the same ID as a prior open
     /// of this same reader, to share/recover persisted entries.
     pub fn with_db_cache(mut self, db_cache: Arc<dyn DbCache>, db_cache_id: u64) -> Self {
-        // Wrap so Db::close()/DbReader::close() can't close a cache the
-        // caller owns and may be sharing with other instances.
         self.db_cache = Some(DbCacheAndScope::new(
-            Arc::new(UnownedDbCache::new(db_cache)),
+            db_cache,
             db_cache_id,
+            CacheOwner::Caller,
         ));
         self
     }
@@ -1983,6 +1982,12 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
     }
 
     /// Builds and returns a DbReader instance.
+    ///
+    /// The WAL replay during `build` is best-effort. It can miss recent writes if WAL GC deletes a
+    /// file during the build. To see every durable write, call [`DbReader::refresh`] after `build`.
+    ///
+    /// With [`DbReaderMode::Checkpoint`], WAL replay is strict. `build` returns a `Data` error if a
+    /// WAL file that the checkpoint needs is missing.
     pub async fn build(self) -> Result<DbReader, crate::Error> {
         let path = self.path.into();
         let recorder = MetricsRecorderHelper::new(
@@ -2052,6 +2057,7 @@ impl<P: Into<Path>> DbReaderBuilder<P> {
                 &recorder,
                 self.system_clock.clone(),
                 db_cache.db_cache_id,
+                db_cache.owner,
             )) as Arc<dyn DbCache>
         });
 
@@ -2110,7 +2116,7 @@ fn default_db_cache() -> Option<DbCacheAndScope> {
             .with_meta_cache(meta_cache)
             .build(),
     ) as Arc<dyn DbCache>;
-    Some(DbCacheAndScope::new(cache, 0))
+    Some(DbCacheAndScope::new(cache, 0, CacheOwner::Db))
 }
 
 /// Specifies the source database and checkpoint for a clone operation.

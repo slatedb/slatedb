@@ -145,6 +145,7 @@ mod tests {
     use clap::Parser;
     use object_store::memory::InMemory;
     use slatedb::config::{FlushOptions, FlushType};
+    use slatedb::db_cache::CacheKind;
 
     #[tokio::test]
     async fn scan_counts_rows_at_the_limit_and_at_eof() {
@@ -247,11 +248,19 @@ mod tests {
                     .unwrap(),
             );
             let cache_key = (db.manifest().l0().front().unwrap().sst.id, 0).into();
-            assert!(cache.get_block(&cache_key).await.unwrap().is_none());
+            assert!(cache
+                .get(CacheKind::Block, &cache_key)
+                .await
+                .unwrap()
+                .is_none());
             for _ in 0..2 {
                 assert_eq!(run(db.clone(), args.clone()).await.unwrap().rows, 1);
                 assert_eq!(
-                    cache.get_block(&cache_key).await.unwrap().is_some(),
+                    cache
+                        .get(CacheKind::Block, &cache_key)
+                        .await
+                        .unwrap()
+                        .is_some(),
                     block_cache_size.is_some()
                 );
             }

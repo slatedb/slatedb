@@ -62,6 +62,8 @@ pub struct WalRows {
     pub rows: Vec<RowEntry>,
     /// Last WAL file ID fully consumed by this batch.
     pub last_consumed_wal_file_id: u64,
+    /// Epoch of the writer that wrote the WAL file. `None` for fence files and older WAL files.
+    pub writer_epoch: Option<u64>,
 }
 
 impl From<slatedb::wal::WalRows> for WalRows {
@@ -69,6 +71,7 @@ impl From<slatedb::wal::WalRows> for WalRows {
         Self {
             rows: rows.rows.into_iter().map(Into::into).collect(),
             last_consumed_wal_file_id: rows.last_consumed_wal_file_id,
+            writer_epoch: rows.writer_epoch,
         }
     }
 }
@@ -199,5 +202,24 @@ mod tests {
             slatedb::wal::SlateDbWalReaderOptions::try_from(options),
             Err(Error::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn converts_wal_rows_writer_epoch() {
+        let with_epoch = WalRows::from(slatedb::wal::WalRows {
+            rows: vec![],
+            last_consumed_wal_file_id: 2,
+            writer_epoch: Some(7),
+        });
+        assert_eq!(with_epoch.last_consumed_wal_file_id, 2);
+        assert_eq!(with_epoch.writer_epoch, Some(7));
+
+        let without_epoch = WalRows::from(slatedb::wal::WalRows {
+            rows: vec![],
+            last_consumed_wal_file_id: 1,
+            writer_epoch: None,
+        });
+        assert_eq!(without_epoch.last_consumed_wal_file_id, 1);
+        assert_eq!(without_epoch.writer_epoch, None);
     }
 }

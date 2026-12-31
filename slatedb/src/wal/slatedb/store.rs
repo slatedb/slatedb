@@ -185,8 +185,8 @@ impl WalTableStore {
         }
     }
 
-    pub(crate) fn table_builder(&self) -> EncodedWalSsTableBuilder {
-        self.sst_format.wal_table_builder()
+    pub(crate) fn table_builder(&self, writer_epoch: u64) -> EncodedWalSsTableBuilder {
+        self.sst_format.wal_table_builder(writer_epoch)
     }
 
     pub(crate) fn estimate_encoded_size(&self, num_entries: usize, size_entries: usize) -> usize {
@@ -640,7 +640,7 @@ mod tests {
 
         let value = vec![b'x'; 4096];
         let mut builder =
-            EncodedWalSsTableBuilder::new(32 * 1024, store.sst_format.sst_codec.clone());
+            EncodedWalSsTableBuilder::new(32 * 1024, store.sst_format.sst_codec.clone(), 0);
         for seq in 0..300 {
             builder
                 .add(RowEntry::new_value(b"key", &value, seq))
@@ -700,7 +700,7 @@ mod tests {
             TableStoreKind::Main,
         );
 
-        let mut builder = store.table_builder();
+        let mut builder = store.table_builder(0);
         builder
             .add(RowEntry::new_value(b"key", b"value", 1))
             .await
@@ -742,7 +742,7 @@ mod tests {
             TableStoreKind::Main,
         );
 
-        let mut builder = store.table_builder();
+        let mut builder = store.table_builder(0);
         builder
             .add(RowEntry::new_value(b"key", b"value", 1))
             .await
@@ -776,7 +776,7 @@ mod tests {
         ];
         assert!(store.estimate_encoded_size(2, 26) > 0);
 
-        let mut builder = store.table_builder();
+        let mut builder = store.table_builder(0);
         for row in rows.iter().cloned() {
             builder.add(row).await.unwrap();
         }
@@ -830,7 +830,7 @@ mod tests {
             Err(SlateDBError::EmptySSTable)
         ));
 
-        let mut builder = store.table_builder();
+        let mut builder = store.table_builder(0);
         builder
             .add(RowEntry::new_value(b"key", b"value", 12))
             .await
@@ -889,7 +889,7 @@ mod tests {
             TableStoreKind::Reader,
         );
 
-        let mut builder = store.table_builder();
+        let mut builder = store.table_builder(0);
         builder
             .add(RowEntry::new_value(b"key", b"value", 1))
             .await

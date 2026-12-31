@@ -403,9 +403,17 @@ impl DbInner {
         &self,
         target: FlushTarget,
     ) -> Result<FlushResult, SlateDBError> {
-        // flush the batch writer to freeze the active memtable and flush all WALs to unblock
-        // memtable flush
-        self.request_batch_writer_flush(true).await?;
+        // Flush the batch writer to freeze the active memtable and flush all WALs to unblock
+        // memtable flush. Bound `FlushTarget::All` to the writer barrier sequence so later
+        // size-triggered memtable freezes without a WAL flush never stall this flush.
+        let through_seq = self
+            .request_batch_writer_flush(true)
+            .await?
+            .expect("freeze_memtable=true always returns a sequence bound");
+        let target = match target {
+            FlushTarget::All => FlushTarget::ThroughSeq(through_seq),
+            FlushTarget::ThroughSeq(seq) => FlushTarget::ThroughSeq(seq),
+        };
         self.flush_imm_memtables(target).await
     }
 
@@ -441,7 +449,7 @@ impl DbInner {
                 if !self.wal_enabled {
                     return Err(SlateDBError::WalDisabled);
                 }
-                self.request_batch_writer_flush(false).await
+                self.request_batch_writer_flush(false).await.map(|_| ())
             }
             FlushType::MemTable => self.flush_memtables(FlushTarget::All).await.map(|_| ()),
         }
@@ -531,7 +539,9 @@ impl DbInner {
         // Reject a writer that lost its epoch during replay (#2225).
         self.memtable_flusher.refresh_manifest().await?;
 
-        let guard = self.state.read();
+        // Flush the last replay batch in the background so the next writer can skip it.
+        let mut guard = self.state.write();
+        self.freeze_current_memtable_with_state_guard(&mut guard, current_memtable_wal_id);
         self.status_manager
             .report_memtable_segments(collect_touched_segments(&guard.view()));
 
@@ -2253,6 +2263,7 @@ mod tests {
     };
     use crate::db::builder::GarbageCollectorBuilder;
     use crate::db_stats::IMMUTABLE_MEMTABLE_FLUSHES;
+    use crate::flatbuffer_types::FlatBufferManifestCodec;
     use crate::format::sst::SsTableFormat;
     use crate::instrumented_object_store::stats::{
         REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT,
@@ -2270,8 +2281,8 @@ mod tests {
     use crate::sst_iter::{SstIterator, SstIteratorOptions};
     use crate::tablestore::TableStoreKind;
     use crate::test_utils::{
-        assert_iterator, lookup_merge_operator_operands, GatedObjectStore,
-        OnDemandCompactionSchedulerSupplier, StringConcatMergeOperator,
+        lookup_merge_operator_operands, GatedObjectStore, OnDemandCompactionSchedulerSupplier,
+        StringConcatMergeOperator,
     };
     use crate::types::RowEntry;
     use crate::wal::slatedb::store::WalTableStore;
@@ -2282,7 +2293,7 @@ mod tests {
     use fail_parallel::FailPointRegistry;
     use futures::{future, future::join_all, FutureExt, StreamExt};
     use object_store::memory::InMemory;
-    use object_store::ObjectStore;
+    use object_store::{ObjectStore, ObjectStoreExt};
     use proptest::test_runner::{TestRng, TestRunner};
     use slatedb_common::clock::DefaultSystemClock;
     use slatedb_common::clock::MockSystemClock;
@@ -2291,7 +2302,7 @@ mod tests {
         HistogramFn, MetricValue, MetricsRecorder, NoopMetricsRecorder, UpDownCounterFn,
     };
     use std::collections::BTreeMap;
-    use std::collections::Bound::Included;
+    use std::collections::Bound::{Excluded, Included};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::runtime::Runtime;
@@ -2588,6 +2599,86 @@ mod tests {
         assert_eq!(bounded_prefix.next().await.unwrap(), None);
 
         kv_store.close().await.unwrap();
+    }
+
+    async fn assert_no_rows_between_adjacent_keys<R: DbReadOps + Sync>(reader: &R) {
+        // No key lies between "k" and "k\0".
+        let range = (Excluded(b"k".as_slice()), Excluded(b"k\0".as_slice()));
+        let subrange = (Excluded(b"".as_slice()), Excluded(b"\0".as_slice()));
+        for order in [IterationOrder::Ascending, IterationOrder::Descending] {
+            let options = ScanOptions::default().with_order(order);
+            let mut iter = reader.scan_with_options(range, &options).await.unwrap();
+            assert_eq!(iter.next().await.unwrap(), None);
+
+            let mut iter = reader
+                .scan_prefix_with_options(b"k", subrange, &options)
+                .await
+                .unwrap();
+            assert_eq!(iter.next().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_between_adjacent_keys_returns_no_rows() {
+        let path = "/tmp/test_scan_between_adjacent_keys";
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let db = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .build()
+            .await
+            .unwrap();
+
+        // Put both keys in an L0 SST, in the memtable, and in the write batch of a transaction.
+        db.put(b"k", b"v0").await.unwrap();
+        db.put(b"k\0", b"v0").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db.put(b"k", b"v1").await.unwrap();
+        db.put(b"k\0", b"v1").await.unwrap();
+        let txn = db.begin(IsolationLevel::SerializableSnapshot).unwrap();
+        txn.put(b"k", b"v2").unwrap();
+        txn.put(b"k\0", b"v2").unwrap();
+
+        assert_no_rows_between_adjacent_keys(&db).await;
+        assert_no_rows_between_adjacent_keys(db.snapshot().unwrap().as_ref()).await;
+        assert_no_rows_between_adjacent_keys(&txn).await;
+        let reader = DbReaderBuilder::new(path, object_store)
+            .build()
+            .await
+            .unwrap();
+        assert_no_rows_between_adjacent_keys(&reader).await;
+
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_scan_between_adjacent_keys_of_a_sorted_run_returns_no_rows() {
+        let db = open_db_with_one_run_per_l0_sst(
+            "/tmp/test_scan_between_adjacent_keys_of_a_sorted_run",
+            vec![],
+            Arc::new(DefaultMetricsRecorder::new()),
+            Some(4 * 1024),
+        )
+        .await;
+        // The value of "a" fills an SST, so the run starts a new SST after "k".
+        db.put(b"a", [b'v'; 5 * 1024]).await.unwrap();
+        db.put(b"k", b"v").await.unwrap();
+        db.put(b"k\0", b"v").await.unwrap();
+        flush_and_compact(&db, 1).await;
+        let run = db.inner.state.read().state().core().tree.compacted[0].clone();
+        let start_keys: Vec<_> = run
+            .sst_views()
+            .iter()
+            .map(|view| view.compacted_effective_start_key().as_ref())
+            .collect();
+        assert_eq!(start_keys, [b"a".as_slice(), b"k\0"]);
+
+        assert_no_rows_between_adjacent_keys(&db).await;
+
+        db.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -5643,6 +5734,189 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_wal_flushes_coalesce() {
+        use crate::wal::slatedb::writer::stats;
+
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder("/tmp/test_concurrent_wal_flushes_coalesce", gated.clone())
+                .with_settings(settings)
+                .with_metrics_recorder(recorder.clone())
+                .build()
+                .await
+                .unwrap(),
+        );
+
+        let initial_wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+        let initial_puts = gated.put_opts_gate.arrivals();
+        gated.put_opts_gate.close();
+
+        // Start caller 0 so WAL 1 blocks at the object store gate.
+        let db0 = db.clone();
+        let caller0 = tokio::spawn(async move {
+            db0.put(b"k0", b"v0").await.unwrap();
+            db0.flush().await.unwrap();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(initial_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for WAL 1 PUT");
+
+        // Launch 15 concurrent callers while WAL 1 uploads.
+        let mut others = Vec::new();
+        for i in 1..16 {
+            let db_i = db.clone();
+            others.push(tokio::spawn(async move {
+                db_i.put(format!("k{i}"), format!("v{i}")).await.unwrap();
+                db_i.flush().await.unwrap();
+            }));
+        }
+
+        // Wait until all 16 callers submit their WAL flush request.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS) == Some(16) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for 16 flush requests");
+
+        // Admit WAL 1, wait for caller 0, and wait for WAL 2.
+        gated.put_opts_gate.admit(1);
+        tokio::time::timeout(Duration::from_secs(5), caller0)
+            .await
+            .expect("caller 0 timed out")
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gated.put_opts_gate.wait_for_arrivals(initial_puts + 2),
+        )
+        .await
+        .expect("timed out waiting for WAL 2 PUT");
+
+        // Write one more row without flushing while WAL 2 blocks at the gate.
+        // Without coalescing, leftover `FreezeAndFlush` messages would start WAL 3 and hang.
+        db.put(b"k16", b"v16").await.unwrap();
+
+        // Admit only WAL 2. All 15 remaining callers resolve without starting a third PUT.
+        gated.put_opts_gate.admit(1);
+        for handle in others {
+            tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("coalesced caller timed out")
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(gated.put_opts_gate.arrivals(), initial_puts + 2);
+        let final_wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+        assert_eq!(final_wal_id - initial_wal_id, 2);
+        assert_eq!(lookup_metric(&recorder, stats::WAL_BUFFER_FLUSHES), Some(2));
+        for i in 0..=16 {
+            assert_eq!(
+                db.get(format!("k{i}")).await.unwrap(),
+                Some(Bytes::from(format!("v{i}")))
+            );
+        }
+
+        gated.put_opts_gate.release();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_memtable_flush_does_not_hang_on_later_size_freeze() {
+        use crate::wal::slatedb::writer::stats;
+
+        let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let mut settings = test_db_options(0, 160, None);
+        settings.flush_interval = None;
+        let db = Arc::new(
+            Db::builder(
+                "/tmp/test_memtable_flush_does_not_hang_on_later_size_freeze",
+                main_store,
+            )
+            .with_wal_object_store(wal_gated.clone())
+            .with_settings(settings)
+            .with_metrics_recorder(recorder.clone())
+            .build()
+            .await
+            .unwrap(),
+        );
+
+        let initial_wal_puts = wal_gated.put_opts_gate.arrivals();
+        wal_gated.put_opts_gate.close();
+
+        // Write row 1 and block WAL 1 mid-upload so `current_wal` is empty.
+        db.put(b"k", b"v").await.unwrap();
+        let db_wal = db.clone();
+        let wal_flush = tokio::spawn(async move { db_wal.flush().await.unwrap() });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wal_gated
+                .put_opts_gate
+                .wait_for_arrivals(initial_wal_puts + 1),
+        )
+        .await
+        .expect("timed out waiting for WAL 1 PUT");
+
+        // Request a MemTable flush while `current_wal` is empty and WAL 1 is uploading.
+        let requests_before_mem =
+            lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS).unwrap();
+        let db_mem = db.clone();
+        let mem_flush = tokio::spawn(async move {
+            db_mem
+                .flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await
+                .unwrap();
+        });
+
+        // Wait until `mem_flush` crosses the writer barrier (`request_flush` + memtable freeze).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lookup_metric(&recorder, stats::WAL_BUFFER_FLUSH_REQUESTS)
+                    == Some(requests_before_mem + 1)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for memtable flush to cross writer barrier");
+
+        // Append a small row that triggers a second memtable freeze (`l0_sst_size_bytes = 160`)
+        // without triggering a WAL flush (`max_wal_bytes_size` estimate stays below threshold).
+        db.put(b"a", b"b").await.unwrap();
+        assert_eq!(db.inner.state.read().state().imm_memtable.len(), 2);
+
+        // Admit only WAL 1. `mem_flush` must complete without waiting on row 2's unflushed WAL.
+        wal_gated.put_opts_gate.admit(1);
+        tokio::time::timeout(Duration::from_secs(5), wal_flush)
+            .await
+            .expect("wal flush timed out")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), mem_flush)
+            .await
+            .expect("memtable flush hung waiting for later size-frozen memtable")
+            .unwrap();
+
+        wal_gated.put_opts_gate.release();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     #[cfg(feature = "wal_disable")]
     async fn test_flush_with_options_wal_disabled_error() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -6390,7 +6664,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn test_restore_seq_number() {
         let fp_registry = Arc::new(FailPointRegistry::new());
         // Block L0 uploads so the data remains only in the WAL. The
@@ -6457,18 +6730,17 @@ mod tests {
             .await
             .unwrap();
 
-        let state = db_restored.inner.state.read();
-        let memtable = state.memtable();
-        let mut iter = memtable.table().iter();
-        assert_iterator(
-            &mut iter,
-            vec![
-                RowEntry::new_value(b"key1", b"val1", 1).with_create_ts(0),
-                RowEntry::new_value(b"key2", b"val2", 2).with_create_ts(0),
-                RowEntry::new_value(b"key3", b"val3", 3).with_create_ts(0),
-            ],
-        )
-        .await;
+        // Replay can publish the rows to L0 before the scan starts.
+        let mut iter = db_restored.scan(..).await.unwrap();
+        for seq in 1..=3 {
+            let entry = iter.next().await.unwrap().unwrap();
+            assert_eq!(entry.key, format!("key{seq}").as_bytes());
+            assert_eq!(entry.value, format!("val{seq}").as_bytes());
+            assert_eq!(entry.seq, seq);
+            assert_eq!(entry.create_ts, 0);
+            assert_eq!(entry.expire_ts, None);
+        }
+        assert!(iter.next().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -7192,8 +7464,14 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::io_error("return", crate::ErrorKind::Unavailable)]
+    #[case::panic("panic", crate::ErrorKind::Internal)]
     #[tokio::test]
-    async fn test_close_should_return_error_if_wal_flush_fails() {
+    async fn test_close_should_return_error_if_wal_flush_fails(
+        #[case] failpoint_action: &str,
+        #[case] expected_kind: crate::ErrorKind,
+    ) {
         let fp_registry = Arc::new(FailPointRegistry::new());
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = "/tmp/test_kv_store";
@@ -7209,8 +7487,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Turn on the io error failpoint for WAL
-        fail_parallel::cfg(fp_registry.clone(), "write-wal-sst-io-error", "return").unwrap();
+        // Turn on the WAL write failpoint.
+        fail_parallel::cfg(
+            fp_registry.clone(),
+            "write-wal-sst-io-error",
+            failpoint_action,
+        )
+        .unwrap();
 
         // Write data without awaiting durable so it goes into the WAL buffer
         db.put_with_options(
@@ -7224,10 +7507,12 @@ mod tests {
         .await
         .unwrap();
 
-        // Close triggers the WAL flush, which should fail due to the io error
-        db.close()
+        // Close triggers the WAL flush and returns the WAL failure.
+        let err = db
+            .close()
             .await
-            .expect_err("close should error out due to WAL IO error");
+            .expect_err("close should error out when WAL flush fails");
+        assert_eq!(err.kind(), expected_kind);
     }
 
     #[tokio::test]
@@ -7665,7 +7950,7 @@ mod tests {
 
         // 1. Seed the two committed WALs from issue #2225.
         for (id, key, value) in [(1, b"k1", b"v1"), (2, b"k2", b"v2")] {
-            let mut builder = wal_store.table_builder();
+            let mut builder = wal_store.table_builder(0);
             builder
                 .add(RowEntry::new_value(key, value, id))
                 .await
@@ -8296,6 +8581,29 @@ mod tests {
             .await
             .unwrap();
         reopened.close().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::v1(FlatBufferManifestCodec::create_from_manifest_v1)]
+    #[case::v2(FlatBufferManifestCodec::create_from_manifest)]
+    #[tokio::test]
+    async fn test_open_with_truncated_manifest_maps_to_data(
+        #[case] encode: fn(&Manifest) -> Bytes,
+    ) {
+        let bytes = encode(&Manifest::initial(ManifestCore::new()));
+        let object_store = Arc::new(InMemory::new());
+        let file = Path::from("db/manifest/00000000000000000001.manifest");
+        object_store
+            .put(&file, bytes.slice(..bytes.len() / 2).into())
+            .await
+            .unwrap();
+
+        let err = match Db::open("db", object_store).await {
+            Ok(_) => panic!("expected open to fail"),
+            Err(err) => err,
+        };
+
+        assert_eq!(err.kind(), crate::ErrorKind::Data);
     }
 
     #[tokio::test]
@@ -11275,6 +11583,103 @@ mod tests {
         db.close().await.unwrap();
     }
 
+    #[cfg(feature = "wal_disable")]
+    #[tokio::test]
+    async fn should_flush_replayed_wal_tail_when_reopening_with_wal_disabled() {
+        let store = Arc::new(InMemory::new());
+        let open = |wal_enabled| {
+            let mut settings = test_db_options(0, 16 * 1024, None);
+            settings.wal_enabled = wal_enabled;
+            settings.flush_interval = None;
+            Db::builder("/tmp/wal_disabled_handoff", store.clone()).with_settings(settings)
+        };
+
+        let empty = open(false).build().await.unwrap();
+        empty
+            .inner
+            .flush_imm_memtables(FlushTarget::All)
+            .await
+            .unwrap();
+        assert!(empty.inner.manifest().core().tree.l0.is_empty());
+        empty.close().await.unwrap();
+
+        let writer = open(true).build().await.unwrap();
+        writer.put(b"key", b"value").await.unwrap();
+        writer.flush().await.unwrap();
+        let wal_id = writer
+            .inner
+            .wal_observer
+            .status()
+            .unwrap()
+            .last_flushed_wal_id;
+        assert!(writer.inner.manifest().core().tree.l0.is_empty());
+        drop(writer);
+
+        let db = open(false).build().await.unwrap();
+        // Drain only immutable memtables so the test cannot freeze the replayed tail itself.
+        db.inner
+            .flush_imm_memtables(FlushTarget::All)
+            .await
+            .unwrap();
+        let manifest = db.inner.manifest();
+        assert_eq!(manifest.core().tree.l0.len(), 1);
+        assert!(manifest.core().replay_after_wal_id >= wal_id);
+        assert_eq!(db.get(b"key").await.unwrap().unwrap(), b"value".as_slice());
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_replay_should_stay_bounded_across_writer_handoffs() {
+        use crate::db_state::SstType;
+
+        let store = Arc::new(test_utils::RecordingObjectStore::new(Arc::new(
+            InMemory::new(),
+        )));
+        let path = Path::from("/tmp/wal_handoffs");
+        let mut settings = test_db_options(0, 64 * 1024 * 1024, None);
+        settings.flush_interval = None;
+        let open = || Db::builder(path.clone(), store.clone()).with_settings(settings.clone());
+        let mut db = open().build().await.unwrap();
+        // A fresh open replays only its empty fence. Drain any queued work before checking L0.
+        db.inner
+            .flush_imm_memtables(FlushTarget::All)
+            .await
+            .unwrap();
+        let manifests = Arc::new(ManifestStore::new(&path, store.clone()));
+        let mut manifest = StoredManifest::load(manifests, Arc::new(DefaultSystemClock::new()))
+            .await
+            .unwrap();
+
+        assert!(manifest.db_state().tree.l0.is_empty());
+        assert_eq!(manifest.db_state().replay_after_wal_id, 0);
+
+        for key in 0..5u8 {
+            db.put([key], b"value").await.unwrap();
+            db.flush().await.unwrap();
+            let wal_id = db.inner.wal_observer.status().unwrap().last_flushed_wal_id;
+            drop(db);
+
+            store.clear();
+            db = open().build().await.unwrap();
+            // Each WAL file, including an empty fence, requires one HEAD during replay.
+            let reads = store
+                .get_sst_types(true)
+                .into_iter()
+                .filter(|kind| *kind == Some(SstType::Wal))
+                .count();
+            // One data file and the new fence suffice after the first writer's initial fence.
+            assert!(reads <= 3, "handoff {key} read {reads} WAL files");
+            wait_for_manifest_condition(
+                &mut manifest,
+                |core| core.replay_after_wal_id >= wal_id,
+                Duration::from_secs(10),
+            )
+            .await;
+            assert_eq!(db.get([key]).await.unwrap().unwrap(), b"value".as_slice());
+        }
+        db.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_wal_replay_l0_boundary_does_not_skip_unflushed_replay_batches() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -12047,10 +12452,7 @@ mod tests {
         db.close().await.unwrap();
     }
 
-    /// WAL replay reconstructs segment state when the source process
-    /// dropped before flushing. After reopen, replayed entries land in
-    /// the memtable; a subsequent flush then publishes them as
-    /// per-segment L0 SSTs.
+    /// Replay reconstructs segments and publishes one L0 SST per segment.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_replay_reconstructs_segments_from_wal() {
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -12082,20 +12484,15 @@ mod tests {
             .await
             .unwrap();
         // Drop without close so entries stay in WAL only.
+        assert!(segment_prefixes(&source).is_empty());
         drop(source);
 
-        // Reopen — the manifest still has no segments at this point.
         let recovered = Db::builder(path, object_store)
             .with_settings(settings)
             .with_segment_extractor(extractor)
             .build()
             .await
             .unwrap();
-        assert!(
-            segment_prefixes(&recovered).is_empty(),
-            "replay should not stamp segments until the memtable flushes"
-        );
-        // Reads see the replayed data via the memtable.
         assert_eq!(
             recovered.get(b"aaa-1").await.unwrap().unwrap().as_ref(),
             b"v1"
@@ -12105,11 +12502,10 @@ mod tests {
             b"v2"
         );
 
-        // Force the memtable through, segments should appear.
+        // Wait for the background flush before checking the manifest.
         recovered
-            .flush_with_options(FlushOptions {
-                flush_type: FlushType::MemTable,
-            })
+            .inner
+            .flush_imm_memtables(FlushTarget::All)
             .await
             .unwrap();
         assert_eq!(
@@ -12117,6 +12513,181 @@ mod tests {
             vec![Bytes::from_static(b"aaa"), Bytes::from_static(b"bbb")]
         );
         recovered.close().await.unwrap();
+    }
+
+    /// A flush that the manifest rejects must leave nothing behind. Here a
+    /// bad deploy nests `z/sub/` under the persisted `z/` segment, so the
+    /// replayed batch's `a/` SST must not reach the manifest: the batch is
+    /// still in the WAL, and replaying it on top would apply the merge twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_rejected_flush_does_not_persist_partial_manifest() {
+        struct TwoByteExtractor {
+            nest_z_sub: bool,
+        }
+        impl PrefixExtractor for TwoByteExtractor {
+            fn name(&self) -> &str {
+                "two-byte"
+            }
+            fn prefix_len(&self, target: &crate::PrefixTarget) -> Option<usize> {
+                let key = match target {
+                    crate::PrefixTarget::Point(k) | crate::PrefixTarget::Prefix(k) => k,
+                };
+                if self.nest_z_sub && key.starts_with(b"z/sub/") {
+                    Some(6)
+                } else {
+                    (key.len() >= 2).then_some(2)
+                }
+            }
+        }
+
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "/tmp/test_rejected_flush_partial_manifest";
+        let mut settings = test_db_options(0, 16 * 1024, None);
+        settings.flush_interval = None;
+        let open = |nest_z_sub| {
+            Db::builder(path, object_store.clone())
+                .with_settings(settings.clone())
+                .with_merge_operator(Arc::new(StringConcatMergeOperator))
+                .with_segment_extractor(Arc::new(TwoByteExtractor { nest_z_sub }))
+                .build()
+        };
+        let flush_memtable = FlushOptions {
+            flush_type: FlushType::MemTable,
+        };
+
+        // Persist segment "z/", then leave one batch in the WAL only.
+        let db = open(false).await.unwrap();
+        db.put(b"z/1", b"init").await.unwrap();
+        db.flush_with_options(flush_memtable.clone()).await.unwrap();
+        let mut batch = WriteBatch::new();
+        batch.merge(b"a/1", b"X");
+        batch.put(b"z/sub/2", b"v");
+        db.write(batch).await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::Wal,
+        })
+        .await
+        .unwrap();
+        drop(db);
+
+        // The bad deploy replays the batch and fails to flush it.
+        let db = open(true).await.unwrap();
+        db.flush_with_options(flush_memtable.clone())
+            .await
+            .unwrap_err();
+        let _ = db.close().await;
+
+        // Roll back: the batch is replayed from the WAL exactly once.
+        let db = open(false).await.unwrap();
+        assert_eq!(db.get(b"a/1").await.unwrap().unwrap().as_ref(), b"X");
+        db.flush_with_options(flush_memtable).await.unwrap();
+        assert_eq!(db.get(b"a/1").await.unwrap().unwrap().as_ref(), b"X");
+        db.close().await.unwrap();
+    }
+
+    /// A failed manifest write must not publish the rejected batch during shutdown.
+    /// With the WAL disabled, a transient manifest put error rejects the flush or close,
+    /// so reopening the database must not expose the rejected write.
+    #[cfg(feature = "wal_disable")]
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_failed_manifest_write_does_not_persist_rejected_batch_on_shutdown(
+        #[case] fail_during_close: bool,
+    ) {
+        let backing_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let flaky_store = Arc::new(
+            test_utils::FlakyObjectStore::new(Arc::clone(&backing_store), 0)
+                .with_put_failure_suffix(".manifest"),
+        );
+        let object_store: Arc<dyn ObjectStore> = Arc::clone(&flaky_store) as Arc<dyn ObjectStore>;
+        let path = format!("/tmp/test_failed_manifest_write_no_persist_{fail_during_close}");
+
+        let mut settings = test_db_options(0, 16 * 1024, None);
+        settings.wal_enabled = false;
+        settings.flush_interval = None;
+        settings.object_store_max_retries = Some(0);
+
+        let db = Db::builder(path.clone(), Arc::clone(&object_store))
+            .with_settings(settings.clone())
+            .build()
+            .await
+            .unwrap();
+        let handle = db.put(b"k1", b"v1").await.unwrap();
+
+        // Fail only the first manifest write. A cleanup manifest write would succeed if attempted.
+        flaky_store.with_put_failures(1);
+        if fail_during_close {
+            db.close().await.unwrap_err();
+        } else {
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap_err();
+            let _ = db.close().await;
+        }
+        handle.await_durable().await.unwrap_err();
+        assert_eq!(flaky_store.remaining_put_failures(), 0);
+
+        let reopened = Db::builder(path, backing_store)
+            .with_settings(settings)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(reopened.get(b"k1").await.unwrap(), None);
+        reopened.close().await.unwrap();
+    }
+
+    /// Shutdown after another task fails still persists `next_wal_sst_id` for
+    /// durable WAL-only writes when no unpersisted L0 batch exists.
+    #[tokio::test]
+    async fn test_wal_progress_persists_on_shutdown_after_wal_panic_without_l0_flush() {
+        let fp_registry = Arc::new(FailPointRegistry::new());
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "/tmp/test_wal_progress_after_wal_panic_no_l0";
+        let db = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 64 * 1024, None))
+            .with_fp_registry(fp_registry.clone())
+            .build()
+            .await
+            .unwrap();
+
+        db.put(b"foo", b"bar")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+
+        let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
+        let wal_store = WalTableStore::new(
+            object_store.clone(),
+            SsTableFormat::default(),
+            path,
+            TableStoreKind::Main,
+        );
+        let next_wal_sst_id = wal_store.next_wal_sst_id(0.into()).await.unwrap();
+        let before = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(before.manifest.core.last_l0_seq, 0);
+        assert!(before.manifest.core.next_wal_sst_id < next_wal_sst_id.value());
+
+        fail_parallel::cfg(fp_registry.clone(), "write-wal-sst-io-error", "panic").unwrap();
+        let result = db
+            .put(b"foo2", b"bar2")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap_err();
+        assert_eq!(result.kind(), crate::ErrorKind::Closed(CloseReason::Panic));
+
+        db.close().await.unwrap();
+
+        let after = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(after.manifest.core.last_l0_seq, 0);
+        assert_eq!(after.manifest.core.next_wal_sst_id, next_wal_sst_id.value());
     }
 
     /// A timeseries-style workload: hot writes to a "current" segment
@@ -12455,7 +13026,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_close_does_not_kill_shared_hybrid_cache() {
         use crate::db_cache::foyer_hybrid::FoyerHybridCache;
-        use crate::db_cache::{CachedEntry, CachedKey, DbCache};
+        use crate::db_cache::{CacheKind, CachedEntry, CachedKey, DbCache};
         use crate::db_state::SsTableId;
         use crate::format::sst::BlockBuilder;
         use foyer::{
@@ -12558,7 +13129,7 @@ mod tests {
         let reopened = open_shared_cache(cache_dir.path()).await;
         let mut found = 0;
         for k in &keys {
-            if reopened.get_block(k).await.unwrap().is_some() {
+            if reopened.get(CacheKind::Block, k).await.unwrap().is_some() {
                 found += 1;
             }
         }
@@ -12622,7 +13193,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_should_encode_writer_epoch_in_wal_and_l0_ssts() {
+    async fn test_should_encode_creator_epoch_in_wal_l0_and_compacted_ssts() {
         let path = "/tmp/test_writer_epoch_in_ssts";
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
@@ -12678,46 +13249,56 @@ mod tests {
             path,
             TableStoreKind::Reader,
         );
-        let wal_epochs: Vec<Option<u64>> = {
+        let wal_epochs: Vec<Option<crate::manifest::SstEpoch>> = {
             let mut epochs = Vec::new();
             for meta in wal_store.list_wal_ssts(..).await.unwrap() {
                 if meta.metadata.size == 0 {
                     continue;
                 }
                 let handle = wal_store.open_sst(meta.id).await.unwrap();
-                epochs.push(handle.info.writer_epoch);
+                epochs.push(handle.info.epoch);
             }
             epochs
         };
-        assert_eq!(wal_epochs, vec![Some(1), Some(2)]);
+        assert_eq!(
+            wal_epochs,
+            vec![
+                Some(crate::manifest::SstEpoch::Writer(1)),
+                Some(crate::manifest::SstEpoch::Writer(2)),
+            ]
+        );
 
         // Check L0 SST metadata in the persisted manifest and SST footers.
         let sst_reader = crate::SstReader::new(path, object_store.clone(), None, None);
         let manifest_store = ManifestStore::new(&Path::from(path), object_store.clone());
         let manifest = manifest_store.read_latest_manifest().await.unwrap();
         assert_eq!(manifest.l0().len(), 2);
-        assert_eq!(manifest.l0()[0].sst.info.writer_epoch, Some(2));
-        assert_eq!(manifest.l0()[1].sst.info.writer_epoch, Some(1));
         assert_eq!(
-            sst_reader
-                .open(manifest.l0()[0].sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            Some(2)
+            manifest.l0()[0].sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Writer(2))
         );
         assert_eq!(
-            sst_reader
-                .open(manifest.l0()[1].sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            Some(1)
+            manifest.l0()[1].sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Writer(1))
+        );
+        let l0_footer_0 = sst_reader
+            .open(manifest.l0()[0].sst.id.value())
+            .await
+            .unwrap();
+        assert_eq!(
+            l0_footer_0.info().epoch,
+            Some(crate::manifest::SstEpoch::Writer(2))
+        );
+        let l0_footer_1 = sst_reader
+            .open(manifest.l0()[1].sst.id.value())
+            .await
+            .unwrap();
+        assert_eq!(
+            l0_footer_1.info().epoch,
+            Some(crate::manifest::SstEpoch::Writer(1))
         );
 
-        // Compact L0s and check that compacted SSTs omit writer_epoch.
+        // Compact L0s under compactor epoch 1 and check compacted SST metadata.
         should_compact.store(true, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(30), async {
             while db2.manifest().compacted().is_empty() {
@@ -12729,17 +13310,79 @@ mod tests {
 
         let compacted_manifest = manifest_store.read_latest_manifest().await.unwrap();
         let sr_sst = &compacted_manifest.compacted()[0].sst_views()[0].sst;
-        assert_eq!(sr_sst.info.writer_epoch, None);
         assert_eq!(
-            sst_reader
-                .open(sr_sst.id.value())
-                .await
-                .unwrap()
-                .info()
-                .writer_epoch,
-            None
+            sr_sst.info.epoch,
+            Some(crate::manifest::SstEpoch::Compactor(1))
         );
+        let sr_footer = sst_reader.open(sr_sst.id.value()).await.unwrap();
+        assert_eq!(
+            sr_footer.info().epoch,
+            Some(crate::manifest::SstEpoch::Compactor(1))
+        );
+        let first_sr_sst_id = sr_sst.id;
 
         db2.close().await.unwrap();
+
+        // Reopen with a new compactor (epoch 2) and compact again.
+        let should_compact_2 = Arc::new(AtomicBool::new(false));
+        let flag_2 = should_compact_2.clone();
+        let scheduler_2 = Arc::new(OnDemandCompactionSchedulerSupplier::new(Arc::new(
+            move |_state| flag_2.swap(false, Ordering::SeqCst),
+        )));
+        let db3 = Db::builder(path, object_store.clone())
+            .with_settings(test_db_options(0, 1024, None))
+            .with_compactor_builder(
+                CompactorBuilder::new(path, object_store.clone())
+                    .with_scheduler_supplier(scheduler_2)
+                    .with_options(fast_compactor_options()),
+            )
+            .build()
+            .await
+            .unwrap();
+        db3.put(b"k3", b"v3").await.unwrap();
+        db3.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+
+        should_compact_2.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let current = manifest_store.read_latest_manifest().await.unwrap();
+                if current
+                    .compacted()
+                    .iter()
+                    .flat_map(|sr| sr.sst_views().iter())
+                    .any(|v| v.sst.id != first_sr_sst_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second compaction did not land within timeout");
+
+        let compacted_manifest_2 = manifest_store.read_latest_manifest().await.unwrap();
+        let sr_sst_2 = compacted_manifest_2
+            .compacted()
+            .iter()
+            .flat_map(|sr| sr.sst_views().iter())
+            .find(|v| v.sst.id != first_sr_sst_id)
+            .expect("missing SST from second compaction")
+            .sst
+            .clone();
+        assert_eq!(
+            sr_sst_2.info.epoch,
+            Some(crate::manifest::SstEpoch::Compactor(2))
+        );
+        let sr_footer_2 = sst_reader.open(sr_sst_2.id.value()).await.unwrap();
+        assert_eq!(
+            sr_footer_2.info().epoch,
+            Some(crate::manifest::SstEpoch::Compactor(2))
+        );
+
+        db3.close().await.unwrap();
     }
 }

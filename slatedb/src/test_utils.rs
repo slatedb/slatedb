@@ -515,7 +515,7 @@ pub(crate) async fn seed_database(
 pub(crate) async fn build_test_sst(format: &SsTableFormat, num_blocks: usize) -> EncodedSsTable {
     let mut rng = rand::rng();
     let mut keygen = OrderedBytesGenerator::new_with_suffix(&[], &[0u8; 16]);
-    let mut encoded_sst_builder = format.table_builder();
+    let mut encoded_sst_builder = format.table_builder(crate::db_state::SstEpoch::Writer(0));
     while encoded_sst_builder.num_blocks() < num_blocks {
         let k = keygen.next();
         let mut val = BytesMut::with_capacity(32);
@@ -551,7 +551,11 @@ pub(crate) async fn write_ssts(
     }
 
     let mut output_ssts = Vec::new();
-    let mut writer = table_store.table_writer(SsTableId::from(Ulid::new()), Some(Bytes::new()));
+    let mut writer = table_store.table_writer(
+        SsTableId::from(Ulid::new()),
+        Some(Bytes::new()),
+        crate::db_state::SstEpoch::Writer(0),
+    );
     let mut bytes_written = 0usize;
 
     for (index, entry) in entries.iter().cloned().enumerate() {
@@ -564,7 +568,11 @@ pub(crate) async fn write_ssts(
             bytes_written = 0;
 
             if index + 1 < entries.len() {
-                writer = table_store.table_writer(SsTableId::from(Ulid::new()), Some(Bytes::new()));
+                writer = table_store.table_writer(
+                    SsTableId::from(Ulid::new()),
+                    Some(Bytes::new()),
+                    crate::db_state::SstEpoch::Writer(0),
+                );
             } else {
                 return output_ssts;
             }
@@ -666,6 +674,8 @@ pub(crate) struct FlakyObjectStore {
     inner: Arc<dyn ObjectStore>,
     // Put options: transient failures on first N attempts
     fail_first_put_opts: AtomicUsize,
+    // Put options: when set, fail only paths that end with this suffix
+    fail_put_suffix: Option<&'static str>,
     put_opts_attempts: AtomicUsize,
     put_opts_attempt_notify: Notify,
     max_single_put_bytes: AtomicUsize,
@@ -699,7 +709,11 @@ pub(crate) struct FlakyObjectStore {
     truncate_get_range_count: AtomicUsize,
     // Get: return NotFound on the next N GETs
     fail_first_get_not_found: AtomicUsize,
-    pub(crate) fail_get_body_once: std::sync::atomic::AtomicBool,
+    // Get without a range: the body fails partway through on first N attempts
+    fail_first_get_body: AtomicUsize,
+    // Get without a range: the body ends early, without an error, on first N attempts
+    truncate_first_get_body: AtomicUsize,
+    get_attempts: AtomicUsize,
 }
 
 impl FlakyObjectStore {
@@ -707,6 +721,7 @@ impl FlakyObjectStore {
         Self {
             inner,
             fail_first_put_opts: AtomicUsize::new(fail_first_put_opts),
+            fail_put_suffix: None,
             put_opts_attempts: AtomicUsize::new(0),
             put_opts_attempt_notify: Notify::new(),
             max_single_put_bytes: AtomicUsize::new(0),
@@ -727,12 +742,27 @@ impl FlakyObjectStore {
             truncate_get_range_bytes: AtomicUsize::new(0),
             truncate_get_range_count: AtomicUsize::new(0),
             fail_first_get_not_found: AtomicUsize::new(0),
-            fail_get_body_once: Default::default(),
+            fail_first_get_body: AtomicUsize::new(0),
+            truncate_first_get_body: AtomicUsize::new(0),
+            get_attempts: AtomicUsize::new(0),
         }
     }
 
     pub(crate) fn with_get_not_found_failures(&self, n: usize) {
         self.fail_first_get_not_found.store(n, Ordering::SeqCst);
+    }
+
+    pub(crate) fn with_put_failure_suffix(mut self, suffix: &'static str) -> Self {
+        self.fail_put_suffix = Some(suffix);
+        self
+    }
+
+    pub(crate) fn with_put_failures(&self, n: usize) {
+        self.fail_first_put_opts.store(n, Ordering::SeqCst);
+    }
+
+    pub(crate) fn remaining_put_failures(&self) -> usize {
+        self.fail_first_put_opts.load(Ordering::SeqCst)
     }
 
     pub(crate) fn with_put_precondition_always(self) -> Self {
@@ -820,6 +850,23 @@ impl FlakyObjectStore {
         self.get_range_attempts.load(Ordering::SeqCst)
     }
 
+    /// The first `n` GETs without a range return `Ok`, but their body fails partway through.
+    pub(crate) fn with_get_body_failures(self, n: usize) -> Self {
+        self.fail_first_get_body.store(n, Ordering::SeqCst);
+        self
+    }
+
+    /// The first `n` GETs without a range return a body that ends early without an error.
+    pub(crate) fn with_truncated_get_bodies(self, n: usize) -> Self {
+        self.truncate_first_get_body.store(n, Ordering::SeqCst);
+        self
+    }
+
+    /// Number of GETs without a range. Does not count HEADs.
+    pub(crate) fn get_attempts(&self) -> usize {
+        self.get_attempts.load(Ordering::SeqCst)
+    }
+
     /// Inject a failure after `fail_after` successful items in the stream.
     ///
     /// ## Args
@@ -877,19 +924,6 @@ impl ObjectStore for FlakyObjectStore {
                 )),
             });
         }
-        if !options.head && self.fail_get_body_once.swap(false, Ordering::SeqCst) {
-            let result = self.inner.get_opts(location, options).await?;
-            let failure = object_store::Error::Generic {
-                store: "flaky_get_body",
-                source: Box::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
-            };
-            return Ok(GetResult {
-                payload: object_store::GetResultPayload::Stream(
-                    stream::once(async { Err(failure) }).boxed(),
-                ),
-                ..result
-            });
-        }
         if options.head {
             self.head_attempts.fetch_add(1, Ordering::SeqCst);
             if self
@@ -911,6 +945,11 @@ impl ObjectStore for FlakyObjectStore {
                     )),
                 });
             }
+            // `InMemory` returns the body for a HEAD. Drop it, because a real
+            // object store returns only the metadata.
+            let mut result = self.inner.get_opts(location, options).await?;
+            result.payload = object_store::GetResultPayload::Stream(stream::empty().boxed());
+            return Ok(result);
         } else if options.range.is_some() {
             self.get_range_attempts.fetch_add(1, Ordering::SeqCst);
             let should_fail = self
@@ -962,6 +1001,39 @@ impl ObjectStore for FlakyObjectStore {
                     extensions,
                 });
             }
+        } else {
+            self.get_attempts.fetch_add(1, Ordering::SeqCst);
+            let take_one = |remaining: &AtomicUsize| {
+                remaining
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                    .is_ok()
+            };
+            let should_fail = take_one(&self.fail_first_get_body);
+            if should_fail || take_one(&self.truncate_first_get_body) {
+                let mut result = self.inner.get_opts(location, options).await?;
+                let meta = result.meta.clone();
+                let range = result.range.clone();
+                let attributes = std::mem::take(&mut result.attributes);
+                let extensions = std::mem::take(&mut result.extensions);
+                let body = result.bytes().await?;
+                let mut chunks = vec![Ok(body.slice(..body.len() / 2))];
+                if should_fail {
+                    chunks.push(Err(object_store::Error::Generic {
+                        store: "flaky_get_body",
+                        source: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "injected body error",
+                        )),
+                    }));
+                }
+                return Ok(GetResult {
+                    payload: object_store::GetResultPayload::Stream(stream::iter(chunks).boxed()),
+                    meta,
+                    range,
+                    attributes,
+                    extensions,
+                });
+            }
         }
         self.inner.get_opts(location, options).await
     }
@@ -1007,16 +1079,20 @@ impl ObjectStore for FlakyObjectStore {
                 )),
             });
         }
-        if self
-            .fail_first_put_opts
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                if v > 0 {
-                    Some(v - 1)
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+        let matches_suffix = self
+            .fail_put_suffix
+            .is_none_or(|suffix| location.as_ref().ends_with(suffix));
+        if matches_suffix
+            && self
+                .fail_first_put_opts
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    if v > 0 {
+                        Some(v - 1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok()
         {
             // Inject a timeout error wrapped in object_store::Error so retry logic triggers
             return Err(object_store::Error::Generic {

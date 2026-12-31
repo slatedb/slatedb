@@ -1117,8 +1117,11 @@ mod tests {
     ) -> SortedRun {
         let mut ssts = Vec::<SsTableView>::new();
         for _ in 0..n {
-            let mut writer =
-                table_store.table_writer(SsTableId::from(ulid::Ulid::new()), Some(Bytes::new()));
+            let mut writer = table_store.table_writer(
+                SsTableId::from(ulid::Ulid::new()),
+                Some(Bytes::new()),
+                crate::db_state::SstEpoch::Compactor(0),
+            );
             for _ in 0..keys_per_sst {
                 let entry =
                     RowEntry::new_value(key_gen.next().as_ref(), val_gen.next().as_ref(), 0);
