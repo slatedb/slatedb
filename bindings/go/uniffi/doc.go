@@ -69,6 +69,13 @@
 // [DbBuilder.WithWalObjectStore], and [DbBuilder.WithDbCacheDisabled] before
 // calling [DbBuilder.Build].
 //
+// By default, each writer increments the stored epoch. Use
+// [DbBuilder.WithEpochClaim] with [EpochClaimExpectCurrent] to require a
+// specific current epoch. Use [EpochClaimAssignIfGreater] to claim a higher
+// token from an external coordinator. If the claim fails, [DbBuilder.Build]
+// returns [ErrorClosed] with [CloseReasonFenced]. A retry with the default
+// policy can fence the current writer.
+//
 // # Reading Data
 //
 // [Db], [DbReader], and [DbSnapshot] all support point reads and range scans.

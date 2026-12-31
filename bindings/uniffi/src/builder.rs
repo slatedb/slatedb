@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::admin::Admin;
 use crate::block_transformer::{adapt_block_transformer, BlockTransformer};
 use crate::clock::SystemClock;
-use crate::config::{ReaderMode, ReaderOptions, SstBlockSize};
+use crate::config::{EpochClaim, ReaderMode, ReaderOptions, SstBlockSize};
 use crate::db::Db;
 use crate::db_cache::DbCache;
 use crate::db_reader::DbReader;
@@ -53,6 +53,14 @@ impl DbBuilder {
         Arc::new(Self {
             builder: Mutex::new(Some(slatedb::Db::builder(path, object_store.inner.clone()))),
         })
+    }
+
+    /// Set the writer's epoch claim. The default policy increments the stored epoch.
+    /// If the claim fails, `build` returns a closed error with reason `Fenced`.
+    /// A later failure during open can leave a successful claim in place.
+    pub fn with_epoch_claim(&self, epoch_claim: EpochClaim) -> Result<(), Error> {
+        self.update_builder(|builder| builder.with_epoch_claim(epoch_claim.into()))
+            .map_err(Into::into)
     }
 
     /// Applies a [`crate::Settings`] object to the builder.
