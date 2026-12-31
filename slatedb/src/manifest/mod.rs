@@ -718,6 +718,8 @@ impl ManifestCore {
         // Source snapshots do not carry into the clone. Its first snapshot starts
         // at or above the latest persisted sequence, even before a new flush.
         clone.recent_snapshot_min_seq = clone.last_l0_seq;
+        // A drain marker is a signal to the source writer. It has no meaning in a new DB.
+        clone.segments.retain(|segment| !segment.tree.is_empty());
         clone
     }
 
@@ -5375,6 +5377,19 @@ mod tests {
             .collect();
         assert!(parent_external.contains(&l0_sst));
         assert!(parent_external.contains(&sr_sst));
+    }
+
+    #[test]
+    fn test_cloned_drops_drain_marker_segments() {
+        let parent = manifest_with_drain_marker();
+        let clone = Manifest::cloned(
+            &parent,
+            "tmp/parent".into(),
+            Uuid::new_v4(),
+            Arc::new(DbRand::default()),
+        );
+
+        assert_eq!(clone.core.segments, parent.core.segments[..1]);
     }
 
     #[test]
