@@ -673,7 +673,11 @@ impl Db {
     /// Close the database with custom options.
     ///
     pub async fn close_with_options(&self, options: CloseOptions) -> Result<(), crate::Error> {
-        let flush_type = match self.status().close_reason {
+        let close_reason = self.status().close_reason;
+        // Only report a writer cleanup failure if the database was still open. A
+        // database that has already failed keeps returning Ok from close.
+        let was_open = close_reason.is_none();
+        let flush_type = match close_reason {
             // If already closed, don't close again.
             Some(CloseReason::Clean) => return Err(SlateDBError::Closed.into()),
             // If in failed state, allow close, but don't flush since the database
@@ -689,7 +693,7 @@ impl Db {
         // Mark the database as closed before flushing.
         self.inner.status_manager.write_result(Ok(()));
 
-        let result = if let Some(flush_type) = flush_type {
+        let mut result = if let Some(flush_type) = flush_type {
             self.inner
                 .flush(FlushOptions { flush_type }, false)
                 .await
@@ -723,6 +727,14 @@ impl Db {
             .await
         {
             warn!("failed to shutdown writer task [error={:?}]", e);
+        }
+
+        // The writer's cleanup closes the WAL writer. Return that error if nothing
+        // else has failed.
+        if let Err(e) = self.task_executor.cleanup_result(WRITE_BATCH_TASK_NAME) {
+            if was_open && result.is_ok() {
+                result = Err(e.into());
+            }
         }
 
         if let Err(e) = self.inner.table_store.close_cache().await {
