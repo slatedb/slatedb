@@ -145,6 +145,19 @@ impl Db {
     ) -> Result<CheckpointCreateResult, crate::Error> {
         self.begin_checkpoint(scope, options).await?.wait().await
     }
+
+    /// Deletes the checkpoint with the specified ID. Does nothing if the checkpoint does not exist.
+    ///
+    /// Unlike [`Admin::delete_checkpoint`](crate::admin::Admin::delete_checkpoint), this call fails
+    /// if a newer writer opened the database. An old writer cannot delete a checkpoint that the
+    /// newer writer uses.
+    pub async fn delete_checkpoint(&self, id: Uuid) -> Result<(), crate::Error> {
+        self.inner
+            .memtable_flusher()
+            .delete_checkpoint(id)
+            .await
+            .map_err(Into::into)
+    }
 }
 
 #[cfg(test)]
@@ -161,6 +174,7 @@ mod tests {
     use crate::db::Db;
     use crate::db_reader::{DbReader, DbReaderMode};
     use crate::db_state::{SsTableId, SsTableView};
+    use crate::error::{CloseReason, ErrorKind};
     use crate::format::sst::SsTableFormat;
     use crate::iter::RowEntryIterator;
     use crate::manifest::store::ManifestStore;
@@ -506,6 +520,58 @@ mod tests {
             .checkpoints
             .iter()
             .any(|c| c.id == id));
+    }
+
+    #[tokio::test]
+    async fn test_writer_should_delete_checkpoint() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_kv_store");
+        let admin = AdminBuilder::new(path.clone(), object_store.clone()).build();
+        let db = Db::open(path, object_store).await.unwrap();
+        // The writer has not seen this checkpoint in its own manifest.
+        let deleted = admin
+            .create_detached_checkpoint(&CheckpointOptions::default())
+            .await
+            .unwrap();
+        let retained = db
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+
+        db.delete_checkpoint(deleted.id).await.unwrap();
+        db.delete_checkpoint(deleted.id).await.unwrap();
+
+        // A later manifest write does not restore the checkpoint.
+        db.put(b"key", b"value").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        let checkpoints = admin.list_checkpoints(None).await.unwrap();
+        assert!(!checkpoints.iter().any(|c| c.id == deleted.id));
+        assert!(checkpoints.iter().any(|c| c.id == retained.id));
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fenced_writer_should_not_delete_checkpoint() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("/tmp/test_kv_store");
+        let admin = AdminBuilder::new(path.clone(), object_store.clone()).build();
+        let old = Db::open(path.clone(), object_store.clone()).await.unwrap();
+        let checkpoint = old
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        let new = Db::open(path, object_store).await.unwrap();
+
+        let error = old.delete_checkpoint(checkpoint.id).await.unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::Closed(CloseReason::Fenced));
+        let checkpoints = admin.list_checkpoints(None).await.unwrap();
+        assert!(checkpoints.iter().any(|c| c.id == checkpoint.id));
+        new.close().await.unwrap();
     }
 
     #[tokio::test]

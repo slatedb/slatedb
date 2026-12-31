@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{oneshot, watch};
 use ulid::Ulid;
+use uuid::Uuid;
 
 macro_rules! memtable_flush_stat_name {
     ($suffix:expr) => {
@@ -90,6 +91,11 @@ pub(crate) enum TrackerMessage {
     FlushComplete { through_seq: u64 },
     /// Remote manifest changes were merged into local state.
     ManifestRefreshed,
+    /// Delete a checkpoint and signal the caller when complete.
+    DeleteCheckpoint {
+        id: Uuid,
+        sender: oneshot::Sender<Result<(), SlateDBError>>,
+    },
     /// Poll the remote manifest and signal the caller when complete.
     PollManifest {
         sender: oneshot::Sender<Result<(), SlateDBError>>,
@@ -113,6 +119,7 @@ impl std::fmt::Debug for TrackerMessage {
                 write!(f, "FlushComplete(through_seq={through_seq})")
             }
             Self::ManifestRefreshed => write!(f, "ManifestRefreshed"),
+            Self::DeleteCheckpoint { id, .. } => write!(f, "DeleteCheckpoint({id})"),
             Self::PollManifest { .. } => write!(f, "PollManifest"),
         }
     }
@@ -180,6 +187,9 @@ impl MessageHandler<TrackerMessage> for FlushTracker {
             TrackerMessage::ManifestRefreshed => {
                 self.stats.manifest_refresh_count.increment(1);
                 self.reconcile_and_dispatch().await
+            }
+            TrackerMessage::DeleteCheckpoint { id, sender } => {
+                self.manifest_writer.send_delete_checkpoint(id, sender)
             }
             TrackerMessage::PollManifest { sender } => self.manifest_writer.send_poll(sender),
         }
@@ -405,6 +415,9 @@ impl FlushTracker {
                 }
                 TrackerMessage::CheckpointRequest { request, .. } => {
                     request.lifecycle.fail(err.clone());
+                }
+                TrackerMessage::DeleteCheckpoint { sender, .. } => {
+                    let _ = sender.send(Err(err.clone()));
                 }
                 TrackerMessage::PollManifest { sender } => {
                     let _ = sender.send(Err(err.clone()));

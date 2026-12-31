@@ -218,6 +218,25 @@ impl FenceableManifest {
         Ok(checkpoint)
     }
 
+    pub(crate) async fn delete_checkpoint(
+        &mut self,
+        checkpoint_id: Uuid,
+    ) -> Result<(), SlateDBError> {
+        self.maybe_apply_update(|fm| {
+            if fm.object().core.find_checkpoint(checkpoint_id).is_none() {
+                return Ok(None);
+            }
+            let mut dirty = fm.prepare_dirty()?;
+            dirty
+                .value
+                .core
+                .checkpoints
+                .retain(|cp| cp.id != checkpoint_id);
+            Ok(Some(dirty))
+        })
+        .await
+    }
+
     pub(crate) async fn maybe_apply_update<F>(&mut self, mutator: F) -> Result<(), SlateDBError>
     where
         F: Fn(
