@@ -829,6 +829,19 @@ impl MessageHandlerExecutor {
         }
     }
 
+    /// Records `error` as the close result, then cancels all tasks.
+    ///
+    /// The error must come first. Otherwise, the first task to stop records a clean shutdown, and
+    /// the uploader then uploads the memtables in its queue.
+    ///
+    /// ## Arguments
+    ///
+    /// * `error`: The reason to cancel the tasks.
+    pub(crate) fn cancel_all_tasks(&self, error: SlateDBError) {
+        self.closed_result.write_result(Err(error));
+        self.tokens.iter().for_each(|entry| entry.value().cancel());
+    }
+
     /// Waits for a task to complete.
     ///
     /// ## Arguments
@@ -1266,6 +1279,40 @@ mod test {
         monitor.await.unwrap();
         assert!(retained_cleanup.result_reader().read().is_some());
         assert!(closed_result.result_reader().read().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cancel_all_tasks_passes_error_to_cleanup() {
+        let clock = Arc::new(DefaultSystemClock::new());
+        let task_executor =
+            MessageHandlerExecutor::new(Arc::new(WatchableOnceCell::new()), clock.clone());
+        let (_tx, rx) = async_channel::unbounded();
+        let cleanup_called = WatchableOnceCell::new();
+        let handler = TestHandler::new(
+            Arc::new(Mutex::new(Vec::new())),
+            cleanup_called.clone(),
+            clock,
+        );
+        task_executor
+            .add_handler(
+                "test".to_string(),
+                Box::new(handler),
+                rx,
+                &Handle::current(),
+            )
+            .unwrap();
+        let monitor = task_executor.monitor_on(&Handle::current()).unwrap();
+
+        task_executor.cancel_all_tasks(SlateDBError::Fenced);
+
+        timeout(Duration::from_secs(30), monitor)
+            .await
+            .expect("tasks did not stop in time")
+            .unwrap();
+        assert!(matches!(
+            cleanup_called.reader().read(),
+            Some(Err(SlateDBError::Fenced))
+        ));
     }
 
     #[tokio::test]

@@ -867,16 +867,41 @@ impl<P: Into<Path>> DbBuilder<P> {
         )?;
 
         // Monitor background tasks
-        task_executor.monitor_on(&tokio_handle)?;
+        let monitor = task_executor.monitor_on(&tokio_handle)?;
+        let mut open_guard = OpenGuard {
+            task_executor: task_executor.clone(),
+            armed: true,
+        };
 
         // Replay WAL
-        inner.replay_wal(replay_iterator).await?;
+        if let Err(err) = inner.replay_wal(replay_iterator).await {
+            task_executor.cancel_all_tasks(err.clone());
+            // Wait for the tasks to stop, so that they do not change the database after the
+            // caller gets the error.
+            let _ = monitor.await;
+            return Err(err.into());
+        }
+        open_guard.armed = false;
 
         // Create and return the Db instance
         Ok(Db {
             inner,
             task_executor,
         })
+    }
+}
+
+/// Cancels the background tasks when the caller drops [`DbBuilder::build`] during the WAL replay.
+struct OpenGuard {
+    task_executor: Arc<MessageHandlerExecutor>,
+    armed: bool,
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.task_executor.cancel_all_tasks(SlateDBError::Closed);
+        }
     }
 }
 
@@ -2388,15 +2413,16 @@ mod tests {
     use crate::garbage_collector::stats::GC_COUNT;
     use crate::instrumented_object_store::stats::REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT;
     use crate::manifest::store::{ManifestStore, StoredManifest};
-    use crate::test_utils::FlakyObjectStore;
+    use crate::test_utils::{FlakyObjectStore, GatedObjectStore};
     use crate::wal::test_utils::FakeWalWriter;
     use crate::wal::{
         WalError, WalIterator, WalRows, WriterInit, WriterInitResult, WriterManifest,
     };
     use crate::CompactionWorkerBuilder;
+    use futures::TryStreamExt;
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::ObjectStore;
+    use object_store::{ObjectStore, ObjectStoreExt};
     use slatedb_common::clock::DefaultSystemClock;
     use slatedb_common::metrics::{
         lookup_metric, lookup_metric_with_labels, DefaultMetricsRecorder, MetricsRecorderHelper,
@@ -2584,6 +2610,90 @@ mod tests {
 
         assert!(called.load(Ordering::Relaxed));
         db.close().await.expect("failed to close db");
+    }
+
+    fn alive_tasks() -> usize {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    /// Creates a database with one L0 SST and with one row that is only in the WAL.
+    async fn create_db_with_wal_to_replay(
+        path: &str,
+        main_object_store: Arc<dyn ObjectStore>,
+        wal_object_store: Arc<dyn ObjectStore>,
+    ) {
+        use crate::config::{CloseOptions, FlushOptions, FlushType};
+
+        let db = crate::Db::builder(path, main_object_store)
+            .with_wal_object_store(wal_object_store)
+            .build()
+            .await
+            .unwrap();
+        for (key, flush_type) in [(b"k1", FlushType::MemTable), (b"k2", FlushType::Wal)] {
+            db.put(key, b"v").await.unwrap();
+            db.flush_with_options(FlushOptions { flush_type })
+                .await
+                .unwrap();
+        }
+        db.close_with_options(CloseOptions { flush_type: None })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_failed_wal_replay_stops_background_tasks() {
+        let path = "test_failed_wal_replay_stops_background_tasks";
+        let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        create_db_with_wal_to_replay(path, main_store.clone(), wal_store.clone()).await;
+        let manifest_store = ManifestStore::new(&Path::from(path), main_store.clone());
+        let before = manifest_store.read_latest_manifest().await.unwrap();
+
+        // Make the last WAL file unreadable, so that the replay fails.
+        let wal_files: Vec<_> = wal_store.list(None).try_collect().await.unwrap();
+        let last = wal_files.into_iter().map(|file| file.location).max();
+        wal_store.put(&last.unwrap(), "bad".into()).await.unwrap();
+        let result = crate::Db::builder(path, main_store)
+            .with_wal_object_store(wal_store)
+            .build()
+            .await;
+
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::Data));
+        assert_eq!(alive_tasks(), 0);
+        let after = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(after.core().tree, before.core().tree);
+        assert_eq!(
+            after.core().replay_after_wal_id,
+            before.core().replay_after_wal_id
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dropped_open_stops_background_tasks() {
+        let path = "test_dropped_open_stops_background_tasks";
+        let main_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let wal_store = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+        create_db_with_wal_to_replay(path, main_store.clone(), wal_store.clone()).await;
+
+        // Drop the open while the replay waits for a WAL file.
+        wal_store.get_opts_gate.close();
+        let arrivals = wal_store.get_opts_gate.arrivals();
+        tokio::select! {
+            _ = crate::Db::builder(path, main_store)
+                .with_wal_object_store(wal_store.clone())
+                .build() => panic!("the replay did not wait for the WAL file"),
+            _ = wal_store.get_opts_gate.wait_for_arrivals(arrivals + 1) => {}
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while alive_tasks() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} tasks are still alive", alive_tasks()));
     }
 
     #[tokio::test]
