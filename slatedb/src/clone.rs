@@ -1,5 +1,6 @@
 use crate::bytes_range::BytesRange;
 use crate::checkpoint::Checkpoint;
+use crate::comparable_range::ComparableRange;
 use crate::config::CheckpointOptions;
 
 use crate::db::builder::CloneSourceSpec;
@@ -58,6 +59,7 @@ pub(crate) async fn create_clone<P: Into<Path>, R: RangeBounds<Bytes> + Clone>(
     let clone_path = clone_path.into();
 
     validate_clone_source_specs(&clone_sources, &clone_path)?;
+    validate_projection_ranges(&clone_sources, &projection_range)?;
 
     let CreateCloneManifestResult {
         mut clone_manifest,
@@ -450,6 +452,23 @@ fn validate_clone_source_specs<R: RangeBounds<Bytes> + Clone>(
         }
         if !seen_paths.insert(&source.path) {
             return Err(SlateDBError::DuplicatedCloneSourcePath(source.path.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_projection_ranges<R: RangeBounds<Bytes> + Clone>(
+    specs: &[CloneSourceSpec<R>],
+    projection_range: &Option<R>,
+) -> Result<(), SlateDBError> {
+    let source_ranges = specs.iter().filter_map(|s| s.projection_range.as_ref());
+    for range in source_ranges.chain(projection_range) {
+        let bounds = ComparableRange::new(range.start_bound().cloned(), range.end_bound().cloned());
+        if !bounds.is_ordered() {
+            return Err(SlateDBError::InvalidProjection {
+                prefix: Bytes::new(),
+                reason: "range bounds are out of order".into(),
+            });
         }
     }
     Ok(())
@@ -1324,6 +1343,77 @@ mod tests {
         test_utils::assert_ranged_db_scan(&table, .., IterationOrder::Ascending, &mut db_iter)
             .await;
         clone_db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn should_pin_ancestor_when_parent_has_no_final_checkpoint() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let rand = Arc::new(DbRand::default());
+        let clone = |clone_path: &'static str, parent_path: &'static str, checkpoint| {
+            create_clone(
+                clone_path,
+                parent_path,
+                object_store.clone(),
+                object_store.clone(),
+                checkpoint,
+                Arc::new(FailPointRegistry::new()),
+                system_clock.clone(),
+                rand.clone(),
+            )
+        };
+        let load_manifest = |path: &'static str| {
+            StoredManifest::load(
+                Arc::new(ManifestStore::new(&path.into(), object_store.clone())),
+                system_clock.clone(),
+            )
+        };
+
+        let grandparent = Db::open("grandparent", object_store.clone()).await.unwrap();
+        grandparent.put(b"k", b"v").await.unwrap();
+        let source_checkpoint = grandparent
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        grandparent.close().await.unwrap();
+        clone("parent", "grandparent", Some(source_checkpoint.id))
+            .await
+            .unwrap();
+
+        // Leave the source checkpoint as the only pin on the grandparent.
+        let mut parent_manifest = load_manifest("parent").await.unwrap();
+        let mut dirty = parent_manifest.prepare_dirty().unwrap();
+        let final_checkpoint_id = dirty.value.external_dbs[0].final_checkpoint_id.take();
+        assert!(!dirty.value.external_dbs[0].sst_ids.is_empty());
+        parent_manifest.update(dirty).await.unwrap();
+        let mut grandparent_manifest = load_manifest("grandparent").await.unwrap();
+        grandparent_manifest
+            .delete_checkpoint(final_checkpoint_id.unwrap())
+            .await
+            .unwrap();
+
+        clone("clone", "parent", None).await.unwrap();
+        grandparent_manifest.refresh().await.unwrap();
+        grandparent_manifest
+            .delete_checkpoint(source_checkpoint.id)
+            .await
+            .unwrap();
+
+        // The clone has its own pin on the manifest that lists the borrowed SST.
+        let checkpoints = &grandparent_manifest.db_state().checkpoints;
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0].manifest_id, source_checkpoint.manifest_id);
+        assert_eq!(checkpoints[0].expire_time, None);
+        let clone_db = Db::open("clone", object_store.clone()).await.unwrap();
+        assert_eq!(
+            clone_db.get(b"k").await.unwrap(),
+            Some(Bytes::from_static(b"v"))
+        );
+        clone_db.close().await.unwrap();
+
+        // The parent cannot prove that the grandparent still keeps the SST.
+        let err = clone("late_clone", "parent", None).await.unwrap_err();
+        assert!(matches!(err, SlateDBError::CheckpointMissing(id) if id == source_checkpoint.id));
     }
 
     #[tokio::test]
@@ -2386,6 +2476,45 @@ mod tests {
         let mut iter = clone_db.scan(..).await.unwrap();
         assert_eq!(iter.next().await.unwrap(), None);
         clone_db.close().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::reversed_source_range(
+        Some((Bound::Included(Bytes::from("z")), Bound::Included(Bytes::from("a")))),
+        None,
+    )]
+    #[case::equal_keys_in_clone_range(
+        None,
+        Some((Bound::Included(Bytes::from("k")), Bound::Excluded(Bytes::from("k")))),
+    )]
+    #[tokio::test]
+    async fn should_reject_out_of_order_projection_range(
+        #[case] source_range: Option<(Bound<Bytes>, Bound<Bytes>)>,
+        #[case] clone_range: Option<(Bound<Bytes>, Bound<Bytes>)>,
+    ) {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let parent = Db::open("parent", object_store.clone()).await.unwrap();
+        parent.close().await.unwrap();
+        let build_clone = |source_range, clone_range| {
+            let mut source = CloneSourceSpec::new("parent");
+            source.projection_range = source_range;
+            crate::db::builder::CloneBuilder::new("clone".into(), source, object_store.clone())
+                .with_projection_range(clone_range)
+                .build()
+        };
+
+        let result = build_clone(source_range.clone(), clone_range.clone()).await;
+        assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Invalid);
+        let parent_manifest = ManifestStore::new(&"parent".into(), object_store.clone())
+            .read_latest_manifest()
+            .await
+            .unwrap();
+        assert!(parent_manifest.core().checkpoints.is_empty());
+
+        // A retry on an initialized clone does not build the sources again.
+        build_clone(None, None).await.unwrap();
+        let result = build_clone(source_range, clone_range).await;
+        assert_eq!(result.unwrap_err().kind(), crate::ErrorKind::Invalid);
     }
 
     #[tokio::test]

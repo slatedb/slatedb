@@ -2234,7 +2234,8 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
     /// Restrict the clone to segments for which `f` returns `true`. The
     /// unsegmented LSM tree participates as a logical segment with the empty
     /// prefix `b""`, so e.g. `|p| !p.is_empty()` keeps only named segments
-    /// and `|p| p.is_empty()` keeps only the unsegmented tree.
+    /// and `|p| p.is_empty()` keeps only the empty prefix. `f` is not called for
+    /// a tree that holds no SSTs.
     pub fn with_segment_filter<F>(mut self, f: F) -> Self
     where
         F: Fn(&[u8]) -> bool + Send + Sync + 'static,
@@ -2248,7 +2249,8 @@ impl<R: RangeBounds<Bytes> + Clone> CloneBuilder<R> {
     /// fall within `[prefix, prefix++)`; `Unbounded` ends resolve to the
     /// segment edges. The result is intersected with any global
     /// `projection_range`. Empty returned ranges surface as
-    /// `SlateDBError::InvalidProjection`.
+    /// `SlateDBError::InvalidProjection`. `f` is not called for a tree that
+    /// holds no SSTs.
     pub fn with_segment_projection<F, Range>(mut self, f: F) -> Self
     where
         F: Fn(&[u8]) -> Range + Send + Sync + 'static,

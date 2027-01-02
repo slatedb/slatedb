@@ -718,6 +718,8 @@ impl ManifestCore {
         // Source snapshots do not carry into the clone. Its first snapshot starts
         // at or above the latest persisted sequence, even before a new flush.
         clone.recent_snapshot_min_seq = clone.last_l0_seq;
+        // A drain marker is a signal to the source writer. It has no meaning in a new DB.
+        clone.segments.retain(|segment| !segment.tree.is_empty());
         clone
     }
 
@@ -1015,10 +1017,11 @@ impl Manifest {
             clone_external_dbs.push(ExternalDb {
                 path: parent_external_db.path.clone(),
                 // don't depend on the original source_checkpoint: it was supplied by the user and
-                // might have been deleted; use slatedb-generated final checkpoint instead
+                // might have been deleted; use slatedb-generated final checkpoint instead.
+                // Without one, the clone fails if the source_checkpoint is gone.
                 source_checkpoint_id: parent_external_db
                     .final_checkpoint_id
-                    .expect("final_checkpoint_id must be present"),
+                    .unwrap_or(parent_external_db.source_checkpoint_id),
                 final_checkpoint_id: Some(rand.rng().gen_uuid()),
                 sst_ids: parent_external_db.sst_ids.clone(),
             });
@@ -1060,7 +1063,13 @@ impl Manifest {
 
         // The unsegmented tree is treated as a logical segment with empty
         // prefix. Filter+project it through the same path as named segments.
-        match Self::resolve_segment_action(b"", config)? {
+        // It holds no SSTs in a segmented DB, so the closures must not see it.
+        let unsegmented_action = if projected.core.tree.is_empty() {
+            SegmentAction::PassThrough
+        } else {
+            Self::resolve_segment_action(b"", config)?
+        };
+        match unsegmented_action {
             SegmentAction::Drop => projected.core.tree = Arc::new(LsmTreeState::default()),
             SegmentAction::Project(range) => {
                 Self::project_tree_in_place(Arc::make_mut(&mut projected.core.tree), &range, rand)
@@ -1079,6 +1088,9 @@ impl Manifest {
         let segments = std::mem::take(&mut projected.core.segments);
         let mut kept: Vec<Segment> = Vec::with_capacity(segments.len());
         for mut segment in segments {
+            if segment.tree.is_empty() {
+                continue;
+            }
             match Self::resolve_segment_action(&segment.prefix, config)? {
                 SegmentAction::Drop => { /* filtered out */ }
                 SegmentAction::Project(range) => {
@@ -1425,7 +1437,7 @@ impl Manifest {
                     // might have been deleted; use slatedb-generated final checkpoint instead
                     source_checkpoint_id: parent_external_db
                         .final_checkpoint_id
-                        .expect("final_checkpoint_id must be present"),
+                        .unwrap_or(parent_external_db.source_checkpoint_id),
                     final_checkpoint_id: None,
                     sst_ids: parent_external_db.sst_ids.clone(),
                 });
@@ -1661,18 +1673,18 @@ impl Manifest {
     }
 
     pub(crate) fn owned_ssts(&self) -> Vec<SsTableId> {
-        // SST IDs already tracked by the source's own external_dbs
-        let source_external_sst_ids: HashSet<SsTableId> = self
+        // Starts with the SST IDs already tracked by the source's own external_dbs
+        let mut seen: HashSet<SsTableId> = self
             .external_dbs
             .iter()
             .flat_map(|db| db.sst_ids.iter().copied())
             .collect();
         // Owned SSTs = SSTs in any tree (unsegmented + each segment) not
-        // already delegated to an external_db.
+        // already delegated to an external_db. Several views can share one SST.
         self.core
             .all_sst_views()
             .map(|v| v.sst.id)
-            .filter(|id| !source_external_sst_ids.contains(id))
+            .filter(|id| seen.insert(*id))
             .collect()
     }
 
@@ -3513,6 +3525,31 @@ mod tests {
             external_ssts.get(&grandparent_sst),
             Some(&Path::from("/tmp/grandparent"))
         );
+    }
+
+    #[test]
+    fn test_union_falls_back_to_source_checkpoint_without_final_checkpoint() {
+        let source_checkpoint_id = Uuid::new_v4();
+        let (mut m1, borrowed_sst, _) =
+            manifest_with_segment(b"hour=11/", Some("hour"), b"a", BytesRange::from_ref("a"..));
+        m1.external_dbs.push(ExternalDb {
+            path: Path::from("/tmp/grandparent"),
+            source_checkpoint_id,
+            final_checkpoint_id: None,
+            sst_ids: vec![borrowed_sst],
+        });
+        let (m2, _, _) =
+            manifest_with_segment(b"hour=12/", Some("hour"), b"a", BytesRange::from_ref("a"..));
+
+        let union = union_of(vec![m1, m2]).unwrap();
+
+        let grandparent = union
+            .external_dbs
+            .iter()
+            .find(|e| e.path == Path::from("/tmp/grandparent"))
+            .unwrap();
+        assert_eq!(grandparent.source_checkpoint_id, source_checkpoint_id);
+        assert!(grandparent.final_checkpoint_id.is_some());
     }
 
     fn new_checkpoint(id: Uuid) -> Checkpoint {
@@ -5369,6 +5406,41 @@ mod tests {
     }
 
     #[test]
+    fn test_cloned_lists_split_view_sst_once() {
+        let sst_id = SsTableId::from(Ulid::new());
+        let sst = create_sst_view(sst_id, b"a").sst;
+        let views = [BytesRange::from_ref("a".."m"), BytesRange::from_ref("m"..)]
+            .map(|range| SsTableView::new_projected(Ulid::new(), sst.clone(), Some(range)));
+        let mut core = ManifestCore::new();
+        core.tree = Arc::new(LsmTreeState {
+            compacted: vec![SortedRun::new(0, views)],
+            ..LsmTreeState::default()
+        });
+
+        let clone = Manifest::cloned(
+            &Manifest::initial(core),
+            "tmp/parent".into(),
+            Uuid::new_v4(),
+            Arc::new(DbRand::default()),
+        );
+
+        assert_eq!(clone.external_dbs[0].sst_ids, vec![sst_id]);
+    }
+
+    #[test]
+    fn test_cloned_drops_drain_marker_segments() {
+        let parent = manifest_with_drain_marker();
+        let clone = Manifest::cloned(
+            &parent,
+            "tmp/parent".into(),
+            Uuid::new_v4(),
+            Arc::new(DbRand::default()),
+        );
+
+        assert_eq!(clone.core.segments, parent.core.segments[..1]);
+    }
+
+    #[test]
     fn test_projected_drops_segment_when_all_views_filtered_out() {
         // Projection range fully disjoint from the segment's data: the
         // segment drops out, but `segment_extractor_name` is preserved.
@@ -5725,8 +5797,9 @@ mod tests {
     fn test_projected_segment_filter_drops_unsegmented_tree() {
         // Unsegmented DB with data in core.tree. Filter rejects the empty
         // prefix, so core.tree is cleared.
-        let (manifest, _, _) =
+        let (mut manifest, _, _) =
             manifest_with_segment(b"", None, b"a", BytesRange::from_ref("a".."z"));
+        manifest.core.tree = manifest.core.segments.remove(0).tree;
         let filter: SegmentFilterFn = Arc::new(|p: &[u8]| !p.is_empty());
         let config = ProjectionConfig {
             global_range: None,
@@ -5736,6 +5809,34 @@ mod tests {
         let projected = Manifest::projected(&manifest, &config, &DbRand::new(42)).unwrap();
         assert!(projected.core.tree.l0.is_empty());
         assert!(projected.core.tree.compacted.is_empty());
+    }
+
+    /// `hour=11/` holds data. `hour=99/` is a drain marker.
+    fn manifest_with_drain_marker() -> Manifest {
+        let mut manifest = manifest_with_full_segments("hour", &[b"hour=11/"]);
+        manifest.core.segments.push(Segment {
+            prefix: Bytes::from_static(b"hour=99/"),
+            tree: Arc::new(LsmTreeState {
+                last_compacted_l0_sst_view_id: Some(Ulid::new()),
+                ..LsmTreeState::default()
+            }),
+        });
+        manifest
+    }
+
+    #[test]
+    fn test_projected_skips_trees_without_ssts() {
+        let manifest = manifest_with_drain_marker();
+        let filter: SegmentFilterFn = Arc::new(|prefix: &[u8]| {
+            assert_eq!(prefix, b"hour=11/");
+            true
+        });
+        let config = ProjectionConfig {
+            segment_filter: Some(filter),
+            ..ProjectionConfig::default()
+        };
+        let projected = Manifest::projected(&manifest, &config, &DbRand::new(42)).unwrap();
+        assert_eq!(projected.core.segments, manifest.core.segments[..1]);
     }
 
     #[test]
