@@ -75,6 +75,7 @@ use crate::compaction_filter::CompactionFilterSupplier;
 use crate::compaction_worker::CompactionWorkerHandler;
 use crate::compactions_store::{CompactionsStore, StoredCompactions};
 use crate::compactor::stats::CompactionStats;
+use crate::compactor_state::log_submitted_compaction;
 use crate::compactor_state_protocols::CompactorStateWriter;
 use crate::config::CompactorOptions;
 use crate::db_state::{SortedRun, SsTableId, SsTableView};
@@ -88,7 +89,7 @@ use crate::manifest::{LsmTreeState, ManifestCore};
 use crate::merge_operator::MergeOperatorType;
 use crate::paths::PathResolver;
 use crate::tablestore::{TableStore, TableStoreKind};
-use crate::utils::{format_bytes_si, IdGenerator};
+use crate::utils::format_bytes_si;
 use object_store::path::Path;
 use object_store::ObjectStore;
 use slatedb_common::clock::SystemClock;
@@ -132,6 +133,11 @@ pub trait CompactionSchedulerSupplier: Send + Sync {
 /// validates and submits to the executor.
 pub trait CompactionScheduler: Send + Sync {
     /// Proposes compaction specs for the current state.
+    ///
+    /// The coordinator skips this call when the number of running jobs is at least
+    /// [`CompactorOptions::max_concurrent_compactions`]. A proposal can lose capacity or conflict
+    /// with a concurrent submission. Propose it again if it still applies.
+    /// List all L0 sources before sorted runs.
     ///
     /// ## Arguments
     /// - `state`: Process-local view of the DB's manifest and compactions.
@@ -526,64 +532,57 @@ impl Compactor {
 
     /// Persist a [`CompactionSpec`] as a new [`Compaction`] in the compactions store.
     ///
-    /// ## Returns
-    /// - `Ok(Ulid)` with the submitted compaction id.
-    /// - `SlateDBError::InvalidDBState` if the compactions file does not exist or another
-    ///   compaction already uses the generated id.
-    /// - `SlateDBError::InvalidCompaction` if an L0 source follows a sorted run or the segment
-    ///   already has an active drain compaction.
-    /// - `SlateDBError::InvalidClockTick` if the generated id's timestamp is older than the
-    ///   newest stored compaction's. This happens with clock skew, or when a concurrent submit
-    ///   with a newer id wins the write. The id is never regenerated; callers may retry.
-    /// - `SlateDBError` if the compaction could not be persisted.
+    /// Returns the submitted job once its write is confirmed.
+    /// Rejects an L0 source after a sorted run and a second active drain on the same segment.
     pub(crate) async fn submit(
         spec: CompactionSpec,
         compactions_store: Arc<CompactionsStore>,
         rand: Arc<DbRand>,
         system_clock: Arc<dyn SystemClock>,
-    ) -> Result<Ulid, Error> {
+    ) -> Result<Compaction, Error> {
         if !spec.has_valid_source_order() {
-            return Err(Error::from(SlateDBError::InvalidCompaction));
+            return Err(SlateDBError::InvalidCompaction.into());
         }
-        let compaction_id = rand.rng().gen_ulid(system_clock.as_ref());
-        let compaction = Compaction::new(compaction_id, spec);
-        let mut stored_compactions =
-            match StoredCompactions::try_load(compactions_store.clone()).await? {
-                Some(stored) => stored,
-                None => return Err(Error::from(SlateDBError::InvalidDBState)),
-            };
+        let mut stored = StoredCompactions::try_load(compactions_store.clone())
+            .await?
+            .ok_or(SlateDBError::InvalidDBState)?;
+        let submitted = loop {
+            let mut dirty = stored.prepare_dirty()?;
+            if spec.is_drain() && spec.conflicting_job(dirty.value.iter_active()).is_some() {
+                return Err(SlateDBError::InvalidCompaction.into());
+            }
+            let version = dirty.id.next();
+            let id = dirty.value.new_job_id(&rand, system_clock.as_ref(), None)?;
+            let job = Compaction::new(id, spec.clone());
+            dirty.value.insert(job.clone());
+            match stored.update(dirty).await {
+                Ok(()) => break job,
+                Err(err) if err.is_sequenced_write_conflict() => (),
+                Err(err) => return Err(err.into()),
+            }
 
-        let mut write_attempted = false;
-        // Retries keep `compaction_id`, so a lost write is never submitted twice under two ids.
-        loop {
-            // Succeed if our retried write persisted; reject an ID collision.
-            if let Some(existing) = stored_compactions.compactions().get(&compaction_id) {
-                if write_attempted && existing.spec() == compaction.spec() {
-                    return Ok(compaction_id);
+            let latest = stored.refresh().await?;
+            if let Some(saved) = latest.get(&id).filter(|saved| saved.spec() == &spec) {
+                break saved.clone();
+            }
+            // Only a higher finished ID can displace this job from the latest version.
+            if latest.last_finished_id().is_some_and(|last| last > id) {
+                let attempted = compactions_store
+                    .try_read_unfenced_compactions(version)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "compaction submission outcome is unknown: job {id}, version {}",
+                            version.id()
+                        ))
+                    })?;
+                if attempted.get(&id) == Some(&job) {
+                    break job;
                 }
-                return Err(Error::from(SlateDBError::InvalidDBState));
             }
-            let mut dirty = stored_compactions.prepare_dirty()?;
-            // Reject a drain compaction if another active drain targets the same segment.
-            if compaction.spec().is_drain()
-                && dirty.value.iter_active().any(|c| {
-                    c.id() != compaction_id
-                        && c.spec().is_drain()
-                        && c.spec().segment() == compaction.spec().segment()
-                })
-            {
-                return Err(Error::from(SlateDBError::InvalidCompaction));
-            }
-            dirty.value.insert(compaction.clone());
-            write_attempted = true;
-            match stored_compactions.update(dirty).await {
-                Ok(()) => return Ok(compaction_id),
-                Err(err) if err.is_sequenced_write_conflict() => {
-                    stored_compactions.refresh().await?;
-                }
-                Err(err) => return Err(Error::from(err)),
-            }
-        }
+        };
+        log_submitted_compaction(submitted.id(), submitted.spec(), system_clock.as_ref());
+        Ok(submitted)
     }
 }
 
@@ -1199,14 +1198,9 @@ impl CompactorEventHandler {
         other_inputs_removed && output_matches
     }
 
-    /// Validates a Submitted compaction against the current manifest before starting it.
+    /// Validates a submitted job before promotion and a compacted job before its manifest commit.
     ///
-    /// Runs when a Submitted compaction is accepted and when a Compacted entry is
-    /// committed, so this is the canonical gate for compaction-against-current-state
-    /// validity. Destination collisions are checked for Submitted specs here as
-    /// well as in [`CompactorState::add_compaction`], because
-    /// `Admin::submit_compaction` bypasses `add_compaction`. Concurrent drains on
-    /// the same segment are still enforced only by `add_compaction`.
+    /// Scheduler proposals also pass admission checks before persistence.
     ///
     /// Invariants checked:
     /// - Compaction has sources
@@ -1216,10 +1210,10 @@ impl CompactorEventHandler {
     /// - All sources exist in the target segment's tree
     /// - L0-only tiered compactions have a destination > highest SR id in their segment
     /// - A tiered destination does not overwrite a committed SR in any tree unless the SR is among sources
-    /// - Submitted tiered compactions do not reuse a destination claimed by an active job
+    /// - Submitted jobs do not conflict with jobs that already have a claim
     /// - Drain L0 sources cover every L0 at or below the newest drained L0 in the target tree
     /// - At most one L0 compaction is Running per segment
-    /// - Scheduler-specific policy via [`CompactionScheduler::validate_compaction`]
+    /// - Scheduler-specific policy via [`CompactionScheduler::validate`]
     fn validate_compaction(&self, compaction: &Compaction) -> Result<(), SlateDBError> {
         let spec = compaction.spec();
         // Validate compaction sources exist
@@ -1304,18 +1298,21 @@ impl CompactorEventHandler {
         }
 
         Self::validate_destination_overwrite(spec, db_state)?;
-        // Admin specs skip `add_compaction`, so re-check destination claims here.
-        // Ignore Submitted entries (including this one), or two Submitted duplicates
-        // would reject each other; the first one to become Scheduled wins.
+        // Keep worker claims through the manifest commit. Ignore unvalidated jobs
+        // so two Submitted entries do not reject each other.
         if compaction.status() == CompactionStatus::Submitted {
-            if let Some(dst) = spec.destination() {
-                let claimed = self
-                    .state()
-                    .has_destination_claim(dst, |s| s != CompactionStatus::Submitted);
-                if claimed {
-                    warn!("compaction destination already claimed: {:?}", dst);
-                    return Err(SlateDBError::InvalidCompaction);
-                }
+            let claimed = self
+                .state()
+                .active_compactions()
+                .filter(|job| job.status() != CompactionStatus::Submitted);
+            if let Some(other) = spec.conflicting_job(claimed) {
+                warn!(
+                    "compaction conflicts with an active job [id={}, active_id={}, spec={}]",
+                    compaction.id(),
+                    other.id(),
+                    spec
+                );
+                return Err(SlateDBError::InvalidCompaction);
             }
         }
         Self::validate_drain_watermark_advance(spec, tree)?;
@@ -1425,24 +1422,11 @@ impl CompactorEventHandler {
         Ok(())
     }
 
-    /// Requests new compactions from the scheduler, validates them, and adds them to the
-    /// state up to the the max concurrency limit. This method does not actually start
-    /// the compactions; they become claimable in
-    /// [`CompactorEventHandler::maybe_validate_submitted_compactions`].
-    ///
-    /// The capacity subtraction saturates because the running count can exceed
-    /// the limit. An operator can lower `max_concurrent_compactions` and restart
-    /// while jobs run: restart leaves `Running` entries alone, and
-    /// `reclaim_stale_workers` only reclaims the ones whose worker stopped
-    /// heartbeating. A scheduling tick must not panic on that state.
+    /// Ask the scheduler for work only when a worker slot is available.
+    /// The writer checks capacity again on each attempt to store the proposals.
     async fn maybe_schedule_compactions(&mut self) -> Result<(), SlateDBError> {
         let running_compaction_count = self.running_compaction_count();
-        let available_capacity = self
-            .options
-            .max_concurrent_compactions
-            .saturating_sub(running_compaction_count);
-
-        if available_capacity == 0 {
+        if running_compaction_count >= self.options.max_concurrent_compactions {
             debug!(
                 "skipping compaction scheduling since at capacity [running_compactions={}, max_concurrent_compactions={}]",
                 running_compaction_count,
@@ -1451,28 +1435,18 @@ impl CompactorEventHandler {
             return Ok(());
         }
 
-        let mut specs = self.scheduler.propose(&self.state().into());
-
-        // Add new compactions up to the max concurrency limit
-        let num_specs_added = specs
-            .drain(..available_capacity.min(specs.len()))
-            .map(|spec| -> Result<(), SlateDBError> {
-                let compaction_id = self.rand.rng().gen_ulid(self.system_clock.as_ref());
-                debug!(
-                    "scheduling new compaction [spec={:?}, id={}]",
-                    spec, compaction_id
-                );
-                self.state_mut()
-                    .add_compaction(Compaction::new(compaction_id, spec))?;
-                Ok(())
-            })
-            .count();
-
-        // Save newly added compactions
-        if num_specs_added > 0 {
-            self.state_writer.write_compactions_safely().await?;
+        let specs = self.scheduler.propose(&self.state().into());
+        if specs.is_empty() {
+            return Ok(());
         }
-
+        let clock = self.system_clock.as_ref();
+        let submitted = self
+            .state_writer
+            .write_new_compactions(&specs, self.options.max_concurrent_compactions, clock)
+            .await?;
+        for (id, spec) in submitted {
+            log_submitted_compaction(id, spec, clock);
+        }
         Ok(())
     }
 
@@ -4532,7 +4506,7 @@ mod tests {
         .unwrap();
 
         let spec = CompactionSpec::new(vec![SourceId::SortedRun(0)], 0);
-        let compaction_id = Compactor::submit(
+        let submitted = Compactor::submit(
             spec.clone(),
             compactions_store.clone(),
             Arc::new(DbRand::default()),
@@ -4544,11 +4518,144 @@ mod tests {
         let compactions = compactions_store.read_latest_compactions().await.unwrap();
         let stored = compactions
             .compactions
-            .get(&compaction_id)
+            .get(&submitted.id())
             .expect("missing submitted compaction");
 
+        assert_eq!(stored, &submitted);
         assert_eq!(stored.spec(), &spec);
         assert_eq!(stored.status(), CompactionStatus::Submitted);
+    }
+
+    #[rstest]
+    #[case::acknowledged_write(true, false)]
+    #[case::committed_conflict(false, false)]
+    #[case::fenced_version(false, true)]
+    #[tokio::test]
+    async fn test_submit_after_job_pruned(#[case] use_admin: bool, #[case] fence_version: bool) {
+        let os = Arc::new(FlakyObjectStore::new(Arc::new(InMemory::new()), 0));
+        let (_, store, _) = build_test_stores(os.clone());
+        let mut other = StoredCompactions::create(store.clone(), 0).await.unwrap();
+        let admin = crate::admin::Admin::builder(PATH, os.clone()).build();
+        let spec = CompactionSpec::drain_segment(
+            Bytes::from_static(b"a/"),
+            vec![SourceId::SstView(Ulid::new()), SourceId::SortedRun(0)],
+        );
+        os.committed_put_gate.close();
+        os.arm_put_succeeds_but_returns_already_exists_once();
+
+        let submit = async {
+            if use_admin {
+                admin.submit_compaction(spec.clone()).await
+            } else {
+                // Bypass the object store's receipt check to deliver the conflict to submit.
+                Compactor::submit(
+                    spec.clone(),
+                    store.clone(),
+                    Arc::new(DbRand::default()),
+                    Arc::new(DefaultSystemClock::new()),
+                )
+                .await
+            }
+        };
+        let (result, original) = tokio::join!(submit, async {
+            os.committed_put_gate.wait_for_arrivals(1).await;
+            other.refresh().await.unwrap();
+            let original = other.compactions().iter().next().unwrap().clone();
+            let version = other.id();
+            let mut dirty = other.prepare_dirty().unwrap();
+            let newer = Ulid::from_parts(original.id().timestamp_ms() + 1, 0);
+            dirty.value.insert(Compaction::new(newer, spec.clone()));
+            for job in dirty.value.iter_mut() {
+                job.set_status(CompactionStatus::Failed);
+            }
+            dirty.value.retain_active_and_last_finished();
+            other.update(dirty).await.unwrap();
+            if fence_version {
+                store.advance_boundary(version).await.unwrap();
+            }
+            os.committed_put_gate.release();
+            original
+        });
+
+        if fence_version {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("outcome is unknown"));
+            assert!(error.contains(&original.id().to_string()));
+        } else {
+            assert_eq!(result.unwrap(), original);
+        }
+        assert_eq!(
+            store.read_latest_compactions().await.unwrap().id,
+            other.id()
+        );
+    }
+
+    async fn submit_run(store: Arc<dyn ObjectStore>, seed: u64, time: i64, dst: u32) -> Compaction {
+        crate::admin::Admin::builder(PATH, store)
+            .with_seed(seed)
+            .with_system_clock(Arc::new(MockSystemClock::with_time(time)))
+            .build()
+            .submit_compaction(single_run_spec(dst))
+            .await
+            .unwrap()
+    }
+
+    fn single_run_spec(dst: u32) -> CompactionSpec {
+        CompactionSpec::new(vec![SourceId::SortedRun(dst)], dst)
+    }
+
+    #[rstest]
+    #[case::same_seed([42, 42], [5000, 5000], [1, 2])]
+    #[case::same_spec_behind_stored_job([1, 2], [1000, 1000], [1, 1])]
+    #[case::same_seed_and_spec_behind_stored_job([42, 42], [1000, 1001], [1, 1])]
+    #[tokio::test]
+    async fn test_submit_keeps_racing_jobs_distinct(
+        #[case] seeds: [u64; 2],
+        #[case] times: [i64; 2],
+        #[case] dsts: [u32; 2],
+    ) {
+        let os = Arc::new(InMemory::new());
+        let (_, store, _) = build_test_stores(os.clone());
+        StoredCompactions::create(store.clone(), 0).await.unwrap();
+        let gated = Arc::new(GatedObjectStore::new(os.clone()));
+        submit_run(os.clone(), 0, 4000, 0).await;
+
+        gated.put_opts_gate.close();
+        let stalled = submit_run(gated.clone(), seeds[1], times[1], dsts[1]);
+        let (retried, winner) = tokio::join!(stalled, async {
+            gated.put_opts_gate.wait_for_arrivals(1).await;
+            let job = submit_run(os, seeds[0], times[0], dsts[0]).await;
+            gated.put_opts_gate.release();
+            job
+        });
+        let latest = store.read_latest_compactions().await.unwrap();
+        assert!(retried.id() > winner.id());
+        for (job, dst) in [(winner, dsts[0]), (retried, dsts[1])] {
+            assert_eq!(job.spec(), &single_run_spec(dst));
+            assert_eq!(latest.compactions.get(&job.id()), Some(&job));
+        }
+        assert_eq!(latest.compactions.iter().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_submit_does_not_reuse_a_pruned_job_id() {
+        let os = Arc::new(InMemory::new());
+        let (_, store, _) = build_test_stores(os.clone());
+        let mut stored = StoredCompactions::create(store.clone(), 0).await.unwrap();
+        let first = submit_run(os.clone(), 42, 4000, 1).await;
+        let second = submit_run(os.clone(), 43, 1000, 2).await;
+        stored.refresh().await.unwrap();
+        let mut dirty = stored.prepare_dirty().unwrap();
+        for job in dirty.value.iter_mut() {
+            job.set_status(CompactionStatus::Failed);
+        }
+        dirty.value.retain_active_and_last_finished();
+        stored.update(dirty).await.unwrap();
+
+        // The first client's seed draws the same random bits again.
+        let third = submit_run(os, 42, 2000, 3).await;
+        assert!(first.id() < second.id() && second.id() < third.id());
+        assert!(stored.refresh().await.unwrap().get(&first.id()).is_none());
     }
 
     #[tokio::test]
@@ -4561,7 +4668,7 @@ mod tests {
             &Path::from(PATH),
             Arc::clone(&raw_os),
         ));
-        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let system_clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1000));
 
         StoredManifest::create_new_db(
             manifest_store.clone(),
@@ -4618,11 +4725,14 @@ mod tests {
         assert_eq!(external.id(), start_id + 1);
 
         // A second external write leaves a live latest version above the future boundary,
-        // so the stale writer can make progress after refreshing.
-        external
-            .update(external.prepare_dirty().unwrap())
-            .await
-            .unwrap();
+        // so the stale writer can make progress after refreshing. It stores a job with a
+        // newer id than the submit clock can produce.
+        let external_job_id = Ulid::from_parts(2000, 0);
+        let mut dirty = external.prepare_dirty().unwrap();
+        dirty
+            .value
+            .insert(Compaction::new(external_job_id, spec.clone()));
+        external.update(dirty).await.unwrap();
         assert_eq!(external.id(), start_id + 2);
 
         // GC fences and removes the stale writer's next id, but preserves the live latest
@@ -4645,7 +4755,7 @@ mod tests {
         gated_os.put_opts_gate.release();
 
         // Submit should refresh to the live newer version and retry at the next safe id.
-        let compaction_id = submit_task.await.unwrap().unwrap();
+        let compaction_id = submit_task.await.unwrap().unwrap().id();
 
         let compactions = compactions_store.read_latest_compactions().await.unwrap();
         let stored = compactions
@@ -4656,6 +4766,7 @@ mod tests {
         assert_eq!(compactions.id, start_id + 3);
         assert_eq!(stored.spec(), &spec);
         assert_eq!(stored.status(), CompactionStatus::Submitted);
+        assert!(compaction_id.timestamp_ms() >= external_job_id.timestamp_ms());
     }
 
     #[rstest]
@@ -4714,7 +4825,7 @@ mod tests {
                 1,
             )
         };
-        let compaction_id = Compactor::submit(
+        let submitted = Compactor::submit(
             spec.clone(),
             flaky_compactions_store,
             Arc::new(DbRand::default()),
@@ -4729,7 +4840,7 @@ mod tests {
             .unwrap();
         let stored = latest
             .compactions
-            .get(&compaction_id)
+            .get(&submitted.id())
             .expect("missing submitted compaction");
 
         assert_eq!(flaky_os.put_attempts(), 1);
@@ -4792,7 +4903,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_submit_returns_error_when_existing_id_has_different_spec() {
+    async fn test_submit_allocates_new_id_when_seed_and_clock_match() {
         let os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (manifest_store, compactions_store, _table_store) = build_test_stores(os);
         let system_clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::new());
@@ -4816,7 +4927,7 @@ mod tests {
 
         let seed = 42;
         let first_spec = CompactionSpec::new(vec![SourceId::SortedRun(1)], 1);
-        let compaction_id = Compactor::submit(
+        let submitted = Compactor::submit(
             first_spec.clone(),
             compactions_store.clone(),
             Arc::new(DbRand::new(seed)),
@@ -4826,22 +4937,26 @@ mod tests {
         .unwrap();
 
         let second_spec = CompactionSpec::new(vec![SourceId::SortedRun(2)], 2);
-        let err = Compactor::submit(
-            second_spec,
+        let second = Compactor::submit(
+            second_spec.clone(),
             compactions_store.clone(),
             Arc::new(DbRand::new(seed)),
             system_clock,
         )
         .await
-        .unwrap_err();
+        .unwrap();
 
-        assert_eq!(err.kind(), crate::ErrorKind::Data);
+        assert!(second.id() > submitted.id());
         let latest = compactions_store.read_latest_compactions().await.unwrap();
         let stored = latest
             .compactions
-            .get(&compaction_id)
+            .get(&submitted.id())
             .expect("missing original compaction");
         assert_eq!(stored.spec(), &first_spec);
+        assert_eq!(
+            latest.compactions.get(&second.id()).unwrap().spec(),
+            &second_spec
+        );
     }
 
     #[tokio::test]
@@ -4933,7 +5048,8 @@ mod tests {
             system_clock.clone(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .id();
 
         let compactions = compactions_store.read_latest_compactions().await.unwrap();
         let stored = compactions
@@ -5381,6 +5497,7 @@ mod tests {
     }
 
     struct CompactorEventHandlerTestFixture {
+        object_store: Arc<InMemory>,
         manifest: StoredManifest,
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
@@ -5451,6 +5568,7 @@ mod tests {
                 .await
                 .unwrap();
             Self {
+                object_store: os,
                 manifest,
                 manifest_store,
                 compactions_store,
@@ -5522,6 +5640,7 @@ mod tests {
                 .await
                 .unwrap();
             Self {
+                object_store: os,
                 manifest,
                 manifest_store,
                 compactions_store,
@@ -5907,6 +6026,86 @@ mod tests {
             .collect()
     }
 
+    #[rstest]
+    #[case::scheduled(false)]
+    #[case::awaiting_commit(true)]
+    #[tokio::test]
+    async fn test_overlapping_compactions_preserve_all_keys(#[case] worker_finished: bool) {
+        use SourceId::SortedRun;
+
+        let mut fixture = CompactorEventHandlerTestFixture::new().await;
+        Arc::make_mut(&mut fixture.handler.options).max_concurrent_compactions = 2;
+        for id in 1..=4u8 {
+            fixture.db.put(&[id], &[id]).await.unwrap();
+            fixture
+                .db
+                .flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                })
+                .await
+                .unwrap();
+            let l0 = fixture.latest_db_state().await.tree.l0[0].id;
+            fixture
+                .scheduler
+                .inject_compaction(CompactionSpec::new(vec![SourceId::SstView(l0)], id.into()));
+            fixture.handler.handle_ticker().await.unwrap();
+            fixture.simulate_worker_completes().await;
+            fixture.handler.handle_ticker().await.unwrap();
+        }
+
+        let coordinator = CompactionSpec::new(vec![SortedRun(4), SortedRun(3)], 3);
+        let admin_spec = CompactionSpec::new(vec![SortedRun(3), SortedRun(2), SortedRun(1)], 1);
+        let admin = crate::admin::Admin::builder(PATH, fixture.object_store.clone()).build();
+        fixture.scheduler.inject_compaction(coordinator);
+        fixture.handler.handle_ticker().await.unwrap();
+        if worker_finished {
+            fixture.simulate_worker_completes().await;
+        }
+        let submitted = admin.submit_compaction(admin_spec).await.unwrap();
+        let handler = &mut fixture.handler;
+        handler.state_writer.refresh().await.unwrap();
+        handler
+            .maybe_validate_submitted_compactions()
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_with_status(&fixture, CompactionStatus::Failed),
+            [submitted.id()]
+        );
+        fixture.simulate_worker_completes().await;
+        fixture.handler.handle_ticker().await.unwrap();
+        assert_eq!(fixture.latest_db_state().await.tree.compacted[0].id, 3);
+        let reader = crate::DbReader::builder(PATH, fixture.object_store.clone())
+            .build()
+            .await
+            .unwrap();
+        for id in 1..=4u8 {
+            assert_eq!(
+                reader.get(&[id]).await.unwrap(),
+                Some(Bytes::copy_from_slice(&[id]))
+            );
+        }
+        reader.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_scheduler_reserves_slots_only_for_worker_jobs() {
+        let mut fixture = CompactorEventHandlerTestFixture::new().await;
+        let drain = |prefix| {
+            CompactionSpec::drain_segment(Bytes::from_static(prefix), vec![SourceId::SortedRun(3)])
+        };
+        fixture.scheduler.inject_compaction(drain(b"a/"));
+        fixture.handler.maybe_schedule_compactions().await.unwrap();
+        let tiered = single_run_spec(1);
+        fixture.scheduler.inject_compaction(drain(b"b/"));
+        fixture.scheduler.inject_compaction(tiered.clone());
+        fixture.handler.maybe_schedule_compactions().await.unwrap();
+        let jobs = fixture.handler.state().active_compactions();
+        assert!(jobs
+            .map(Compaction::spec)
+            .eq([&drain(b"a/"), &drain(b"b/"), &tiered]));
+    }
+
     /// Externally submitted compactions must respect `max_concurrent_compactions`.
     /// The coordinator owns this decision: a worker claims any `Scheduled` entry
     /// without asking, so promotion is the only place the limit can apply.
@@ -5998,7 +6197,10 @@ mod tests {
                 > fixture.handler.options.max_concurrent_compactions
         );
 
+        let proposal = single_run_spec(3);
+        fixture.scheduler.inject_compaction(proposal.clone());
         fixture.handler.maybe_schedule_compactions().await.unwrap();
+        assert_eq!(fixture.scheduler.inner.lock().compaction, vec![proposal]);
     }
 
     /// A drain spec must complete even when the limit is full. Drain specs change
@@ -6075,6 +6277,68 @@ mod tests {
             CompactionStatus::Completed,
             "a drain spec must not be held back by the concurrency limit"
         );
+    }
+
+    #[rstest]
+    #[case::running(CompactionStatus::Running)]
+    #[case::scheduled(CompactionStatus::Scheduled)]
+    #[case::same_batch(CompactionStatus::Submitted)]
+    #[tokio::test]
+    async fn test_drain_releases_slot_for_job_with_retired_inputs(
+        #[case] status: CompactionStatus,
+    ) {
+        use crate::manifest::{LsmTreeState, Segment};
+
+        let mut fixture = CompactorEventHandlerTestFixture::new().await;
+        let prefix = Bytes::from_static(b"seg/");
+        let l0 = SsTableView::identity(fake_output_sst());
+        let l0_id = l0.id;
+        let run = SortedRun::new(1, [SsTableView::identity(fake_output_sst())]);
+        let mut manifest = fixture.manifest.prepare_dirty().unwrap();
+        manifest.value.core.segments = vec![Segment {
+            prefix: prefix.clone(),
+            tree: Arc::new(LsmTreeState {
+                l0: VecDeque::from([l0]),
+                compacted: vec![run],
+                ..Default::default()
+            }),
+        }];
+        *fixture.handler.state_mut().manifest_mut_for_test() = manifest.clone();
+        fixture.manifest.update(manifest).await.unwrap();
+        let worker = CompactionSpec::for_segment(prefix.clone(), vec![SourceId::SortedRun(1)], 1);
+        let drain = CompactionSpec::drain_segment(
+            prefix.clone(),
+            vec![SourceId::SstView(l0_id), SourceId::SortedRun(1)],
+        );
+        fixture.scheduler.inject_compaction(worker);
+        fixture.scheduler.inject_compaction(drain);
+        fixture.handler.maybe_schedule_compactions().await.unwrap();
+        let [worker_id, drain_id]: [Ulid; 2] =
+            ids_with_status(&fixture, CompactionStatus::Submitted)
+                .try_into()
+                .unwrap();
+        let handler = &mut fixture.handler;
+        handler
+            .state_mut()
+            .update_compaction(&worker_id, |job| job.set_status(status));
+        handler
+            .maybe_validate_submitted_compactions()
+            .await
+            .unwrap();
+
+        let persisted = fixture
+            .compactions_store
+            .read_latest_compactions()
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted.compactions.get(&drain_id).unwrap().status(),
+            CompactionStatus::Completed
+        );
+        assert!(persisted.compactions.iter_active().next().is_none());
+        let manifest = fixture.latest_db_state().await;
+        let tree = manifest.tree_for_segment(&prefix).unwrap();
+        assert!(tree.compacted.is_empty() && tree.l0.is_empty());
     }
 
     #[tokio::test]
