@@ -15,6 +15,7 @@
 //! - [`MetricsRecorderHelper`] provides a builder API with level filtering
 //!   for internal metric registration.
 
+use crate::clock::SystemClock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +30,11 @@ pub const LATENCY_BOUNDARIES: &[f64] = &[
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// Boundaries in seconds for backpressure waits and L0 stalls.
+pub const STALL_DURATION_BOUNDARIES: &[f64] = &[
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+
 /// Standard histogram boundaries for size metrics (in bytes).
 /// Powers of two from 128B to 4MB, tailored for storage engine I/O sizes.
 pub const SIZE_BOUNDARIES: &[f64] = &[
@@ -38,6 +44,41 @@ pub const SIZE_BOUNDARIES: &[f64] = &[
 // ---------------------------------------------------------------------------
 // Core traits
 // ---------------------------------------------------------------------------
+
+/// Records elapsed seconds on drop unless the caller disarms the timer.
+pub struct HistogramTimer {
+    armed: bool,
+    clock: Arc<dyn SystemClock>,
+    start: chrono::DateTime<chrono::Utc>,
+    histogram: Arc<dyn HistogramFn>,
+}
+
+impl HistogramTimer {
+    /// Start measuring elapsed time with the supplied clock.
+    pub fn start(clock: &Arc<dyn SystemClock>, histogram: &Arc<dyn HistogramFn>) -> Self {
+        Self {
+            armed: true,
+            clock: clock.clone(),
+            start: clock.now(),
+            histogram: histogram.clone(),
+        }
+    }
+
+    /// Discard an incomplete measurement.
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HistogramTimer {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let elapsed = (self.clock.now() - self.start).to_std().unwrap_or_default();
+        self.histogram.record(elapsed.as_secs_f64());
+    }
+}
 
 /// User-implemented trait to bridge metrics to an observability system
 /// (Prometheus, OTLP, etc.). If not provided, SlateDB uses

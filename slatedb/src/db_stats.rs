@@ -1,4 +1,6 @@
-use slatedb_common::metrics::{CounterFn, GaugeFn, MetricsRecorderHelper};
+use slatedb_common::metrics::{
+    CounterFn, GaugeFn, HistogramFn, MetricsRecorderHelper, STALL_DURATION_BOUNDARIES,
+};
 use std::sync::Arc;
 
 pub use crate::merge_operator::MERGE_OPERATOR_OPERANDS;
@@ -18,6 +20,9 @@ pub const REQUEST_COUNT: &str = db_stat_name!("request_count");
 pub const WRITE_OPS: &str = db_stat_name!("write_ops");
 pub const WRITE_BATCH_COUNT: &str = db_stat_name!("write_batch_count");
 pub const BACKPRESSURE_COUNT: &str = db_stat_name!("backpressure_count");
+pub const BACKPRESSURE_WAIT_SECONDS: &str = db_stat_name!("backpressure_wait_seconds");
+pub const L0_STALL_DURATION_SECONDS: &str = db_stat_name!("l0_stall_duration_seconds");
+pub const L0_STALLED: &str = db_stat_name!("l0_stalled");
 pub const L0_STALL_COUNT: &str = db_stat_name!("l0_stall_count");
 pub const L0_STALL_TYPE_LABEL: &str = "type";
 pub const L0_STALL_TYPE_NUM_SSTS: &str = "num_ssts";
@@ -49,6 +54,9 @@ pub const FILTER_KIND_PREFIX: &str = "prefix";
 pub const FILTER_KIND_RANGE: &str = "range";
 
 pub(crate) struct DbStatsInner {
+    pub(crate) backpressure_wait_seconds: Arc<dyn HistogramFn>,
+    pub(crate) l0_stalled: Arc<dyn GaugeFn>,
+    pub(crate) l0_stall_duration_seconds: Arc<dyn HistogramFn>,
     pub(crate) immutable_memtable_flushes: Arc<dyn CounterFn>,
     pub(crate) sst_filter_point_false_positives: Arc<dyn CounterFn>,
     pub(crate) sst_filter_point_positives: Arc<dyn CounterFn>,
@@ -134,6 +142,20 @@ impl DbStats {
                 .counter(SST_FILTER_NEGATIVE_COUNT)
                 .labels(&[(FILTER_KIND_LABEL, FILTER_KIND_RANGE)])
                 .register(),
+            backpressure_wait_seconds: recorder
+                .histogram(BACKPRESSURE_WAIT_SECONDS, STALL_DURATION_BOUNDARIES)
+                .description(
+                    "Total seconds each blocked write waits across all backpressure retries",
+                )
+                .register(),
+            l0_stalled: recorder
+                .gauge(L0_STALLED)
+                .description("1 while L0 limits block memtable dispatch, otherwise 0")
+                .register(),
+            l0_stall_duration_seconds: recorder
+                .histogram(L0_STALL_DURATION_SECONDS, STALL_DURATION_BOUNDARIES)
+                .description("Seconds each dispatched memtable waited for L0 capacity")
+                .register(),
             backpressure_count: recorder.counter(BACKPRESSURE_COUNT).register(),
             l0_stall_count_num_ssts: recorder
                 .counter(L0_STALL_COUNT)
@@ -180,5 +202,18 @@ impl DbStats {
         DbStats {
             inner: Arc::new(inner),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn wait_stats(
+    recorder: &slatedb_common::metrics::DefaultMetricsRecorder,
+    name: &str,
+) -> (u64, f64) {
+    use slatedb_common::metrics::MetricValue;
+    let snapshot = recorder.snapshot();
+    match &snapshot.by_name_and_labels(name, &[]).unwrap().value {
+        MetricValue::Histogram { count, sum, .. } => (*count, *sum),
+        other => panic!("expected histogram for {name}, got {other:?}"),
     }
 }

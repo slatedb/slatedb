@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use log::debug;
-use slatedb_common::metrics::{CounterFn, MetricsRecorderHelper};
+use slatedb_common::metrics::{CounterFn, HistogramTimer, MetricsRecorderHelper};
 
 use crate::checkpoint::CheckpointRequest;
 use crate::config::CheckpointOptions;
@@ -130,6 +130,7 @@ pub(super) struct FlushTracker {
     l0_stall_tx: watch::Sender<u64>,
     /// Number of stalls started so far; the source of stall ids.
     l0_stalls: u64,
+    l0_stall_timer: Option<HistogramTimer>,
 }
 
 impl FlushTracker {
@@ -148,6 +149,7 @@ impl FlushTracker {
             stats,
             l0_stall_tx,
             l0_stalls: 0,
+            l0_stall_timer: None,
         }
     }
 }
@@ -192,6 +194,10 @@ impl MessageHandler<TrackerMessage> for FlushTracker {
     ) -> Result<(), SlateDBError> {
         let err = result.err().unwrap_or(SlateDBError::Closed);
         self.drain_with_error(&mut messages, &err).await;
+        if let Some(timer) = self.l0_stall_timer.take() {
+            timer.disarm();
+        }
+        self.inner.db_stats.l0_stalled.set(0);
         // Orphan SSTs from in-flight uploads at shutdown are reaped by the
         // background garbage collector.
         Ok(())
@@ -340,7 +346,7 @@ impl FlushTracker {
     /// that clears and restarts between two reads is still seen as new.
     fn set_l0_stalled(&mut self, stalled: bool) {
         let l0_stalls = &mut self.l0_stalls;
-        self.l0_stall_tx.send_if_modified(|state| {
+        let changed = self.l0_stall_tx.send_if_modified(|state| {
             if stalled == (*state != 0) {
                 return false;
             }
@@ -352,6 +358,17 @@ impl FlushTracker {
             };
             true
         });
+        if changed {
+            self.inner.db_stats.l0_stalled.set(i64::from(stalled));
+        }
+        if stalled {
+            self.l0_stall_timer.get_or_insert_with(|| {
+                HistogramTimer::start(
+                    &self.inner.system_clock,
+                    &self.inner.db_stats.l0_stall_duration_seconds,
+                )
+            });
+        }
     }
 
     fn dispatch_ready_memtables(&mut self) -> Result<(), SlateDBError> {
@@ -387,6 +404,8 @@ impl FlushTracker {
             let segment_sst_ids = allocate_segment_sst_ids(&self.inner, &imm_memtable);
             self.uploader
                 .submit(UploadJob::new(imm_memtable, segment_sst_ids))?;
+            // End this head's wait. Keep the polling backoff if the next head also stalls.
+            self.l0_stall_timer = None;
         }
     }
 
@@ -576,7 +595,8 @@ mod tests {
         FilterFormat, SsTableHandle, SsTableId, SsTableInfo, SsTableView, SstType,
     };
     use crate::db_stats::{
-        L0_STALL_COUNT, L0_STALL_TYPE_LABEL, L0_STALL_TYPE_NUM_SSTS, L0_STALL_TYPE_NUM_SSTS_PER_KEY,
+        wait_stats, L0_STALLED, L0_STALL_COUNT, L0_STALL_DURATION_SECONDS, L0_STALL_TYPE_LABEL,
+        L0_STALL_TYPE_NUM_SSTS, L0_STALL_TYPE_NUM_SSTS_PER_KEY,
     };
     use crate::db_status::{ClosedResultWriter, DbStatusManager};
     use crate::error::SlateDBError;
@@ -603,8 +623,8 @@ mod tests {
     use object_store::ObjectStore;
     use slatedb_common::clock::{DefaultSystemClock, MockSystemClock, SystemClock};
     use slatedb_common::metrics::{
-        lookup_metric_with_labels, DefaultMetricsRecorder, MetricLevel, MetricsRecorder,
-        MetricsRecorderHelper,
+        lookup_metric, lookup_metric_with_labels, DefaultMetricsRecorder, MetricLevel,
+        MetricsRecorder, MetricsRecorderHelper,
     };
     use slatedb_common::DbRand;
     use std::sync::Arc;
@@ -1303,6 +1323,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backpressure_records_one_wait_across_three_uploads() {
+        use crate::db_stats::BACKPRESSURE_WAIT_SECONDS;
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let clock = Arc::new(MockSystemClock::new());
+        let harness = setup_harness_with_recorder(
+            "/tmp/backpressure_three_uploads",
+            Settings {
+                max_unflushed_bytes: 1024,
+                ..Settings::default()
+            },
+            Arc::new(FailPointRegistry::new()),
+            MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default()),
+            None,
+            clock.clone(),
+        )
+        .await;
+        let inner = &harness.inner;
+        let waits = || wait_stats(&recorder, BACKPRESSURE_WAIT_SECONDS);
+        inner.maybe_apply_backpressure().await.unwrap();
+        for id in 1..=3 {
+            freeze_value_imm(inner, b"k", &[1; 2048], id);
+        }
+        let wait = inner.maybe_apply_backpressure();
+        tokio::pin!(wait);
+        for seconds in [5, 5, 10] {
+            assert!(futures::poll!(&mut wait).is_pending());
+            assert_eq!(waits(), (0, 0.0));
+            clock.advance(Duration::from_secs(seconds)).await;
+            let mut imm = None;
+            inner.state.write().modify(|m| {
+                imm = m.state.imm_memtable.pop_back();
+            });
+            imm.unwrap().notify_uploaded(Ok(()));
+        }
+        wait.await.unwrap();
+        assert_eq!(waits(), (1, 20.0));
+    }
+
+    #[tokio::test]
+    async fn dispatch_restarts_stall_timer_and_cleanup_discards_unfinished_wait() {
+        use super::{FlushTracker, ManifestWriter, MessageHandler};
+        use crate::dispatcher::MessageHandlerExecutor;
+        let recorder = Arc::new(DefaultMetricsRecorder::new());
+        let clock = Arc::new(MockSystemClock::new());
+        let harness = setup_harness_with_recorder(
+            "/tmp/l0_stall_two_heads",
+            Settings {
+                l0_max_ssts: 1,
+                ..Settings::default()
+            },
+            Arc::new(FailPointRegistry::new()),
+            MetricsRecorderHelper::new(recorder.clone(), MetricLevel::default()),
+            None,
+            clock.clone(),
+        )
+        .await;
+        set_local_l0_len(&harness, 1);
+        let inner = harness.inner.clone();
+        let closed = WatchableOnceCell::new();
+        // Leave the executor idle so the first upload holds the only L0 slot.
+        let executor = MessageHandlerExecutor::new(Arc::new(closed.clone()), clock.clone());
+        let (tx, _rx) = SafeSender::unbounded_channel(closed.result_reader());
+        let uploader = Uploader::start(
+            inner.clone(),
+            &closed,
+            tx.clone(),
+            &executor,
+            &Handle::current(),
+        )
+        .unwrap();
+        let (stall_tx, stall_rx) = tokio::sync::watch::channel(0);
+        let writer = ManifestWriter::start(
+            inner.clone(),
+            harness.manifest,
+            inner.settings.manifest_poll_interval,
+            &closed,
+            &executor,
+            &Handle::current(),
+            tx,
+            stall_rx.clone(),
+        )
+        .unwrap();
+        let mut tracker = FlushTracker::new(inner.clone(), uploader, writer, stall_tx);
+        freeze_value_imm(&inner, b"a", b"1", 1);
+        freeze_value_imm(&inner, b"b", b"2", 2);
+        let active = || lookup_metric(&recorder, L0_STALLED).unwrap();
+        let stalls = || wait_stats(&recorder, L0_STALL_DURATION_SECONDS);
+        tracker.reconcile_and_dispatch().await.unwrap();
+        assert_eq!(active(), 1);
+        assert_eq!(stalls(), (0, 0.0));
+        clock.advance(Duration::from_secs(45)).await;
+        inner.state.write().modify(|m| {
+            Arc::make_mut(&mut m.state.manifest.value.core.tree)
+                .l0
+                .clear()
+        });
+        tracker.dispatch_ready_memtables().unwrap();
+        assert_eq!(stalls(), (1, 45.0));
+        assert_eq!(active(), 1);
+        assert!(tracker.l0_stall_timer.is_some());
+        assert_eq!(*stall_rx.borrow(), 1);
+        clock.advance(Duration::from_secs(60)).await;
+        tracker
+            .cleanup(Box::pin(futures::stream::empty()), Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(active(), 0);
+        assert_eq!(stalls(), (1, 45.0));
+    }
+
+    #[tokio::test]
     async fn l0_stall_count_increments_when_l0_is_full() {
         let settings = Settings {
             l0_max_ssts: 1,
@@ -1323,6 +1454,8 @@ mod tests {
             Arc::new(DefaultSystemClock::new()),
         )
         .await;
+        let stalls = || wait_stats(&metrics_recorder, L0_STALL_DURATION_SECONDS);
+        assert_eq!(stalls(), (0, 0.0));
         set_local_l0_len(&harness, 1);
         set_remote_l0_len(&harness.path, Arc::clone(&harness.object_store), 1).await;
         let path = harness.path.clone();
@@ -1353,6 +1486,8 @@ mod tests {
             Some(0)
         );
 
+        assert_eq!(lookup_metric(&metrics_recorder, L0_STALLED), Some(1));
+        assert_eq!(stalls(), (0, 0.0));
         {
             let mut guard = flusher.inner.state.write();
             guard.modify(|modifier| {
@@ -1368,6 +1503,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.durable_seq, 1);
+        assert_eq!(lookup_metric(&metrics_recorder, L0_STALLED), Some(0));
+        let (count, seconds) = stalls();
+        assert_eq!(count, 1);
+        assert!(seconds > 0.0);
 
         flusher.shutdown().await;
     }
