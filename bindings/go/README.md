@@ -127,6 +127,41 @@ func main() {
 - handle types own Rust-side resources, so call `Shutdown()` on databases and
   readers and `Destroy()` on handles when you are done with them
 
+## Hybrid Block Cache
+
+`DbCacheNewFoyerHybridCache` creates a block cache with a memory tier and a disk tier. Unlike the
+mirror, it evicts entries, so the database can be larger than the local volume.
+
+```go
+cache, err := slatedb.DbCacheNewFoyerHybridCache(slatedb.FoyerHybridCacheOptions{
+	DiskPath:       "/var/lib/slatedb/cache",
+	MemoryCapacity: 256 << 20,
+	DiskCapacity:   50 << 30,
+	WritePolicy:    slatedb.FoyerWritePolicyOnInsertion,
+})
+if err != nil {
+	return err
+}
+defer cache.Destroy()
+
+if err := builder.WithDbCache(cache, 1); err != nil {
+	return err
+}
+
+// Open the database, use it, and shut it down. Then shut down the cache.
+if err := cache.Shutdown(); err != nil {
+	return err
+}
+```
+
+- Call `cache.Shutdown()` after you shut down each `Db` and `DbReader` that uses the cache. SlateDB
+  does not close a cache that you give to a builder.
+- Give each cache its own directory.
+- The cache keeps one file open for each 16 MiB of `DiskCapacity`. Set the open file limit of the
+  process for this number.
+- The cache drops entries when they arrive faster than it can write them to disk. See
+  `FoyerHybridCacheOptions` for the buffer settings.
+
 ## Local Object Mirror
 
 `ObjectStoreMirrorBuilder` wraps an object store and keeps the compacted SSTs of one database on
