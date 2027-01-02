@@ -1213,6 +1213,15 @@ func uniffiCheckChecksums() {
 	}
 	{
 		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_method_dbcache_shutdown()
+		})
+		if checksum != 17353 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_method_dbcache_shutdown: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
 			return C.uniffi_slatedb_uniffi_checksum_method_dbreader_evict_cached_sst()
 		})
 		if checksum != 58617 {
@@ -2100,6 +2109,15 @@ func uniffiCheckChecksums() {
 		if checksum != 16480 {
 			// If this happens try cleaning and rebuilding your project
 			panic("slatedb: uniffi_slatedb_uniffi_checksum_constructor_dbcache_new_foyer_cache: UniFFI API checksum mismatch")
+		}
+	}
+	{
+		checksum := rustCall(func(_uniffiStatus *C.RustCallStatus) C.uint16_t {
+			return C.uniffi_slatedb_uniffi_checksum_constructor_dbcache_new_foyer_hybrid_cache()
+		})
+		if checksum != 64900 {
+			// If this happens try cleaning and rebuilding your project
+			panic("slatedb: uniffi_slatedb_uniffi_checksum_constructor_dbcache_new_foyer_hybrid_cache: UniFFI API checksum mismatch")
 		}
 	}
 	{
@@ -5588,11 +5606,16 @@ func (_ FfiDestroyerDbBuilder) Destroy(value *DbBuilder) {
 	value.Destroy()
 }
 
-// Database cache used to store blocks in memory.
+// Database cache used to store blocks in memory, and optionally on local disk.
 type DbCacheInterface interface {
+	// Closes the cache. A hybrid cache first writes its memory tier to disk.
+	//
+	// `Db` and `DbReader` do not close a cache that you give to their builders. Shut down each
+	// `Db` and `DbReader` that uses the cache before you call this method.
+	Shutdown() error
 }
 
-// Database cache used to store blocks in memory.
+// Database cache used to store blocks in memory, and optionally on local disk.
 type DbCache struct {
 	ffiObject FfiObject
 }
@@ -5608,6 +5631,40 @@ func DbCacheNewFoyerCache(options FoyerCacheOptions) (*DbCache, error) {
 	} else {
 		return FfiConverterDbCacheINSTANCE.Lift(_uniffiRV), nil
 	}
+}
+
+// Creates a new Foyer based DB cache with a memory tier and a disk tier. Loads the entries
+// that an earlier cache left in `disk_path`.
+//
+// Call `shutdown` to keep the entries of the memory tier for the next cache.
+func DbCacheNewFoyerHybridCache(options FoyerHybridCacheOptions) (*DbCache, error) {
+	res, err := uniffiRustCallAsync[*Error](
+		FfiConverterErrorINSTANCE,
+		// completeFn
+		func(handle C.uint64_t, status *C.RustCallStatus) C.uint64_t {
+			res := C.ffi_slatedb_uniffi_rust_future_complete_u64(handle, status)
+			return res
+		},
+		// liftFn
+		func(ffi C.uint64_t) *DbCache {
+			return FfiConverterDbCacheINSTANCE.Lift(ffi)
+		},
+		C.uniffi_slatedb_uniffi_fn_constructor_dbcache_new_foyer_hybrid_cache(FfiConverterFoyerHybridCacheOptionsINSTANCE.Lower(options)),
+		// pollFn
+		func(handle C.uint64_t, continuation C.UniffiRustFutureContinuationCallback, data C.uint64_t) {
+			C.ffi_slatedb_uniffi_rust_future_poll_u64(handle, continuation, data)
+		},
+		// freeFn
+		func(handle C.uint64_t) {
+			C.ffi_slatedb_uniffi_rust_future_free_u64(handle)
+		},
+	)
+
+	if err == nil {
+		return res, nil
+	}
+
+	return res, err
 }
 
 // Creates a new Moka based DB cache.
@@ -5636,6 +5693,40 @@ func DbCacheNewSplitCache(blockCache *DbCache, metaCache *DbCache) (*DbCache, er
 	}
 }
 
+// Closes the cache. A hybrid cache first writes its memory tier to disk.
+//
+// `Db` and `DbReader` do not close a cache that you give to their builders. Shut down each
+// `Db` and `DbReader` that uses the cache before you call this method.
+func (_self *DbCache) Shutdown() error {
+	_pointer := _self.ffiObject.incrementPointer("*DbCache")
+	defer _self.ffiObject.decrementPointer()
+	_, err := uniffiRustCallAsync[*Error](
+		FfiConverterErrorINSTANCE,
+		// completeFn
+		func(handle C.uint64_t, status *C.RustCallStatus) struct{} {
+			C.ffi_slatedb_uniffi_rust_future_complete_void(handle, status)
+			return struct{}{}
+		},
+		// liftFn
+		func(_ struct{}) struct{} { return struct{}{} },
+		C.uniffi_slatedb_uniffi_fn_method_dbcache_shutdown(
+			_pointer),
+		// pollFn
+		func(handle C.uint64_t, continuation C.UniffiRustFutureContinuationCallback, data C.uint64_t) {
+			C.ffi_slatedb_uniffi_rust_future_poll_void(handle, continuation, data)
+		},
+		// freeFn
+		func(handle C.uint64_t) {
+			C.ffi_slatedb_uniffi_rust_future_free_void(handle)
+		},
+	)
+
+	if err == nil {
+		return nil
+	}
+
+	return err
+}
 func (object *DbCache) Destroy() {
 	runtime.SetFinalizer(object, nil)
 	object.ffiObject.destroy()
@@ -11970,6 +12061,81 @@ func (_ FfiDestroyerFoyerCacheOptions) Destroy(value FoyerCacheOptions) {
 	value.Destroy()
 }
 
+// Options for configuring a Foyer cache with a memory tier and a disk tier.
+//
+// The cache drops entries without an error when they arrive faster than it can write them to
+// disk. To prevent this, increase `buffer_pool_size` and `flushers`.
+type FoyerHybridCacheOptions struct {
+	// Directory of the disk tier. The cache creates it if necessary. It must not contain other
+	// files, and two open caches must not use the same directory.
+	DiskPath string
+	// Size of the memory tier in bytes.
+	MemoryCapacity uint64
+	// Size of the disk tier in bytes. The cache uses it in blocks of 16 MiB and keeps one file
+	// open for each block. The minimum is `2 * (flushers + 1)` blocks. The cache does not check
+	// that the volume has this much free space. To decrease the size, use an empty directory.
+	DiskCapacity uint64
+	// When to write entries to disk.
+	WritePolicy FoyerWritePolicy
+	// Number of concurrent disk writers. The default is 1.
+	Flushers *uint64
+	// Total size in bytes of the write buffers, which the flushers share equally. An entry must
+	// fit in the buffer of one flusher. The cache allocates two times this size. It must not
+	// be larger than half of `disk_capacity`. The default is 16 MiB.
+	BufferPoolSize *uint64
+}
+
+func (r *FoyerHybridCacheOptions) Destroy() {
+	FfiDestroyerString{}.Destroy(r.DiskPath)
+	FfiDestroyerUint64{}.Destroy(r.MemoryCapacity)
+	FfiDestroyerUint64{}.Destroy(r.DiskCapacity)
+	FfiDestroyerFoyerWritePolicy{}.Destroy(r.WritePolicy)
+	FfiDestroyerOptionalUint64{}.Destroy(r.Flushers)
+	FfiDestroyerOptionalUint64{}.Destroy(r.BufferPoolSize)
+}
+
+type FfiConverterFoyerHybridCacheOptions struct{}
+
+var FfiConverterFoyerHybridCacheOptionsINSTANCE = FfiConverterFoyerHybridCacheOptions{}
+
+func (c FfiConverterFoyerHybridCacheOptions) Lift(rb RustBufferI) FoyerHybridCacheOptions {
+	return LiftFromRustBuffer[FoyerHybridCacheOptions](c, rb)
+}
+
+func (c FfiConverterFoyerHybridCacheOptions) Read(reader io.Reader) FoyerHybridCacheOptions {
+	return FoyerHybridCacheOptions{
+		FfiConverterStringINSTANCE.Read(reader),
+		FfiConverterUint64INSTANCE.Read(reader),
+		FfiConverterUint64INSTANCE.Read(reader),
+		FfiConverterFoyerWritePolicyINSTANCE.Read(reader),
+		FfiConverterOptionalUint64INSTANCE.Read(reader),
+		FfiConverterOptionalUint64INSTANCE.Read(reader),
+	}
+}
+
+func (c FfiConverterFoyerHybridCacheOptions) Lower(value FoyerHybridCacheOptions) C.RustBuffer {
+	return LowerIntoRustBuffer[FoyerHybridCacheOptions](c, value)
+}
+
+func (c FfiConverterFoyerHybridCacheOptions) LowerExternal(value FoyerHybridCacheOptions) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[FoyerHybridCacheOptions](c, value))
+}
+
+func (c FfiConverterFoyerHybridCacheOptions) Write(writer io.Writer, value FoyerHybridCacheOptions) {
+	FfiConverterStringINSTANCE.Write(writer, value.DiskPath)
+	FfiConverterUint64INSTANCE.Write(writer, value.MemoryCapacity)
+	FfiConverterUint64INSTANCE.Write(writer, value.DiskCapacity)
+	FfiConverterFoyerWritePolicyINSTANCE.Write(writer, value.WritePolicy)
+	FfiConverterOptionalUint64INSTANCE.Write(writer, value.Flushers)
+	FfiConverterOptionalUint64INSTANCE.Write(writer, value.BufferPoolSize)
+}
+
+type FfiDestroyerFoyerHybridCacheOptions struct{}
+
+func (_ FfiDestroyerFoyerHybridCacheOptions) Destroy(value FoyerHybridCacheOptions) {
+	value.Destroy()
+}
+
 // Garbage collector options for one age-thresholded directory.
 type GarbageCollectorDirectoryOptions struct {
 	// How often recurring garbage collection runs, in milliseconds.
@@ -14707,6 +14873,47 @@ func (FfiConverterFlushType) Write(writer io.Writer, value FlushType) {
 type FfiDestroyerFlushType struct{}
 
 func (_ FfiDestroyerFlushType) Destroy(value FlushType) {
+}
+
+// Selects when a hybrid cache writes an entry to disk.
+type FoyerWritePolicy uint
+
+const (
+	// Write an entry when the memory tier evicts it, or when the cache shuts down. The shutdown
+	// writes the whole memory tier at once, and drops entries if the memory tier is larger than
+	// `buffer_pool_size`.
+	FoyerWritePolicyOnEviction FoyerWritePolicy = 1
+	// Write an entry when the cache inserts it.
+	FoyerWritePolicyOnInsertion FoyerWritePolicy = 2
+)
+
+type FfiConverterFoyerWritePolicy struct{}
+
+var FfiConverterFoyerWritePolicyINSTANCE = FfiConverterFoyerWritePolicy{}
+
+func (c FfiConverterFoyerWritePolicy) Lift(rb RustBufferI) FoyerWritePolicy {
+	return LiftFromRustBuffer[FoyerWritePolicy](c, rb)
+}
+
+func (c FfiConverterFoyerWritePolicy) Lower(value FoyerWritePolicy) C.RustBuffer {
+	return LowerIntoRustBuffer[FoyerWritePolicy](c, value)
+}
+
+func (c FfiConverterFoyerWritePolicy) LowerExternal(value FoyerWritePolicy) ExternalCRustBuffer {
+	return RustBufferFromC(LowerIntoRustBuffer[FoyerWritePolicy](c, value))
+}
+func (FfiConverterFoyerWritePolicy) Read(reader io.Reader) FoyerWritePolicy {
+	id := readInt32(reader)
+	return FoyerWritePolicy(id)
+}
+
+func (FfiConverterFoyerWritePolicy) Write(writer io.Writer, value FoyerWritePolicy) {
+	writeInt32(writer, int32(value))
+}
+
+type FfiDestroyerFoyerWritePolicy struct{}
+
+func (_ FfiDestroyerFoyerWritePolicy) Destroy(value FoyerWritePolicy) {
 }
 
 // Isolation level used when starting a transaction.
