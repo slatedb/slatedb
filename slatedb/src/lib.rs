@@ -91,6 +91,8 @@ pub mod config;
 pub mod db_cache;
 pub mod db_stats;
 pub mod manifest;
+#[cfg(feature = "bench-internal")]
+pub use manifest::benches as manifest_benches;
 pub mod object_store_tag;
 pub mod prefix_extractor;
 pub mod seq_tracker;
