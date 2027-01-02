@@ -588,28 +588,52 @@ impl<P: Into<Path>> DbBuilder<P> {
         let latest_manifest =
             StoredManifest::try_load(manifest_store.clone(), system_clock.clone()).await?;
 
-        if let Some(latest_manifest) = &latest_manifest {
-            latest_manifest
-                .db_state()
-                .validate_wal_object_store_uri(wal_object_store_uri.as_deref())?;
-        }
+        // Initialize the database
+        let stored_manifest = match latest_manifest {
+            Some(manifest) => manifest,
+            None => {
+                let mut state =
+                    ManifestCore::new_with_wal_object_store(wal_object_store_uri.clone());
+                // RFC-0024: when the user configures an extractor at
+                // creation time, persist its name on the initial manifest
+                // so reopens can detect any later reconfiguration.
+                if let Some(extractor) = &self.segment_extractor {
+                    state.segment_extractor_name = Some(extractor.name().to_string());
+                }
+                match StoredManifest::create_new_db(
+                    manifest_store.clone(),
+                    state,
+                    system_clock.clone(),
+                )
+                .await
+                {
+                    Ok(manifest) => manifest,
+                    Err(err) if err.is_sequenced_write_conflict() => {
+                        // The first manifest does not claim an epoch, so a lost create
+                        // does not fence this writer. The epoch claim below decides.
+                        StoredManifest::load(manifest_store.clone(), system_clock.clone()).await?
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
+
+        stored_manifest
+            .db_state()
+            .validate_wal_object_store_uri(wal_object_store_uri.as_deref())?;
 
         // RFC-0024: when the database already exists, the configured
         // extractor must match what is persisted in the manifest, and
         // the persisted segment prefixes must still be claimed by the
-        // current extractor. For a fresh database the extractor name
-        // (if any) is stamped onto the new manifest below.
-        if let Some(latest_manifest) = &latest_manifest {
-            latest_manifest
-                .db_state()
-                .validate_extractor_configuration(self.segment_extractor.as_deref())?;
-        }
+        // current extractor. Another process can create the manifest
+        // that we use, so always validate it. Validate before the epoch
+        // claim, so that a rejected open does not fence a healthy writer.
+        stored_manifest
+            .db_state()
+            .validate_extractor_configuration(self.segment_extractor.as_deref())?;
 
-        // Extract external SSTs from manifest if available
-        let external_ssts = match &latest_manifest {
-            Some(latest_stored_manifest) => latest_stored_manifest.manifest().external_ssts(),
-            None => HashMap::new(),
-        };
+        // Extract external SSTs from the manifest
+        let external_ssts = stored_manifest.manifest().external_ssts();
 
         // Create path resolver and table store
         let path_resolver = PathResolver::new_with_external_ssts(path.clone(), external_ssts);
@@ -638,24 +662,6 @@ impl<P: Into<Path>> DbBuilder<P> {
             self.fp_registry.clone(),
             TableStoreKind::Main,
         ));
-
-        // Initialize the database
-        let stored_manifest = match latest_manifest {
-            Some(manifest) => manifest,
-            None => {
-                let mut state = ManifestCore::new_with_wal_object_store(wal_object_store_uri);
-                // RFC-0024 lazy V2 bump: when the user configures an
-                // extractor at creation time, persist its name on the
-                // initial manifest so reopens can detect any later
-                // reconfiguration. Databases without an extractor keep
-                // writing V1 manifests.
-                if let Some(extractor) = &self.segment_extractor {
-                    state.segment_extractor_name = Some(extractor.name().to_string());
-                }
-                StoredManifest::create_new_db(manifest_store.clone(), state, system_clock.clone())
-                    .await?
-            }
-        };
 
         let manifest_dirty = stored_manifest.prepare_dirty()?;
         let status_manager = Arc::new(DbStatusManager::new_with_initial_values(
@@ -2388,7 +2394,8 @@ mod tests {
     use crate::garbage_collector::stats::GC_COUNT;
     use crate::instrumented_object_store::stats::REQUEST_COUNT as OBJECT_STORE_REQUEST_COUNT;
     use crate::manifest::store::{ManifestStore, StoredManifest};
-    use crate::test_utils::FlakyObjectStore;
+    use crate::manifest::ManifestCore;
+    use crate::test_utils::{FixedThreeBytePrefixExtractor, FlakyObjectStore, GatedObjectStore};
     use crate::wal::test_utils::FakeWalWriter;
     use crate::wal::{
         WalError, WalIterator, WalRows, WriterInit, WriterInitResult, WriterManifest,
@@ -2524,6 +2531,172 @@ mod tests {
         assert_eq!(db2.get(b"k1").await.unwrap().as_deref(), Some(&b"v1"[..]));
         assert_eq!(db2.get(b"k2").await.unwrap().as_deref(), Some(&b"v2"[..]));
         db2.close().await.unwrap();
+    }
+
+    /// Holds the first manifest PUT of `builder` while `other_process` runs, so that
+    /// `builder` finds no manifest but can lose the create.
+    async fn build_during_create(
+        gated: &GatedObjectStore,
+        builder: crate::DbBuilder<&str>,
+        other_process: impl std::future::Future<Output = ()>,
+    ) -> Result<crate::Db, crate::Error> {
+        gated.put_opts_gate.close();
+        let (result, ()) = tokio::join!(builder.build(), async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                gated.put_opts_gate.wait_for_arrivals(1),
+            )
+            .await
+            .expect("open did not attempt to create the first manifest");
+            other_process.await;
+            gated.put_opts_gate.release();
+        });
+        result
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_first_opens_succeed_or_are_fenced() {
+        let path = "test_concurrent_first_opens_succeed_or_are_fenced";
+        let gated = Arc::new(GatedObjectStore::new(Arc::new(InMemory::new())));
+
+        // Hold both creates until both opens have found no manifest.
+        gated.put_opts_gate.close();
+        let (db1, db2, ()) = tokio::join!(
+            crate::Db::open(path, gated.clone()),
+            crate::Db::open(path, gated.clone()),
+            async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    gated.put_opts_gate.wait_for_arrivals(2),
+                )
+                .await
+                .expect("opens did not both attempt to create the first manifest");
+                gated.put_opts_gate.release();
+            }
+        );
+
+        let results = [db1, db2];
+        for error in results.iter().filter_map(|result| result.as_ref().err()) {
+            assert_eq!(
+                error.kind(),
+                ErrorKind::Closed(crate::CloseReason::Fenced),
+                "{error:?}"
+            );
+        }
+        assert!(results.iter().any(Result::is_ok));
+        // Both opens claimed an epoch, including the one that lost the create.
+        let manifest_store = ManifestStore::new(&Path::from(path), gated);
+        let manifest = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(manifest.writer_epoch(), 2);
+    }
+
+    #[rstest::rstest]
+    #[case::already_exists(false)]
+    #[case::behind_gc_boundary(true)]
+    #[tokio::test]
+    async fn test_first_open_survives_creator_that_never_claims_an_epoch(
+        #[case] gc_first_version: bool,
+    ) {
+        let path = "test_first_open_survives_creator_that_never_claims_an_epoch";
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(GatedObjectStore::new(inner.clone()));
+        let manifest_store = Arc::new(ManifestStore::new(&Path::from(path), inner));
+
+        let builder = crate::Db::builder(path, gated.clone());
+        let db = build_during_create(&gated, builder, async {
+            let mut stored = StoredManifest::create_new_db(
+                manifest_store.clone(),
+                ManifestCore::new(),
+                Arc::new(DefaultSystemClock::new()),
+            )
+            .await
+            .unwrap();
+            if gc_first_version {
+                // The create then succeeds, but its version is behind the boundary.
+                stored
+                    .update(stored.prepare_dirty().unwrap())
+                    .await
+                    .unwrap();
+                manifest_store.advance_boundary(1).await.unwrap();
+                manifest_store.delete_manifest(1).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let manifest = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(manifest.writer_epoch(), 1);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_higher_assigned_writer_epoch_wins_after_lost_create() {
+        let path = "test_higher_assigned_writer_epoch_wins_after_lost_create";
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(GatedObjectStore::new(inner.clone()));
+
+        let builder = crate::Db::builder(path, gated.clone())
+            .with_epoch_claim(EpochClaim::AssignIfGreater(9));
+        let db = build_during_create(&gated, builder, async {
+            let creator = crate::Db::builder(path, inner.clone())
+                .with_epoch_claim(EpochClaim::AssignIfGreater(7))
+                .build()
+                .await
+                .unwrap();
+            creator.put(b"k1", b"v1").await.unwrap();
+            creator.close().await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        let manifest_store = ManifestStore::new(&Path::from(path), inner);
+        let manifest = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(manifest.writer_epoch(), 9);
+        assert_eq!(db.get(b"k1").await.unwrap().as_deref(), Some(&b"v1"[..]));
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_lost_create_validates_segment_extractor_before_fencing() {
+        let path = "test_lost_create_validates_segment_extractor_before_fencing";
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(GatedObjectStore::new(inner.clone()));
+        let mut owner = None;
+
+        let builder = crate::Db::builder(path, gated.clone());
+        let result = build_during_create(&gated, builder, async {
+            owner = Some(
+                crate::Db::builder(path, inner.clone())
+                    .with_segment_extractor(Arc::new(FixedThreeBytePrefixExtractor))
+                    .build()
+                    .await
+                    .unwrap(),
+            );
+        })
+        .await;
+
+        let error = result.err().expect("open must reject the extractor");
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        assert!(
+            error
+                .to_string()
+                .contains("segment extractor configuration mismatch"),
+            "{error:?}"
+        );
+
+        // The rejected open must not fence the healthy owner.
+        let manifest_store = ManifestStore::new(&Path::from(path), inner);
+        let manifest = manifest_store.read_latest_manifest().await.unwrap();
+        assert_eq!(manifest.writer_epoch(), 1);
+        let owner = owner.unwrap();
+        owner
+            .put(b"key1", b"v1")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        owner.close().await.unwrap();
     }
 
     #[tokio::test]
